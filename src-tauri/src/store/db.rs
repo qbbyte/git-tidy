@@ -10,7 +10,7 @@ use crate::error::GitError;
 const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA_V1: &str = "
-CREATE TABLE repos (
+CREATE TABLE IF NOT EXISTS repos (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     name       TEXT NOT NULL,
     path       TEXT NOT NULL UNIQUE,
@@ -28,7 +28,7 @@ CREATE TABLE repos (
 /// `head_before/head_after` 是"撤销上一步"的判据：当前 HEAD 不等于 `head_after`
 /// 就说明中间有人动过，这时拒绝自动撤销（§7.17 的验收）。
 const SCHEMA_V2: &str = "
-CREATE TABLE write_op (
+CREATE TABLE IF NOT EXISTS write_op (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     repo_id      INTEGER NOT NULL,
     ts           INTEGER NOT NULL,
@@ -41,7 +41,7 @@ CREATE TABLE write_op (
     status       TEXT    NOT NULL CHECK (status IN ('ok', 'rolled_back', 'interrupted')),
     detail       TEXT
 );
-CREATE INDEX write_op_repo_ts ON write_op (repo_id, ts DESC);
+CREATE INDEX IF NOT EXISTS write_op_repo_ts ON write_op (repo_id, ts DESC);
 ";
 
 /// 本地索引库，全应用一个连接。仓库注册表、缓存、治理操作日志都在这一个文件里。
@@ -101,16 +101,25 @@ fn migrate(conn: &Connection) -> Result<(), GitError> {
             "索引库版本 {version} 比当前程序（{SCHEMA_VERSION}）更新，请升级 git-tidy"
         )));
     }
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    // 整个迁移放进一个事务：建表与 user_version 要么一起提交，要么一起回滚。
+    // 否则升级中途被杀会出现"表已经建出来了但 user_version 没更新"——下次启动
+    // 重跑 CREATE TABLE 直接报 table already exists，应用再也起不来。
+    // 每张表也加了 IF NOT EXISTS 作第二道保险。
+    let mut batch = String::from("BEGIN;");
     if version < 1 {
-        conn.execute_batch(SCHEMA_V1).map_err(sqlite_failure)?;
+        batch.push_str(SCHEMA_V1);
     }
     if version < 2 {
-        conn.execute_batch(SCHEMA_V2).map_err(sqlite_failure)?;
+        batch.push_str(SCHEMA_V2);
     }
-    if version != SCHEMA_VERSION {
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
-            .map_err(sqlite_failure)?;
-    }
+    batch.push_str(&format!(
+        "PRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"
+    ));
+    conn.execute_batch(&batch).map_err(sqlite_failure)?;
     Ok(())
 }
 
@@ -185,6 +194,31 @@ mod tests {
         drop(db);
         // 同一目录再开一次不能因为表已存在而失败
         Db::open(tmp.path()).expect("second open");
+    }
+
+    /// 升级中途被杀会留下"新表已建出来、但 user_version 还停在旧值"的中间态。
+    /// 这条测试模拟那种现场：先建出 v1（user_version=1），再手动把 write_op 建好、
+    /// user_version 故意不更新，然后重开。修复后必须还能起来，而不是 table already exists。
+    #[test]
+    fn reopening_after_a_crashed_migration_still_starts() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        {
+            // 只跑到 v1：只有 repos，user_version=1
+            let conn = Connection::open(tmp.path().join("git-tidy.db")).expect("open");
+            conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")
+                .expect("pragmas");
+            conn.execute_batch(SCHEMA_V1).expect("v1");
+            conn.pragma_update(None, "user_version", 1i64).expect("v1 version");
+            // 模拟升级崩在写 user_version 之前：write_op 已经建出来了
+            conn.execute_batch(SCHEMA_V2).expect("v2 tables");
+            // 故意不更新 user_version，保持 1
+        }
+        // 修复后：IF NOT EXISTS + 同一事务让它能顺利补上 user_version
+        let db = Db::open(tmp.path()).expect("reopen after crashed migration");
+        let version: i64 = lock(&db.conn)
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("version");
+        assert_eq!(version, SCHEMA_VERSION, "崩溃现场被修复后版本要追上");
     }
 
     #[test]

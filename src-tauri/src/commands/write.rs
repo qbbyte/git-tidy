@@ -96,6 +96,26 @@ async fn worktree(db: &Arc<Db>, id: i64) -> Result<PathBuf, GitError> {
     query(db.clone(), move |conn| repos::ensure_worktree(conn, id)).await
 }
 
+/// 远程写的 remote / branch 在进 `sync` 前先过一遍形状校验：
+/// 不以 `-` 开头（否则被 git 当选项解析、形成参数注入）、无控制字符与空白。
+/// remote 名不是 ref，不走 `check-ref-format`，只用形状那一段（与分支名同源）。
+fn check_remote_token(remote: &str, branch: &str) -> Result<(), GitError> {
+    branch::check_token_shape(remote).map_err(|err| GitError::GitFailed {
+        stderr: format!("不是合法的 remote 名：{remote}（{}）", err_suffix(&err)),
+    })?;
+    branch::check_token_shape(branch).map_err(|err| GitError::GitFailed {
+        stderr: format!("不是合法的分支名：{branch}（{}）", err_suffix(&err)),
+    })?;
+    Ok(())
+}
+
+fn err_suffix(err: &GitError) -> String {
+    match err {
+        GitError::GitFailed { stderr } => stderr.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
 /// 在阻塞线程里跑一次写操作。六步都在 `guard::run` 里，这里只负责把参数搬进去。
 async fn write(
     db: Arc<Db>,
@@ -459,6 +479,7 @@ pub async fn remote_push(
     set_upstream: bool,
     force_with_lease: bool,
 ) -> Result<SyncReport, GitError> {
+    check_remote_token(&remote, &branch)?;
     let db = state.inner().clone();
     let path = worktree(&db, id).await?;
     let report = tauri::async_runtime::spawn_blocking(move || -> Result<SyncReport, GitError> {
@@ -488,6 +509,7 @@ pub async fn remote_delete_branch(
     remote: String,
     branch: String,
 ) -> Result<SyncReport, GitError> {
+    check_remote_token(&remote, &branch)?;
     let db = state.inner().clone();
     let path = worktree(&db, id).await?;
     tauri::async_runtime::spawn_blocking(move || -> Result<SyncReport, GitError> {

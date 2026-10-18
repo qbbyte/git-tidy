@@ -131,6 +131,24 @@ pub fn delete_tag(repo: &Path, name: &str) -> Result<(), GitError> {
 /// 名字合法性交给 git 自己判（`check-ref-format`）。我们不另写一套规则：
 /// 分支名允许哪些字符是 git 说了算的，这里重写一遍只会在某条边角规则上不一致。
 pub(crate) fn check_name(repo: &Path, name: &str, namespace: &str) -> Result<(), GitError> {
+    let trimmed = check_token_shape(name)?;
+    let full = format!("{namespace}{trimmed}");
+    let out = process::run(Some(repo), &["check-ref-format", &full])?;
+    if out.success {
+        return Ok(());
+    }
+    Err(GitError::GitFailed {
+        stderr: format!("不是合法的名字：{name}（git：{}）", out.stderr.trim()),
+    })
+}
+
+/// 传入命令行的 token（分支名、remote 名等）先过的形状校验：
+/// 非空、不以 `-` 开头（否则会被 git 当成选项解析，造成参数注入）、无控制字符与空白。
+/// 返回去掉首尾空白后的名字，便于调用方继续用。
+///
+/// 这层只挡"明显不能进命令行"的输入；具体语义合法性（分支名能否建成 ref、remote 是否
+/// 存在）交给上层各自的判据——remote 名不走 `check-ref-format`，因为它不是 ref。
+pub(crate) fn check_token_shape(name: &str) -> Result<&str, GitError> {
     let trimmed = name.trim();
     let shaped = !trimmed.is_empty()
         && trimmed.len() <= 255
@@ -141,14 +159,7 @@ pub(crate) fn check_name(repo: &Path, name: &str, namespace: &str) -> Result<(),
             stderr: format!("不是合法的名字：{name}"),
         });
     }
-    let full = format!("{namespace}{trimmed}");
-    let out = process::run(Some(repo), &["check-ref-format", &full])?;
-    if out.success {
-        return Ok(());
-    }
-    Err(GitError::GitFailed {
-        stderr: format!("不是合法的名字：{name}（git：{}）", out.stderr.trim()),
-    })
+    Ok(trimmed)
 }
 
 #[cfg(test)]
@@ -354,5 +365,22 @@ mod tests {
         // 与现有分支同名也要拒：那是 git 的约束，我们转述它而不是自己发明规则
         assert!(create(path, "main", None).is_err(), "同名分支不该被建出来");
         assert!(delete_tag(path, "--delete").is_err());
+    }
+
+    /// `check_token_shape` 是进命令行前的形状防线，覆盖 remote 名等不走 ref-format 的场景。
+    /// 重点钉死参数注入：`-` 开头会被 git 当选项解析，必须挡在最前面。
+    #[test]
+    fn token_shape_blocks_dash_prefix_and_keeps_legitimate_names() {
+        for bad in ["", "   ", "-f", "-\tsneaky", "with space", "tab\tinside"] {
+            assert!(
+                check_token_shape(bad).is_err(),
+                "形状校验该拒：{bad:?}"
+            );
+        }
+        for ok in ["main", "feat/x", "origin", "upstream/mirror", "v1.2.3"] {
+            assert_eq!(check_token_shape(ok).unwrap(), ok, "合法名字原样通过：{ok:?}");
+        }
+        // 首尾空白会被 trim 掉：这是约定，调用方拿到的是去掉空白后的名字
+        assert_eq!(check_token_shape("  main  ").unwrap(), "main");
     }
 }

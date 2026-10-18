@@ -97,10 +97,14 @@ pub fn check_reference(reference: &str) -> Result<String, GitError> {
     })
 }
 
+/// 同一秒内区分两次写的单调计数器。曾经用 `pid % 1000`，但 pid 在同一进程里是常量，
+/// 同一秒连做两次写会拿到同一个 ref 名、第二次覆盖第一个还原点——与注释承诺的相反。
+/// 改成进程内原子计数：每次取值都不同，同一秒内的两次写也能区分开。
+static STAMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn stamp() -> String {
     let seconds = crate::write::journal::now();
-    // 短随机尾巴只为同一秒内区分两次写；不用 rand 是为了不引依赖
-    let tail = std::process::id() % 1000;
+    let tail = STAMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000;
     format!("{seconds}-{tail:03}")
 }
 
@@ -188,5 +192,15 @@ mod tests {
             assert!(format!("{err:?}").contains("还原点"), "{err:?}");
         }
         let _ = dir;
+    }
+
+    /// 同一秒内连建两次还原点，名字必须不同——否则第二次覆盖第一个，
+    /// 第一个还原点静默丢失（旧实现用 pid % 1000，pid 在同一进程是常量，正是这种情况）。
+    #[test]
+    fn two_backups_in_the_same_second_get_different_names() {
+        let names: Vec<String> = (0..50).map(|_| stamp()).collect();
+        let unique: std::collections::HashSet<&str> =
+            names.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), names.len(), "同一秒内的 stamp 必须全部不同：{names:?}");
     }
 }

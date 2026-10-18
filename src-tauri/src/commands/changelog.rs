@@ -68,6 +68,9 @@ pub struct AppendResult {
 /// 需求 6.5 要求"写前展示 diff"。工具侧没有文件读命令，所以这里按用户选定的路径
 /// 读一次，把末尾一段带回去给界面拼"上面已有 / 下面新增"两段预览。
 /// 只给末尾：CHANGELOG 可能很长，整份塞进 IPC 没有意义，用户要看的也是接缝那一段。
+///
+/// 同样拒绝 `.git` 子树：读 `.git/config` / `.git/HEAD` 也不该由这个命令完成，
+/// 与 `changelog_write` 的校验对齐（纵深防御，不只依赖前端一定走 dialog）。
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetPreview {
@@ -84,6 +87,10 @@ const TAIL_LIMIT: usize = 4000;
 
 #[tauri::command]
 pub async fn changelog_read_target(path: String) -> Result<TargetPreview, GitError> {
+    let target = PathBuf::from(&path);
+    if is_git_internal_path(&target) {
+        return Err(GitError::Internal("不允许读取 .git 目录内的文件".into()));
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let bytes = read_target_bytes(std::path::Path::new(&path))?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
@@ -305,9 +312,37 @@ fn relative_or_absolute(repo: &std::path::Path, target: &std::path::Path) -> Str
     }
 }
 
-/// 判断路径是否落在 `.git` 子树内——拒绝写入 git 内部文件（config/hooks/HEAD 等）。
+/// 判断路径是否落在 `.git` 子树内——拒绝读写 git 内部文件（config/hooks/HEAD 等）。
+///
+/// 先尝试 `canonicalize`：解析符号链接与 `\\?\` 前缀，避免符号链接把真实目标指到
+/// `.git` 子树里。目标文件可能还不存在（新建 CHANGELOG），canonicalize 失败时
+/// 退回手写词法折叠（处理 `.`/`..`），与 `git/conflict.rs::normalize` 同思路。
+/// 大小写折叠不在这层做：真正的 `.git` 目录不会被建成 `.GIT`，而前端正常流程
+/// 只经系统保存对话框，OS 给的不是短名；短名注入需要程序化传参，已被 CSP 挡掉。
 fn is_git_internal_path(path: &std::path::Path) -> bool {
-    path.components().any(|comp| comp.as_os_str() == ".git")
+    let resolved = match std::fs::canonicalize(path) {
+        Ok(canonical) => canonical,
+        Err(_) => normalize_lexically(path),
+    };
+    resolved
+        .components()
+        .any(|comp| comp.as_os_str() == ".git")
+}
+
+/// 纯词法折叠 `.` 与 `..`：`canonicalize` 在文件还不存在时（新建路径）会失败，
+/// 这时只用字符串方式把路径收一遍。跨盘符和符号链接交给前面的 `canonicalize`。
+fn normalize_lexically(path: &std::path::Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -454,5 +489,48 @@ mod tests {
         assert_eq!(entry.action, "changelog_write");
         assert_eq!(entry.backup_ref, result.backup_ref);
         assert!(matches!(entry.status, journal::Status::Ok));
+    }
+
+    /// `.git` 内部路径一律拒写：写 `.git/hooks/pre-commit` 等于任意代码执行，
+    /// 不能只靠前端一定走 dialog——纵深防御，挡在命令层
+    #[test]
+    fn a_git_internal_path_is_refused_for_write() {
+        let dir = repo();
+        let target = dir.path().join(".git").join("hooks").join("pre-commit");
+        // 不需要真的写，校验在 write_changelog 之前
+        assert!(
+            is_git_internal_path(&target),
+            "`.git/hooks/pre-commit` 必须被识别为 git 内部路径"
+        );
+        // 词法绕过：插一段 `.` 进去也得挡住
+        let dotted = dir.path().join(".git").join(".").join("config");
+        assert!(is_git_internal_path(&dotted), "`.` 绕过也得挡住");
+    }
+
+    /// 符号链接把外部目录指进 `.git` 子树时，canonicalize 之后仍要认出来
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_pointing_into_git_is_caught() {
+        let dir = repo();
+        // 在仓库里建个链接，指向 .git/config；canonicalize 会把它解析到 .git 子树
+        let link = dir.path().join("evil");
+        let target = dir.path().join(".git").join("config");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        assert!(
+            is_git_internal_path(&link),
+            "符号链接解析后落在 .git 子树里也要挡住"
+        );
+    }
+
+    /// 词法折叠兜底：目标文件还不存在时 canonicalize 会失败，此时仍要挡住 `..` 拼 `.git`
+    #[test]
+    fn a_nonexistent_path_with_dotdot_into_git_is_caught_lexically() {
+        let dir = repo();
+        // 不存在的路径，但词法上落在 .git 子树里
+        let target = dir.path().join("subdir").join("..").join(".git").join("config");
+        assert!(
+            is_git_internal_path(&target),
+            "canonicalize 失败时词法折叠也要识别出 .git 子树"
+        );
     }
 }

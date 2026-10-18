@@ -124,6 +124,20 @@ pub fn run(db: &Arc<Db>, request: Request, body: Body<'_>) -> Result<Outcome, Gi
 
     // 步骤 2：还原点 + 日志。空仓库没有 HEAD 可指，还原点就退化成"这个仓库还没有提交"
     let backup_ref = backup::create(&path, head_before.as_deref().unwrap_or(ZERO_OID))?;
+
+    // TOCTOU 收口：precheck 读 HEAD 之后、到这里之间，另一个进程（IDE / 终端 / 第二个实例）
+    // 仍可能挪动 HEAD。还原点是按 head_before 建的，要是此刻 HEAD 已经不是它，body 一跑
+    // 日志里的 head_before 就过期、还原点也指不对地方。这里再读一次比对，不一致就删掉刚建
+    // 的还原点、像 precheck 一样拒掉，不留任何痕迹（与 a_moved_head_is_refused 测试的语义一致）。
+    let head_now = head_sha(&path)?;
+    if head_now != head_before {
+        let _ = backup::drop(&path, &backup_ref);
+        return Err(GitError::HeadMoved {
+            expected: head_before.unwrap_or_else(|| "<空仓库>".into()),
+            actual: head_now.unwrap_or_default(),
+        });
+    }
+
     let journal_id = {
         let conn = lock(&db.conn);
         journal::start(

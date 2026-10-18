@@ -391,17 +391,23 @@ fn apply_patch(repo: &Path, patch: &str) -> Result<Vec<WorkingFile>, GitError> {
     list(repo)
 }
 
+/// 同一进程内补丁文件名的单调计数器。光靠 `subsec_nanos()` + pid 不够：Windows
+/// 时钟精度约 15ms，同秒内两次 `stage_hunks` 可能取到相同纳秒、pid 又相同，于是
+/// 两次并发暂存写到同一个补丁文件、互相覆盖。进程内原子计数保证每次都不同名。
+static PATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// 补丁落在 git 目录旁边的临时文件。放在 git 目录里：同一卷上 `git apply` 读它更快，
 /// 而清理失败也只是下次多一个文件。
 fn write_patch(repo: &Path, patch: &str) -> Result<String, GitError> {
     let dir = process::run(Some(repo), &["rev-parse", "--git-dir"])?.expect_success()?;
+    let seq = PATCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.subsec_nanos())
         .unwrap_or_default();
     let path = repo
         .join(std::path::Path::new(dir.trim()))
-        .join(format!("git-tidy-patch-{}-{unique}", std::process::id()));
+        .join(format!("git-tidy-patch-{}-{unique}-{seq}", std::process::id()));
     std::fs::write(&path, patch)
         .map_err(|err| GitError::Internal(format!("写补丁临时文件失败：{err}")))?;
     Ok(path.to_string_lossy().into_owned())
