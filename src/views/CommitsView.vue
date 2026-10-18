@@ -61,9 +61,31 @@ function loadMore() {
 /** 唯一的滚动容器：分支图与提交列表共享，不需要手动同步滚动 */
 const scrollEl = ref<HTMLElement | null>(null);
 
+/**
+ * 大仓库虚拟化的滚动窗口。分支图（CommitGraphPanel）拿到这两个值后只画可见行，
+ * 不再随加载页数线性增长 SVG 节点。两个值都 null 时分支图退回全量渲染。
+ * scrollTop 高频变化，用 rAF 节流到每帧一次，避免一帧内多次重算 renderPaths/renderDots。
+ */
+const graphScrollTop = ref(0);
+const graphViewportHeight = ref<number | null>(null);
+let scrollRaf = 0;
+function scheduleGraphScroll() {
+  if (scrollRaf !== 0) return;
+  scrollRaf = requestAnimationFrame(() => {
+    scrollRaf = 0;
+    const el = scrollEl.value;
+    if (el) graphScrollTop.value = el.scrollTop;
+  });
+}
+function measureViewport() {
+  const el = scrollEl.value;
+  if (el) graphViewportHeight.value = el.clientHeight;
+}
+
 function onScroll() {
   const el = scrollEl.value;
   if (!el) return;
+  scheduleGraphScroll();
   if (el.scrollHeight - el.scrollTop - el.clientHeight > LOAD_AHEAD_PX) return;
   loadMore();
 }
@@ -291,8 +313,17 @@ watch(
   },
 );
 
-onMounted(() => window.addEventListener("keydown", onKeyDown));
-onBeforeUnmount(() => window.removeEventListener("keydown", onKeyDown));
+onMounted(() => {
+  window.addEventListener("keydown", onKeyDown);
+  // 量一次可视高度喂给分支图虚拟窗口；窗口缩放时重测
+  measureViewport();
+  window.addEventListener("resize", measureViewport);
+});
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", onKeyDown);
+  window.removeEventListener("resize", measureViewport);
+  if (scrollRaf !== 0) cancelAnimationFrame(scrollRaf);
+});
 
 import { provideShell } from "@/shell";
 let releaseSearch: (() => void) | undefined;
@@ -361,6 +392,8 @@ onBeforeUnmount(() => {
                 :selected-sha="detail.sha"
                 :unpushed-shas="unpushedShas"
                 :merge-shas="mergeShas"
+                :scroll-top="graphScrollTop"
+                :viewport-height="graphViewportHeight"
               />
               <div v-else-if="!commitStore.graphError" class="graph-loading">
                 <n-spin size="small" />
