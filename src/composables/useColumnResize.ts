@@ -36,12 +36,6 @@ export function useColumnResize(group: string, specs: ColumnSpec[]) {
     widths[spec.key] = readStored(`${group}:${spec.key}`) ?? spec.defaultWidth;
   }
 
-  function resize(key: string, delta: number) {
-    const spec = specs.find((s) => s.key === key);
-    if (!spec || spec.flex) return;
-    widths[key] = Math.max(spec.minWidth, widths[key] + delta);
-  }
-
   /**
    * 直接作为模板的 pointerdown 处理器使用。
    *
@@ -119,5 +113,5 @@ export function useColumnResize(group: string, specs: ColumnSpec[]) {
     return specs.map((s) => (s.flex ? "1fr" : `${widths[s.key] ?? s.defaultWidth}px`)).join(" ");
   }
 
-  return { widths, resize, startResize, resetColumn, gridTemplate };
+  return { widths, startResize, resetColumn, gridTemplate };
 }

@@ -181,7 +181,7 @@ watch(() => props.file.path, load, { immediate: true });
     <n-empty v-else-if="hunkCount === 0" size="small" description="这个文件没有未暂存的改动" />
 
     <template v-else>
-      <div v-for="(hunk, index) in diff?.hunks ?? []" :key="index" class="hunk">
+      <div v-for="(hunk, index) in diff?.hunks ?? []" :key="`${hunk.oldStart}-${hunk.newStart}`" class="hunk">
         <div class="hunk-head">
           <n-checkbox
             :checked="isWholeHunkPicked(index)"

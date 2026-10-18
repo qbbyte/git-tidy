@@ -152,8 +152,6 @@ export const useDetailStore = defineStore("detail", () => {
   return {
     sha,
     row,
-    rowLoading,
-    rowError,
     detail,
     loading,
     error,

@@ -45,7 +45,9 @@ const conformant = ref<"any" | "yes" | "no">(
   props.filter.conformant === undefined ? "any" : props.filter.conformant ? "yes" : "no",
 );
 
-/** store 里的条件被别处改掉（例如点了「清空」）时，草稿要跟上，不然会显示旧值 */
+/** store 里的条件被别处改掉（例如点了「清空」）时，草稿要跟上，不然会显示旧值。
+ * store 总是整体替换 filter（commits.ts 的 applyFilter/clearFilter），浅 watch 就够；
+ * deep: true 会把 filter 的每个字段都遍历一遍，纯属浪费。 */
 watch(
   () => props.filter,
   (next) => {
@@ -58,7 +60,6 @@ watch(
     pickedTypes.value = next.types ?? [];
     conformant.value = next.conformant === undefined ? "any" : next.conformant ? "yes" : "no";
   },
-  { deep: true },
 );
 
 /** 分支/标签补全。ref 名允许重名（本地 feat/x 与 origin/feat/x），所以带上来源前缀 */

@@ -245,9 +245,8 @@ export const FONT_MONO = [
   "monospace",
 ].join(", ");
 
-/** 圆角：控件一个小、卡片一个大。超过这两个值在密集列表里会显得松垮 */
+/** 控件的圆角。超过这个值在密集列表里会显得松垮 */
 export const RADIUS_CONTROL = "6px";
-export const RADIUS_CARD = "6px";
 
 /**
  * 提交列表的行高。

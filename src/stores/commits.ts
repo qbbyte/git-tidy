@@ -79,7 +79,11 @@ export const useCommitStore = defineStore("commits", () => {
       error.value =
         err instanceof GitTidyError ? err : new GitTidyError("unknown", String(err));
     } finally {
-      if (sameFilter(shot, filter.value)) loading.value = false;
+      // loading 必须在这里关掉：filter 在请求飞行期间变过的话，sameFilter 会是 false，
+      // 原本想"让新的那次 fetchPage 负责关 loading"——但万一新请求没发起（竞态、或
+      // 只是状态联动改了 filter），loading 就会永久卡在 true，底部 spinner 一直转。
+      // fetchPage 开头会无条件重新设 loading=true，所以这里无条件关是安全的。
+      loading.value = false;
     }
   }
 

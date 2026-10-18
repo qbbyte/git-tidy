@@ -78,9 +78,12 @@ export async function requestCommitMessage(
   }
 
   const data = (await response.json().catch(() => null)) as {
-    choices?: { message?: { content?: string } }[];
+    choices?: { message?: { content?: unknown } }[];
   } | null;
-  const content = data?.choices?.[0]?.message?.content?.trim();
+  // content 在 OpenAI 规范里是 string，但 tool-call 类响应里会是数组（甚至对象）；
+  // 不判类型直接 .trim() 会抛 "content.trim is not a function"，盖掉下面的友好文案。
+  const rawContent = data?.choices?.[0]?.message?.content;
+  const content = typeof rawContent === "string" ? rawContent.trim() : "";
   if (!content) {
     throw new Error("AI 返回为空，或响应不是 OpenAI 兼容格式，请检查 Base URL 与模型名");
   }

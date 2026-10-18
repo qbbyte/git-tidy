@@ -106,8 +106,17 @@ export type HunkChoice = "ours" | "theirs" | "base" | "custom";
  *
  * 拼出来的结果就是用户看到、也将写回磁盘的那一份，不做行尾规范化——
  * 用户在编辑器里怎么看到的就怎么存。
+ *
+ * `choices` 的长度必须等于冲突块数，否则抛错：长度对不上的拼装只会拼出一份
+ * 看起来合理、其实少了内容的合并——那比报错糟糕得多（用户会直接写回磁盘）。
  */
 export function assemble(parsed: ParsedConflict, choices: (HunkChoice | null)[], customText: string[] = []): string {
+  if (choices.length !== parsed.hunk.length) {
+    throw new Error(
+      `冲突块选择数（${choices.length}）与冲突块数（${parsed.hunk.length}）不一致，` +
+        "不拼装残缺结果",
+    );
+  }
   const out: string[] = [...parsed.clean[0]];
   parsed.hunk.forEach((hunk, index) => {
     const choice = choices[index];
@@ -116,7 +125,6 @@ export function assemble(parsed: ParsedConflict, choices: (HunkChoice | null)[],
     else if (choice === "base") out.push(...hunk.base);
     else if (choice === "custom") out.push(...customText);
     // null：还没决定，这一块留空。界面上不会走到这一步，续跑前会被挡住
-    out.push(...[]);
     const next = parsed.clean[index + 1];
     if (next) out.push(...next);
   });

@@ -1,4 +1,4 @@
-import { computed, ref } from "vue";
+import { computed, ref, shallowRef } from "vue";
 import { defineStore } from "pinia";
 import { GitTidyError } from "@/api/client";
 import {
@@ -30,7 +30,10 @@ export const useReposStore = defineStore("repos", () => {
   const repos = ref<Repo[]>([]);
   const currentId = ref<number | null>(null);
   const info = ref<RepoInfo | null>(null);
-  const workingFiles = ref<WorkingFile[]>([]);
+  // shallowRef：workingFiles 永远整体替换（refreshStatus / stage / unstage 都覆盖赋值），
+  // 从不原地改某个文件的字段。深追踪会进到每个 WorkingFile 的状态位，几百个文件 × 多字段
+  // 的依赖收集纯属浪费。整体替换时 shallowRef 照样触发响应。
+  const workingFiles = shallowRef<WorkingFile[]>([]);
   /** 打开仓库时扫到的全部引用（本地分支 / 远程跟踪分支 / 标签） */
   const refs = ref<Ref[]>([]);
   /** 仓库级状态摘要：当前分支、跟踪与 ahead/behind、中断态（§7.1） */

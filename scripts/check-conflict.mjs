@@ -90,5 +90,22 @@ check(
   "第一行\n我拼的\n最后一行",
 );
 
+// 选择数与块数对不上必须抛错：宁可报错也不拼出少了内容的合并写回磁盘
+let mismatchThrew = false;
+try {
+  assemble(parsedMerge, []);
+} catch {
+  mismatchThrew = true;
+}
+check("选择数少于块数抛错", mismatchThrew, true);
+
+let tooManyThrew = false;
+try {
+  assemble(parsedTwo, ["ours", "theirs", "ours"]);
+} catch {
+  tooManyThrew = true;
+}
+check("选择数多于块数抛错", tooManyThrew, true);
+
 console.log(failed === 0 ? "\n全部通过" : `\n${failed} 条失败`);
 process.exit(failed === 0 ? 0 : 1);

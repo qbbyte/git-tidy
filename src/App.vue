@@ -262,6 +262,18 @@ onBeforeUnmount(() => {
   cancelProgress?.();
 });
 
+// 切换仓库时把写状态收口：上个仓库的冲突列表、还原点、远程进度条都是上个仓库的快照，
+// 挂到新仓库上会误导（中断态 banner 会拿旧仓库的冲突数说事）。换完清掉再按新仓库重读。
+// 首次打开仓库（从 null 变成 id）也要触发 loadAll——否则冲突从不加载，hasConflicts 一直读 []。
+watch(
+  () => repos.currentId,
+  () => {
+    writes.clearForRepo();
+    void writes.loadAll();
+  },
+  { immediate: true },
+);
+
 // 全局错误边界：捕获组件树里未被 try/catch 接住的异常，渲染兜底 UI 而非白屏。
 // 已经被各 store 的 wrapError() 处理的错误不会走到这里——只有 Vue 渲染、
 // 生命周期钩子或未经包裹的同步异常才会触发。
