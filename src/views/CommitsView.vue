@@ -184,12 +184,6 @@ const menuOptions = computed<DropdownOption[]>(() => {
         { label: "hard：丢弃这条之后的一切", key: "reset:hard", disabled: !writable },
       ],
     },
-    { type: "divider", key: "divider-1" },
-    {
-      label: "从这里开始改写",
-      key: "rewrite",
-      disabled: !writable || commit.id === repos.info?.headCommit,
-    },
     { label: "复制 sha", key: "copy-sha" },
     { label: "复制标题", key: "copy-subject" },
   ];
@@ -210,7 +204,6 @@ function onMenuSelect(key: string) {
   if (!commit) return;
   if (key === "copy-sha") { void copyText(commit.id, "提交号"); return; }
   if (key === "copy-subject") { void copyText(commit.subject, "标题"); return; }
-  if (key === "rewrite") { void writes.openRewrite(commit.id); return; }
   const run = async () => {
     if (key === "pick") await writes.pick(commit.id);
     else if (key === "revert") await writes.revert(commit.id, null);

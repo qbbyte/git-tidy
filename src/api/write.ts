@@ -18,53 +18,11 @@ export interface Deletable {
   merged: boolean;
 }
 
-/** 一条 stash，对应 Rust 侧 `git::stash::StashEntry`。 */
-export interface StashEntry {
-  /** `stash@{0}` 这种引用名，界面上的动作直接用它，不自己数序号 */
-  reference: string;
-  message: string;
-  branch: string;
-  /** Unix 秒 */
-  time: number;
-}
-
 /** 一次远程操作的结果，对应 Rust 侧 `git::sync::SyncReport`。 */
 export interface SyncReport {
   action: string;
   summary: string[];
   updated: string[];
-}
-
-/** 写操作日志的一条，对应 Rust 侧 `commands::write::WriteOpView`。 */
-export interface WriteOpEntry {
-  id: number;
-  repoId: number;
-  /** Unix 秒 */
-  ts: number;
-  action: string;
-  affectedFrom: string | null;
-  affectedTo: string | null;
-  backupRef: string;
-  headBefore: string | null;
-  headAfter: string | null;
-  /** ok / rolled_back / interrupted，中文说法由 Rust 侧一并给出 */
-  status: "ok" | "rolled_back" | "interrupted";
-  statusLabel: string;
-  detail: string | null;
-}
-
-/** 撤销的结果，对应 Rust 侧 `write::guard::UndoReport`。 */
-export interface UndoReport {
-  action: string;
-  backupRef: string;
-  headBefore: string;
-  headAfter: string;
-}
-
-/** 一个还原点，对应 Rust 侧 `write::backup::Backup`。 */
-export interface Backup {
-  reference: string;
-  sha: string;
 }
 
 /** 这个文件能不能行级暂存，以及不能做时的原因（§7.8 的硬边界）。 */
@@ -176,37 +134,6 @@ export function tagCreate(repoId: number, name: string, message: string | null) 
 
 export function tagDelete(repoId: number, name: string) {
   return call<Outcome>("tag_delete", { id: repoId, name });
-}
-
-// ---------------------------------------------------------------- stash（§7.9）
-
-export function stashList(repoId: number) {
-  return call<StashEntry[]>("stash_list", { id: repoId });
-}
-
-export function stashPush(
-  repoId: number,
-  paths: string[] | null,
-  includeUntracked: boolean,
-  message: string | null,
-) {
-  return call<Outcome>("stash_push", { id: repoId, paths, includeUntracked, message });
-}
-
-export function stashApply(repoId: number, reference: string) {
-  return call<Outcome>("stash_apply", { id: repoId, reference });
-}
-
-export function stashPop(repoId: number, reference: string) {
-  return call<Outcome>("stash_pop", { id: repoId, reference });
-}
-
-export function stashDrop(repoId: number, reference: string) {
-  return call<Outcome>("stash_drop", { id: repoId, reference });
-}
-
-export function stashBranch(repoId: number, reference: string, name: string) {
-  return call<Outcome>("stash_branch", { id: repoId, reference, name });
 }
 
 // ---------------------------------------------------------------- 摘取 / 回滚 / 复位（§7.11）
@@ -337,20 +264,6 @@ export interface Conflict {
   sides: ConflictSides;
 }
 
-/** 解决一个冲突文件的方式。`text` 就是用户看到的，写回去的就是它 */
-export type Resolution = { how: "ours" } | { how: "theirs" } | { how: "text"; text: string };
-
-/** 解决之后的结果。带上剩余卡片，省一次 IPC */
-export interface ResolvedConflict {
-  backupRef: string;
-  headBefore: string | null;
-  headAfter: string | null;
-  journalId: number;
-  /** 还剩几个没解决 */
-  remaining: number;
-  conflicts: Conflict[];
-}
-
 /** 续跑的结果。`finished` 为 false 时说明下一个提交又冲突了，中断态还在 */
 export interface Continued {
   backupRef: string;
@@ -368,15 +281,6 @@ export function conflictList(repoId: number) {
   return call<Conflict[]>("conflict_list", { id: repoId });
 }
 
-export function conflictResolve(repoId: number, path: string, how: Resolution) {
-  return call<ResolvedConflict>("conflict_resolve", { id: repoId, path, how });
-}
-
-/** 「接受删除」：改删/删改冲突里有一方已经把这个文件删了 */
-export function conflictAcceptDeletion(repoId: number, path: string) {
-  return call<ResolvedConflict>("conflict_accept_deletion", { id: repoId, path });
-}
-
 /**
  * 全部标记完之后续跑。
  *
@@ -386,82 +290,7 @@ export function conflictContinue(repoId: number, message: string | null = null) 
   return call<Continued>("conflict_continue", { id: repoId, message });
 }
 
-// ---------------------------------------------------------------- 交互式改写（§7.14）
-/** todo 的一个动作。`squash`/`fixup` 并进前一条，`drop` 真的丢掉改动 */
-export type RewriteAction = "pick" | "reword" | "squash" | "fixup" | "drop";
-
-export interface PlanEntry {
-  sha: string;
-  subject: string;
-  authorName: string;
-  authorEmail: string;
-  /** ISO 8601。压缩时由 Rust 侧原样还回去 */
-  authoredAt: string;
-}
-
-export interface TodoItem {
-  sha: string;
-  action: RewriteAction;
-  /** 只有 `reword` 用得上：界面给的新提交信息 */
-  message?: string | null;
-}
-
-/** 改写前先看区间有多大。`large` 为真时界面要先提示分段再让人确认 */
-export interface PlanSize {
-  count: number;
-  large: boolean;
-}
-
-export interface RewriteStep {
-  sha: string;
-  action: RewriteAction;
-  /** 压缩与改信息之后提交号一定变，所以每条都报新的 */
-  produced: string;
-}
-
-export interface RewriteReport {
-  oldHead: string;
-  newHead: string;
-  /** 成功时已删掉；失败时留在仓库里供诊断 */
-  tempBranch: string;
-  steps: RewriteStep[];
-  stoppedAt: string | null;
-}
-
-/** todo 的初稿。读操作，不进 write_guard */
-export function rewritePlan(repoId: number, base: string, head: string) {
-  return call<PlanEntry[]>("rewrite_plan", { id: repoId, base, head });
-}
-
-export function rewritePlanSize(repoId: number, base: string, head: string) {
-  return call<PlanSize>("rewrite_plan_size", { id: repoId, base, head });
-}
-
-export function rewriteRun(
-  repoId: number,
-  base: string,
-  todo: TodoItem[],
-  expectedHead: string | null,
-) {
-  return call<[Outcome, RewriteReport]>("rewrite_run", { id: repoId, base, todo, expectedHead });
-}
-
-// ---------------------------------------------------------------- 日志与撤销（§7.17）
-
-export function writeJournal(repoId: number, limit = 50) {
-  return call<WriteOpEntry[]>("write_journal", { id: repoId, limit });
-}
-
-export function writeBackups(repoId: number) {
-  return call<Backup[]>("write_backups", { id: repoId });
-}
-
-/** 撤销上一步。HEAD 不在日志记录的位置时会被拒，界面据此提示去 reflog 找 */
-export function writeUndo(repoId: number) {
-  return call<UndoReport>("write_undo", { id: repoId });
-}
-
-/** 远程命令与改写的进度事件名，与 Rust 侧 `commands::write::SYNC_PROGRESS_EVENT` 一致 */
+/** 远程命令的进度事件名，与 Rust 侧 `commands::write::SYNC_PROGRESS_EVENT` 一致 */
 export const SYNC_PROGRESS_EVENT = "sync-progress";
 
 export interface SyncProgress {
