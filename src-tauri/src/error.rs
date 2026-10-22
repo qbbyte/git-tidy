@@ -21,8 +21,27 @@ pub enum GitError {
     NotConformant {
         violations: Vec<crate::config::check::Violation>,
     },
+    /// 拆分提交里某一组的提交信息不合规。与 `NotConformant` 分开是为了带上组号：
+    /// 一次要提交好几组时，只说"信息不合规"用户不知道该改哪一组。
+    GroupNotConformant {
+        index: usize,
+        subject: String,
+        violations: Vec<crate::config::check::Violation>,
+    },
+    /// 拆分提交的分组结构不合法：路径不存在、同一文件分到两组、有文件没分组等。
+    /// 这些都在动手之前拒绝，仓库一动不动。
+    BadSplit { detail: String },
+    /// 拆分提交执行到第 N 组时 git 失败。批次已经整体回退（见 `write::guard` 的批次作用域），
+    /// 错误里带组号，用户才知道是哪一组的信息或改动有问题。
+    SplitFailed {
+        group: usize,
+        subject: String,
+        detail: String,
+    },
     /// 索引里没有任何已暂存的改动
     NothingStaged,
+    /// 工作区里没有未提交的改动，没有可拆分的内容
+    NothingToSplit,
     /// 仓库停在 merge / rebase / cherry-pick / revert 的中断态上（§7.3）。
     /// 哪一种由 state 带出去：界面据此决定提示条文案，也据此禁用写入口。
     OperationInProgress { state: crate::git::refs::Interrupt },
@@ -75,7 +94,11 @@ impl GitError {
             Self::BadRepoUrl => "bad_repo_url",
             Self::GitFailed { .. } => "git_failed",
             Self::NotConformant { .. } => "message_not_conformant",
+            Self::GroupNotConformant { .. } => "group_message_not_conformant",
+            Self::BadSplit { .. } => "bad_split",
+            Self::SplitFailed { .. } => "split_failed",
             Self::NothingStaged => "nothing_staged",
+            Self::NothingToSplit => "nothing_to_split",
             Self::OperationInProgress { .. } => "operation_in_progress",
             Self::NotClean { .. } => "not_clean",
             Self::ConcurrentEdit { .. } => "concurrent_edit",
@@ -120,7 +143,30 @@ impl GitError {
                     format!("提交信息不符合本仓库规范：{}", titles.join("；"))
                 }
             }
+            Self::GroupNotConformant {
+                index,
+                subject,
+                violations,
+            } => {
+                let titles: Vec<String> = violations.iter().map(|v| v.title.clone()).collect();
+                format!(
+                    "第 {} 组「{}」的提交信息不符合本仓库规范：{}",
+                    index + 1,
+                    short_text(subject, 40),
+                    titles.join("；")
+                )
+            }
+            Self::BadSplit { detail } => format!("拆分提交的分组不合法：{detail}"),
+            Self::SplitFailed {
+                group,
+                subject,
+                detail,
+            } => format!(
+                "第 {group} 组「{}」提交失败，本次拆分已整体回退：{detail}",
+                short_text(subject, 40)
+            ),
             Self::NothingStaged => "索引里没有任何已暂存的改动，先在「变更」列表里勾上要提交的文件".into(),
+            Self::NothingToSplit => "工作区里没有未提交的改动，没有可拆分的内容".into(),
             Self::OperationInProgress { state } => {
                 let label = state.label();
                 format!("{label}：请先完成或中止这次操作，再使用工具的提交")
@@ -164,6 +210,15 @@ impl GitError {
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
+            Self::GroupNotConformant { violations, .. } => Some(
+                violations
+                    .iter()
+                    .map(|v| format!("{}：{}", v.title, v.hint))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            Self::BadSplit { detail } => Some(detail.clone()),
+            Self::SplitFailed { detail, .. } => Some(detail.clone()),
             Self::NotClean { detail } => Some(detail.clone()),
             Self::ConcurrentEdit { detail } => Some(detail.clone()),
             Self::VerificationFailed { detail } => Some(detail.clone()),
@@ -191,6 +246,15 @@ impl fmt::Debug for GitError {
 /// 提交号在错误文案里只给前 8 位：两个 40 位串并排排出来没人读得下去
 fn short(sha: &str) -> String {
     sha.chars().take(8).collect()
+}
+
+/// 报错里引用用户输入（提交标题、路径）时截短：一行错误不该被一个超长标题占满。
+fn short_text(text: &str, limit: usize) -> String {
+    let mut snippet: String = text.chars().take(limit).collect();
+    if snippet.chars().count() < text.chars().count() {
+        snippet.push('…');
+    }
+    snippet
 }
 
 impl From<std::io::Error> for GitError {

@@ -41,6 +41,8 @@ pub fn run() {
             commands::commit::commit_list,
             commands::commit::commit_show,
             commands::commit::commit_create,
+            commands::commit::commit_split_context,
+            commands::commit::commit_split,
             commands::detail::commit_detail,
             commands::diff::commit_file_diff,
             commands::diff::commit_diff,

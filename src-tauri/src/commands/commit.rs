@@ -6,8 +6,10 @@ use crate::config::spec;
 use crate::error::GitError;
 use crate::git::commit::{self, Draft};
 use crate::git::log::{self, Commit, CommitPage};
+use crate::git::split::{self, Group};
 use crate::store::db::{query, Db};
 use crate::store::repos::{self, RepoKind};
+use crate::write::guard::{self, Outcome};
 
 /// 一页最多这么多条。前端要更多也只给这么多，防止一次 IPC 塞进整个历史。
 /// 图那一页（commands/graph.rs）用的是同一个数：两边必须同页同宽，行才对得上。
@@ -78,4 +80,68 @@ pub async fn commit_create(
     })
     .await
     .map_err(GitError::internal)?
+}
+
+/// 拆分提交的原料：全部未提交改动、文件清单与 diff。只读，不进 write_guard。
+#[tauri::command]
+pub async fn commit_split_context(
+    state: State<'_, Arc<Db>>,
+    id: i64,
+) -> Result<split::Context, GitError> {
+    let path = query(state.inner().clone(), move |conn| {
+        repos::ensure_worktree(conn, id)
+    })
+    .await?;
+    tauri::async_runtime::spawn_blocking(move || split::context(&path))
+        .await
+        .map_err(GitError::internal)?
+}
+
+/// 一次创建多条提交。整批放在 `CommitBatch` 作用域里：
+/// 任何一组失败都会软回退 HEAD 并还原索引，工作区里的原料原地不动。
+#[tauri::command]
+pub async fn commit_split(
+    state: State<'_, Arc<Db>>,
+    id: i64,
+    groups: Vec<Group>,
+    expected_head: Option<String>,
+) -> Result<SplitReport, GitError> {
+    let db = state.inner().clone();
+    let path = query(db.clone(), move |conn| repos::ensure_worktree(conn, id)).await?;
+
+    tauri::async_runtime::spawn_blocking(move || -> Result<SplitReport, GitError> {
+        // guard 的 expected_head 比对只在 Some 时生效：空仓库读到的 None 会在那里整段跳过。
+        // 预览期间别处若建了第一个提交，这里显式拒掉，否则拆分会在一个用户没看过的历史上继续叠。
+        if expected_head.is_none() {
+            if let Some(actual) = crate::git::graph::head_sha(&path)? {
+                return Err(GitError::HeadMoved {
+                    expected: "<空仓库>".into(),
+                    actual,
+                });
+            }
+        }
+        let spec = spec::load(&path);
+        let mut commits = Vec::new();
+        let outcome = guard::run(
+            &db,
+            guard::Request::new(id, path.clone(), "commit_split")
+                .expecting_head(expected_head)
+                .in_commit_batch_scope(),
+            &mut || {
+                commits = split::commit_groups(&path, &spec, &groups)?;
+                Ok(())
+            },
+        )?;
+        Ok(SplitReport { outcome, commits })
+    })
+    .await
+    .map_err(GitError::internal)?
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitReport {
+    #[serde(flatten)]
+    pub outcome: Outcome,
+    pub commits: Vec<Commit>,
 }

@@ -5,7 +5,8 @@ use crate::store::db::sqlite_failure;
 
 /// 一条写操作日志（§7.17）。
 ///
-/// `detail` 存失败原文或说明，不存凭据：远程命令的 stderr 里可能带 URL 里的 token，
+/// `detail` 存失败原文或说明；批量提交成功时存 `index-tree:<sha>`（执行前的索引树），
+/// 撤销据此还原暂存态。不存凭据：远程命令的 stderr 里可能带 URL 里的 token，
 /// 写进日志就等于落盘（M2 的远程命令自己先脱敏再交给这里）。
 #[derive(Debug, Clone)]
 pub struct WriteOp {

@@ -39,6 +39,12 @@ pub enum Scope {
     /// - 失败不回滚：回滚是 `reset --hard` 回 HEAD，会把用户已经解好的其他冲突一起抹掉。
     ///   停下来让人看见实际状态，比"假装什么都没发生"要有用。
     Conflict,
+    /// 一次创建多条提交的批量操作（AI 拆分提交）。
+    ///
+    /// 失败时**不能**用 `reset --hard`：工作区里的改动正是这批提交的原料，hard 会连它们
+    /// 一起抹掉。这里在动手前记下索引树，失败时 `reset --soft` 回 HEAD 再 `read-tree`
+    /// 还原索引，工作区一动不动。成功时也把索引树记进日志，撤销才能连暂存态一起还原。
+    CommitBatch,
 }
 
 impl Request {
@@ -59,6 +65,12 @@ impl Request {
     /// 标记为冲突解决器里的写操作。见 `Scope::Conflict` 里的两条理由。
     pub fn in_conflict_scope(mut self) -> Request {
         self.scope = Scope::Conflict;
+        self
+    }
+
+    /// 标记为批量提交。见 `Scope::CommitBatch`：失败软回滚，成功留下索引树供撤销。
+    pub fn in_commit_batch_scope(mut self) -> Request {
+        self.scope = Scope::CommitBatch;
         self
     }
 
@@ -116,6 +128,13 @@ pub fn run(db: &Arc<Db>, request: Request, body: Body<'_>) -> Result<Outcome, Gi
 
     let head_before = head_sha(&path)?;
     let branch = current_branch(&path)?;
+    // 批量提交：先把索引快照下来。失败时靠它还原暂存区，成功时靠它支持软撤销。
+    // `write-tree` 只写对象库、不动引用，放在还原点与日志之前，失败就什么都不留。
+    let batch_index = if request.scope == Scope::CommitBatch {
+        Some(write_tree(&path)?)
+    } else {
+        None
+    };
     let head_before_tree = if request.verify_tree {
         tree_of(&path, head_before.as_deref())?
     } else {
@@ -136,6 +155,17 @@ pub fn run(db: &Arc<Db>, request: Request, body: Body<'_>) -> Result<Outcome, Gi
             expected: head_before.unwrap_or_else(|| "<空仓库>".into()),
             actual: head_now.unwrap_or_default(),
         });
+    }
+    // 索引同样可能被别的进程改过。批量提交拿旧快照回滚会覆盖别人刚暂存的内容，
+    // 所以动手前再算一次树；不一致就删掉还原点、什么都不做。
+    if let Some(tree) = batch_index.as_deref() {
+        let tree_now = write_tree(&path)?;
+        if tree_now != tree {
+            let _ = backup::drop(&path, &backup_ref);
+            return Err(GitError::ConcurrentEdit {
+                detail: "暂存区在准备提交时被别处改过，已中止".into(),
+            });
+        }
     }
 
     let journal_id = {
@@ -178,14 +208,17 @@ pub fn run(db: &Arc<Db>, request: Request, body: Body<'_>) -> Result<Outcome, Gi
                 }
             }
 
-            // 步骤 6：成功也要记
+            // 步骤 6：成功也要记。批量提交额外记下执行前的索引树，撤销时据此还原暂存态。
+            let success_detail = batch_index
+                .as_deref()
+                .map(|tree| format!("index-tree:{tree}"));
             let conn = lock(&db.conn);
             journal::finish(
                 &conn,
                 journal_id,
                 journal::Status::Ok,
                 head_after.as_deref(),
-                None,
+                success_detail.as_deref(),
             )?;
             Ok(Outcome {
                 action: request.action.to_string(),
@@ -199,12 +232,23 @@ pub fn run(db: &Arc<Db>, request: Request, body: Body<'_>) -> Result<Outcome, Gi
             // 步骤 5：失败回滚。冲突这类"半完成序列"不回滚——它停在中断态上，
             // 回滚反而会把用户已经解好的冲突抹掉；这种情况留给 M3 的解决器续跑。
             // 解决器自己的写操作同样不回滚，见 `Scope::Conflict`。
+            // 批量提交是事务性的：即便体里冒出中断态，也要把已建的提交退干净，
+            // 否则用户会看到"一半提交 + 一个中断态"，比整体回退更难收拾。
             let stays_put = request.scope == Scope::Conflict
-                || matches!(&err, GitError::OperationInProgress { .. });
+                || (request.scope != Scope::CommitBatch
+                    && matches!(&err, GitError::OperationInProgress { .. }));
             let status = if stays_put {
                 journal::Status::Interrupted
             } else {
-                rollback(&path, head_before.as_deref(), branch.as_deref())?;
+                match request.scope {
+                    // 批量提交：HEAD 软回退 + 索引树还原，工作区一动不动
+                    Scope::CommitBatch => rollback_batch(
+                        &path,
+                        head_before.as_deref(),
+                        batch_index.as_deref().expect("CommitBatch 一定抓过索引树"),
+                    )?,
+                    _ => rollback(&path, head_before.as_deref(), branch.as_deref())?,
+                }
                 journal::Status::RolledBack
             };
             let head_now = head_sha(&path)?;
@@ -267,6 +311,28 @@ pub fn undo_last(
         head_before: head_before.to_string(),
         head_after: head_after.to_string(),
     };
+
+    // 批量提交在成功日志里留了执行前的索引树。撤销它不能用 reset --hard——那会把
+    // 用户刚被提交的工作区内容一起抹掉；软回退 HEAD 再读回索引，文件与暂存态都回来。
+    if let Some(tree) = entry
+        .detail
+        .as_deref()
+        .and_then(|detail| detail.strip_prefix("index-tree:"))
+    {
+        crate::git::process::run(Some(&path), &["reset", "--soft", head_before])?.expect_success()?;
+        crate::git::process::run(Some(&path), &["read-tree", tree])?.expect_success()?;
+        let _ = backup::drop(&path, &entry.backup_ref);
+        let conn = lock(&db.conn);
+        journal::finish(
+            &conn,
+            entry.id,
+            journal::Status::RolledBack,
+            Some(head_before),
+            Some("已撤销批量提交，暂存状态已还原"),
+        )?;
+        return Ok(report);
+    }
+
     crate::git::process::run(Some(&path), &["reset", "--hard", head_before])?.expect_success()?;
 
     // 还原点完成使命后删掉；但先复制一份到报告里，用户还能从日志里读到它
@@ -293,8 +359,8 @@ pub struct UndoReport {
 
 /// 步骤 1 的前置校验。三件事都在这里挡掉：中断态、脏工作区、HEAD 被别人挪了。
 fn precheck(request: &Request) -> Result<(), GitError> {
-    // 中断态在 Standalone 下是硬错误；在 Conflict 下正是我们要工作的地方
-    if request.scope == Scope::Standalone {
+    // 中断态在 Conflict 下正是我们要工作的地方；其余场合（含批量提交）都不能开始
+    if request.scope != Scope::Conflict {
         let state = refscan::interrupt(&request.path)?;
         if state.kind != refscan::Interrupt::None {
             return Err(GitError::OperationInProgress { state: state.kind });
@@ -357,6 +423,46 @@ fn rollback(path: &Path, head_before: Option<&str>, branch: Option<&str>) -> Res
             Ok(())
         }
     }
+}
+
+/// 批量提交失败时的回滚：只把 HEAD 与索引退回去，**工作区一律不动**。
+///
+/// 工作区里的改动就是这批提交的原料，`reset --hard` 会把它们连同已提交的部分一起抹掉。
+/// `reset --soft` 只挪 HEAD（及当前分支），`read-tree` 只换索引，两者都不碰文件。
+///
+/// 空仓库要单独处理：`reset --soft` 需要目标提交，而执行前根本没有 HEAD。这时把执行中
+/// 建出来的分支引用删掉，HEAD 的符号引用仍在，仓库回到"未出生"状态。
+fn rollback_batch(
+    path: &Path,
+    head_before: Option<&str>,
+    index_tree: &str,
+) -> Result<(), GitError> {
+    match head_before {
+        Some(sha) => {
+            crate::git::process::run(Some(path), &["reset", "--soft", sha])?.expect_success()?;
+        }
+        None => {
+            let branch = current_branch(path)?.ok_or_else(|| {
+                GitError::Internal("空仓库的批量提交回滚时找不到当前分支".into())
+            })?;
+            // 执行体可能一条提交都没建成；`update-ref -d` 对不存在的 ref 是空操作
+            crate::git::process::run(
+                Some(path),
+                &["update-ref", "-d", &format!("refs/heads/{branch}")],
+            )?
+            .expect_success()?;
+        }
+    }
+    // 不带 -u 的 read-tree 只重建索引，工作区保持原样
+    crate::git::process::run(Some(path), &["read-tree", index_tree])?.expect_success()?;
+    Ok(())
+}
+
+/// 当前索引对应的 tree 对象。批量提交在动手前拍一张，失败/撤销时用来还原暂存区。
+/// 索引里有未合并条目时 git 会直接拒绝——那种仓库本来就不该走提交路径。
+fn write_tree(path: &Path) -> Result<String, GitError> {
+    let out = crate::git::process::run(Some(path), &["write-tree"])?.expect_success()?;
+    Ok(out.trim().to_string())
 }
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
@@ -690,5 +796,167 @@ mod tests {
         let head = head_sha(dir.path()).expect("head").expect("有提交");
         let err = undo_last(&db, 42, dir.path().to_path_buf(), head).expect_err("没有可撤销的");
         assert!(matches!(err, GitError::NothingToUndo), "{err:?}");
+    }
+
+    /// 批量提交失败时**绝不能** `reset --hard`：工作区里那些改动正是这批提交的原料。
+    /// HEAD 与索引要回到执行前，文件一个字节都不能动。
+    #[test]
+    fn a_failing_batch_restores_head_and_index_but_keeps_the_worktree() {
+        let dir = repo();
+        let (_tmp, db) = db();
+        let head_before = head_sha(dir.path()).expect("head").expect("有提交");
+
+        std::fs::write(dir.path().join("a.txt"), "批次原料\n").expect("write");
+        std::fs::write(dir.path().join("b.txt"), "已暂存\n").expect("write");
+        git_in(dir.path(), &["add", "b.txt"]);
+        let index_before = write_tree(dir.path()).expect("write-tree");
+
+        let result = {
+            let mut body = || {
+                // 模拟第一组：正常提交会连暂存区里的 b.txt 一起带走
+                git_in(dir.path(), &["add", "-A"]);
+                git_in(dir.path(), &["commit", "-q", "-m", "feat: 半批"]);
+                Err(GitError::GitFailed {
+                    stderr: "第二组故意失败".into(),
+                })
+            };
+            run(&db, request(&dir, "commit_split").in_commit_batch_scope(), &mut body)
+        };
+
+        let err = result.expect_err("第二组失败，整批必须失败");
+        assert!(format!("{err:?}").contains("第二组故意失败"), "{err:?}");
+        assert_eq!(
+            head_sha(dir.path()).expect("head").as_deref(),
+            Some(head_before.as_str()),
+            "HEAD 要退回批次开始前"
+        );
+        assert_eq!(
+            write_tree(dir.path()).expect("write-tree"),
+            index_before,
+            "索引要还原成批次开始前的树"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).expect("read"),
+            "批次原料\n",
+            "工作区里的原材料不能被回滚抹掉"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.txt")).expect("read"),
+            "已暂存\n"
+        );
+        let entry = journal::last(&lock(&db.conn), 1).expect("last").expect("有一条");
+        assert_eq!(entry.status, journal::Status::RolledBack);
+    }
+
+    /// 批量提交成功时日志要留下执行前的索引树；撤销据此软回退，
+    /// 既退掉提交，又让用户原来的暂存/未暂存状态原样回来。
+    #[test]
+    fn a_successful_batch_records_the_index_tree_and_undo_restores_it() {
+        let dir = repo();
+        let (_tmp, db) = db();
+        let head_before = head_sha(dir.path()).expect("head").expect("有提交");
+
+        std::fs::write(dir.path().join("a.txt"), "a 的批次改动\n").expect("write");
+        git_in(dir.path(), &["add", "a.txt"]);
+        std::fs::write(dir.path().join("b.txt"), "b 还没暂存\n").expect("write");
+        let index_before = write_tree(dir.path()).expect("write-tree");
+
+        let outcome = {
+            let mut body = || {
+                git_in(dir.path(), &["add", "-A"]);
+                git_in(dir.path(), &["commit", "-q", "-m", "feat: 整批"]);
+                Ok(())
+            };
+            run(
+                &db,
+                request(&dir, "commit_split").in_commit_batch_scope(),
+                &mut body,
+            )
+            .expect("批量提交")
+        };
+
+        let entry = journal::last(&lock(&db.conn), 1).expect("last").expect("有一条");
+        assert_eq!(entry.status, journal::Status::Ok);
+        let expected_detail = format!("index-tree:{index_before}");
+        assert_eq!(
+            entry.detail.as_deref(),
+            Some(expected_detail.as_str()),
+            "成功日志要带上执行前的索引树"
+        );
+
+        undo_last(
+            &db,
+            1,
+            dir.path().to_path_buf(),
+            outcome.head_after.clone().expect("有执行后 HEAD"),
+        )
+        .expect("撤销批量提交");
+
+        assert_eq!(
+            head_sha(dir.path()).expect("head").as_deref(),
+            Some(head_before.as_str())
+        );
+        assert_eq!(
+            write_tree(dir.path()).expect("write-tree"),
+            index_before,
+            "撤销后暂存状态要回到批次开始前"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).expect("read"),
+            "a 的批次改动\n",
+            "撤销不能把已提交的内容从工作区删掉"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.txt")).expect("read"),
+            "b 还没暂存\n"
+        );
+        assert!(
+            backup::list(dir.path()).expect("list").is_empty(),
+            "撤销完要清掉还原点"
+        );
+    }
+
+    /// 空仓库上的批次失败：没有 HEAD 可退，分支引用要删掉，仓库回到未出生状态。
+    #[test]
+    fn a_failing_batch_in_an_unborn_repo_leaves_it_unborn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        git_in(dir.path(), &["init", "-q", "-b", "main", "."]);
+        git_in(dir.path(), &["config", "user.name", "t"]);
+        git_in(dir.path(), &["config", "user.email", "t@example.com"]);
+        let (_tmp, db) = db();
+
+        std::fs::write(dir.path().join("a.txt"), "第一版\n").expect("write");
+        std::fs::write(dir.path().join("b.txt"), "第二版\n").expect("write");
+
+        let result = {
+            let mut body = || {
+                git_in(dir.path(), &["add", "-A"]);
+                git_in(dir.path(), &["commit", "-q", "-m", "feat: 第一组"]);
+                Err(GitError::GitFailed {
+                    stderr: "第二组故意失败".into(),
+                })
+            };
+            run(&db, request(&dir, "commit_split").in_commit_batch_scope(), &mut body)
+        };
+
+        assert!(result.is_err());
+        assert_eq!(
+            head_sha(dir.path()).expect("head"),
+            None,
+            "失败后仓库要回到还没有提交的状态"
+        );
+        let files = crate::git::status::list(dir.path()).expect("status");
+        assert!(
+            files.iter().all(|file| file.untracked),
+            "索引要清空，文件回到未跟踪：{:?}",
+            files.iter().map(|file| file.path.clone()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).expect("read"),
+            "第一版\n",
+            "工作区不能被回滚动到"
+        );
+        let entry = journal::last(&lock(&db.conn), 1).expect("last").expect("有一条");
+        assert_eq!(entry.status, journal::Status::RolledBack);
     }
 }

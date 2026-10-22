@@ -88,8 +88,12 @@ pub fn preview(spec: &Spec, draft: &Draft) -> Outcome {
     evaluate(spec, &draft.subject, &draft.searchable_body())
 }
 
+/// 同一进程内提交信息文件名的单调计数器。Windows 时钟精度只有约 15ms，
+/// 拆分提交会连着写好几份信息，光靠 `subsec_nanos()` 可能撞名互相覆盖。
+static MESSAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// 提交信息写成临时文件，用 `commit -F` 读：走 `-m` 拼接会把正文和脚注的换行弄丢。
-fn temp_message(repo: &Path, draft: &Draft) -> Result<String, GitError> {
+pub(crate) fn temp_message(repo: &Path, draft: &Draft) -> Result<String, GitError> {
     // 写在 .git 目录旁边而不是系统临时目录：
     // 1. 同一卷上 git 读它更快；
     // 2. 系统临时目录的权限不是当前仓库独享的，多用户机器上别的用户能读到提交信息；
@@ -99,9 +103,13 @@ fn temp_message(repo: &Path, draft: &Draft) -> Result<String, GitError> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.subsec_nanos())
         .unwrap_or_default();
+    let seq = MESSAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = repo
         .join(std::path::Path::new(git_dir.trim()))
-        .join(format!("git-tidy-msg-{}-{unique}.txt", std::process::id()));
+        .join(format!(
+            "git-tidy-msg-{}-{unique}-{seq}.txt",
+            std::process::id()
+        ));
     std::fs::write(&path, draft.compose())
         .map_err(|err| GitError::Internal(format!("写提交信息临时文件失败：{err}")))?;
     Ok(path.to_string_lossy().into_owned())

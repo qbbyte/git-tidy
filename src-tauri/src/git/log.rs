@@ -24,7 +24,7 @@ const FIELD_HEX: &str = "%x1f";
 const FIELD_SEP: char = '\u{1f}';
 const RECORD_SEP: char = '\0';
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Commit {
     pub id: String,
