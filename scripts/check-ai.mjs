@@ -6,9 +6,11 @@
 // type 收敛到白名单。全是纯函数，不碰网络也不碰 git。
 import {
   MAX_DIFF_CHARS,
+  buildGroupPrompt,
   buildPrompt,
   normalizeEndpoint,
   normalizeType,
+  parseCommitGroups,
   parseCommitMessage,
   redactKey,
   shrinkDiff,
@@ -159,6 +161,112 @@ check("多处出现全抹", redactKey("sk-1 / sk-1 / sk-1", { ...config, apiKey:
 check("空 key 不动文本", redactKey("nothing here", { ...config, apiKey: "  " }), "nothing here");
 // key 是别的串的前缀时多抹一点：宁可少报也不把 key 尾巴留在界面上
 check("部分重叠宁多抹", redactKey("sk-1x 与 sk-1", { ...config, apiKey: "sk-1" }), "***x 与 ***");
+
+// ── 拆分分组：文件清单必须完整，解析要能容忍模型的常见包装 ─────────────────
+const promptFiles = [
+  { path: "src/a.ts", indexStatus: "M", worktreeStatus: " ", fromPath: null, untracked: false },
+  { path: "src/new.ts", indexStatus: "?", worktreeStatus: "?", fromPath: null, untracked: true },
+  {
+    path: "src/renamed.ts",
+    indexStatus: "R",
+    worktreeStatus: " ",
+    fromPath: "src/old.ts",
+    untracked: false,
+  },
+];
+const groupPrompt = buildGroupPrompt(promptFiles, "diff --git a/x b/x", ["feat", "fix"]);
+check(
+  "拆分提示词带完整文件清单",
+  promptFiles.every((file) => groupPrompt.includes(file.path)),
+  true,
+);
+check("拆分提示词带白名单", groupPrompt.includes("feat、fix"), true);
+check("拆分提示词给出 JSON 形状", groupPrompt.includes('"groups"'), true);
+check("重命名来源写进清单", groupPrompt.includes("重命名自 src/old.ts"), true);
+check("未跟踪文件标明新文件", groupPrompt.includes("未跟踪的新文件"), true);
+// 关键的覆盖保证：diff 被压缩到只剩几个文件，文件清单仍然一个不少
+check(
+  "diff 截断时文件清单仍完整",
+  promptFiles.every((file) => buildGroupPrompt(promptFiles, big, ["feat"]).includes(file.path)),
+  true,
+);
+check(
+  "拆分提示词提到截断",
+  buildGroupPrompt(promptFiles, big, ["feat"]).includes("已被截断"),
+  true,
+);
+
+const grouped = parseCommitGroups(
+  '{"groups":[{"type":"feat","scope":"api","description":"加接口","body":"1. 一条","files":["a.ts","b.ts"]},{"type":"fix","description":"修问题","files":["c.ts"]}]}',
+);
+check("分组数量", grouped.groups.length, 2);
+check(
+  "分组字段",
+  {
+    type: grouped.groups[0].type,
+    scope: grouped.groups[0].scope,
+    description: grouped.groups[0].description,
+    body: grouped.groups[0].body,
+    files: grouped.groups[0].files,
+  },
+  { type: "feat", scope: "api", description: "加接口", body: "1. 一条", files: ["a.ts", "b.ts"] },
+);
+check(
+  "剥掉 markdown 代码块",
+  parseCommitGroups(
+    '```json\n{"groups":[{"type":"fix","description":"修","files":["a.ts"]}]}\n```',
+  ).groups[0].description,
+  "修",
+);
+check(
+  "前后有说明也能取出 JSON",
+  parseCommitGroups(
+    '好的，分组如下：\n{"groups":[{"type":"fix","description":"修","files":["a.ts"]}]}\n以上。',
+  ).groups.length,
+  1,
+);
+check(
+  "裸数组也认",
+  parseCommitGroups('[{"type":"fix","description":"修","files":["a.ts"]}]').groups.length,
+  1,
+);
+check(
+  "files 支持逗号 / 换行字符串",
+  parseCommitGroups(
+    '{"groups":[{"type":"fix","description":"修","files":"a.ts, b.ts\\nc.ts"}]}',
+  ).groups[0].files,
+  ["a.ts", "b.ts", "c.ts"],
+);
+check(
+  "组内文件去重",
+  parseCommitGroups(
+    '{"groups":[{"type":"fix","description":"修","files":["a.ts","./a.ts"]}]}',
+  ).groups[0].files,
+  ["a.ts"],
+);
+check(
+  "没有文件的组被丢弃",
+  parseCommitGroups('{"groups":[{"type":"fix","description":"修","files":[]}]}').groups.length,
+  0,
+);
+check(
+  "描述里带完整 header 也能拆开",
+  (() => {
+    const only = parseCommitGroups(
+      '{"groups":[{"description":"feat(api): 加接口","files":["a.ts"]}]}',
+    ).groups[0];
+    return [only.type, only.scope, only.description];
+  })(),
+  ["feat", "api", "加接口"],
+);
+check(
+  "subject 作为 description 的兜底",
+  parseCommitGroups(
+    '{"groups":[{"type":"fix","subject":"修问题","files":["a.ts"]}]}',
+  ).groups[0].description,
+  "修问题",
+);
+check("坏 JSON 返回空组而不是抛异常", parseCommitGroups("{oops").groups.length, 0);
 
 if (failed > 0) {
   console.log(`\n${failed} 项未通过`);

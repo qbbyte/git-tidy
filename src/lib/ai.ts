@@ -303,6 +303,218 @@ export function buildPrompt(diff: string, allowedTypes: string[]): string {
   ].join("\n");
 }
 
+/** 拆分提示词里的一个文件。只带分组需要的字段，不把整个 WorkingFile 拖进纯逻辑层。 */
+export interface GroupPromptFile {
+  path: string;
+  indexStatus: string;
+  worktreeStatus: string;
+  fromPath: string | null;
+  untracked: boolean;
+}
+
+/** 模型给出的一组：字段与界面上的分组卡片一一对应。 */
+export interface GeneratedGroup {
+  /** 不在白名单内（或模型没给）时留 null，由用户手选 */
+  type: string | null;
+  scope: string;
+  description: string;
+  body: string;
+  files: string[];
+}
+
+export interface GeneratedGroups {
+  groups: GeneratedGroup[];
+  /** 模型返回的原文，用于失败排查与"原样展示" */
+  raw: string;
+}
+
+const STATUS_WORD: Record<string, string> = {
+  M: "修改",
+  A: "新增",
+  D: "删除",
+  R: "重命名",
+  C: "复制",
+  U: "冲突",
+};
+
+function describeFile(file: GroupPromptFile): string {
+  if (file.fromPath) return `重命名自 ${file.fromPath}`;
+  if (file.untracked) return "未跟踪的新文件";
+  const parts: string[] = [];
+  if (file.indexStatus !== " " && file.indexStatus !== "?") {
+    parts.push(`已暂存：${STATUS_WORD[file.indexStatus] ?? file.indexStatus}`);
+  }
+  if (file.worktreeStatus !== " ") {
+    parts.push(`未暂存：${STATUS_WORD[file.worktreeStatus] ?? file.worktreeStatus}`);
+  }
+  return parts.join("；") || "有改动";
+}
+
+/**
+ * 拆分提交的提示词。
+ *
+ * 文件清单先于 diff 给出，且是**完整**的：diff 再压缩也不能丢覆盖范围，
+ * 否则模型会把没看见的文件当成不存在，分组必然漏文件。清单里也写明每个文件的状态，
+ * 未跟踪文件即使正文被省略，模型仍知道它是个新文件。
+ */
+export function buildGroupPrompt(
+  files: GroupPromptFile[],
+  diff: string,
+  allowedTypes: string[],
+  omitted: string[] = [],
+): string {
+  const allowed =
+    allowedTypes.length > 0 ? allowedTypes.join("、") : "（本仓库未限制，按惯例选）";
+  const { text, truncated } = shrinkDiff(diff);
+  const fileLines = files.map((file) => `- ${file.path}（${describeFile(file)}）`);
+  return [
+    "你是一个 Git 提交拆分助手。下面是一次改动里的全部文件，以及这些改动的 diff。",
+    "请按独立的功能点分组，每组之后会单独提交一次。",
+    "",
+    "要求：",
+    "- 只能使用文件清单里的路径，必须逐字复制；不要改写、不要编造；",
+    "- 每个文件必须且只能分到一组，一个都不能漏；",
+    "- 按功能点分组：新功能、修复、重构、文档、测试各自独立；同一个功能点涉及的文件放进同一组；",
+    "- 一个文件里混了多个功能点也只能整文件归入一组（当前按文件拆分，不做行级拆分）；",
+    "- 组的顺序就是提交顺序：被依赖的改动放前面，纯文档 / 测试跟在其服务的改动后面；",
+    "- 每组给一条 Conventional Commits 信息：type 从白名单选；scope 可选、只填单个模块名；描述用简体中文，只讲「做了什么」；",
+    "- body 只在有多个独立改动时写，用有序列表分条（1. 2.），最多 3 条；否则给空字符串；",
+    "- 组数尽量少，但不要把互不相干的功能点硬塞在一起。",
+    "",
+    `type 白名单：${allowed}`,
+    "",
+    "输出严格的 JSON，不要 markdown 代码块、不要任何解释。格式：",
+    '{"groups":[{"type":"feat","scope":"","description":"...","body":"","files":["src/a.ts"]}]}',
+    ...(truncated
+      ? [
+          "",
+          "注意：diff 过长已被截断，已按文件分配额度。请只根据看到的内容分组；文件清单仍然是完整的，绝不能漏掉清单里的文件。",
+        ]
+      : []),
+    ...(omitted.length > 0
+      ? [
+          "",
+          `以下未跟踪文件读不到正文，只能按文件名判断：${omitted.join("、")}`,
+        ]
+      : []),
+    "",
+    `文件清单（共 ${files.length} 个）：`,
+    ...fileLines,
+    "",
+    "以下是 diff：",
+    "```",
+    text,
+    "```",
+  ].join("\n");
+}
+
+/**
+ * 解析模型返回的分组 JSON。
+ *
+ * 容错只做三件事：剥掉代码块 / 前后说明、认 `{groups:[...]}` 与裸数组、
+ * files 认数组与逗号分隔字符串。**不猜**没给的东西：描述为空或没有文件的组直接丢掉，
+ * 因为这种组提交不了，留着只会让界面在提交前报一条更难懂的错。
+ */
+export function parseCommitGroups(text: string): GeneratedGroups {
+  const raw = text.trim();
+  if (!raw) return { groups: [], raw };
+  const json = extractJson(raw);
+  if (!json) return { groups: [], raw };
+
+  let value: unknown;
+  try {
+    value = JSON.parse(json);
+  } catch {
+    return { groups: [], raw };
+  }
+
+  const items = Array.isArray(value)
+    ? value
+    : isRecord(value) && Array.isArray(value.groups)
+      ? value.groups
+      : [];
+
+  const groups: GeneratedGroup[] = [];
+  for (const item of items) {
+    if (!isRecord(item)) continue;
+    const files = parseFiles(item.files);
+    const description = stringOf(item.description) || stringOf(item.subject);
+    if (files.length === 0 || !description.trim()) continue;
+
+    const parsed = parseCommitMessage(description);
+    const type = (stringOf(item.type).trim() || parsed.type || "").toLowerCase();
+    groups.push({
+      type: type || null,
+      scope: stringOf(item.scope).trim() || parsed.scope,
+      description: (parsed.type ? parsed.description : description).trim(),
+      body: stringOf(item.body).trim() || (parsed.type ? parsed.body : ""),
+      files,
+    });
+  }
+  return { groups, raw };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stringOf(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function parseFiles(value: unknown): string[] {
+  const raw = Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string")
+    : typeof value === "string"
+      ? value.split(/[,，、\n]/)
+      : [];
+  const seen = new Set<string>();
+  const files: string[] = [];
+  for (const item of raw) {
+    const path = item.trim().replace(/^\.\//, "");
+    if (!path || seen.has(path)) continue;
+    seen.add(path);
+    files.push(path);
+  }
+  return files;
+}
+
+/** 从可能夹着说明文字 / 代码块的回答里取出第一段配平的 JSON 对象或数组。 */
+function extractJson(text: string): string | null {
+  const fenced = text.match(/```(?:json)?\s*\n([\s\S]*?)\n?```/i);
+  const source = fenced ? fenced[1] : text;
+
+  const objectAt = source.search(/\{\s*"groups"\s*:/);
+  const arrayAt = source.search(/\[\s*\{/);
+  let start = -1;
+  if (objectAt >= 0 && arrayAt >= 0) start = Math.min(objectAt, arrayAt);
+  else start = Math.max(objectAt, arrayAt);
+  if (start < 0) start = source.search(/[[{]/);
+  if (start < 0) return null;
+
+  const open = source[start];
+  const close = open === "{" ? "}" : "]";
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = start; index < source.length; index += 1) {
+    const char = source[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') inString = true;
+    else if (char === open) depth += 1;
+    else if (char === close) {
+      depth -= 1;
+      if (depth === 0) return source.slice(start, index + 1);
+    }
+  }
+  return null;
+}
+
 /**
  * 解析模型返回的纯文本提交信息。
  *
