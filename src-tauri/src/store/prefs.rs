@@ -205,15 +205,6 @@ impl Prefs {
         Ok(())
     }
 
-    /// 清除 API key。
-    pub fn clear_api_key(&self) -> Result<(), GitError> {
-        match std::fs::remove_file(self.key_path()) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(GitError::Internal(format!("无法清除 API Key：{err}"))),
-        }
-    }
-
     fn key_path(&self) -> PathBuf {
         self.path
             .parent()

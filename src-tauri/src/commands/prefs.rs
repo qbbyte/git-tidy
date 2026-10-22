@@ -1,8 +1,10 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 use crate::error::GitError;
+use crate::store::paths::{self, Storage, StorageSource};
 use crate::store::prefs::{Preferences, Prefs};
 
 /// 读个人偏好（需求 6.7 的第二层）。纯读，界面每次进设置页都能调。
@@ -42,6 +44,55 @@ pub async fn prefs_path(state: State<'_, Arc<Prefs>>) -> Result<String, GitError
     Ok(state.inner().path().to_string_lossy().into_owned())
 }
 
+/// 存储来源与实际数据目录。来源决定设置页怎么解释"想换位置该动什么"。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageInfo {
+    source: StorageSource,
+    data_dir: String,
+}
+
+#[tauri::command]
+pub async fn storage_info(storage: State<'_, Storage>) -> Result<StorageInfo, GitError> {
+    Ok(StorageInfo {
+        source: storage.source,
+        data_dir: storage.data_dir.to_string_lossy().into_owned(),
+    })
+}
+
+/// 设置页改存储根：写进**默认**配置目录的 `storage.json`，**下一次启动生效**。
+///
+/// 不搬旧数据——索引库正被 sqlite 占着，边跑边拷会拷出半截文件，不如让界面把这件事写明。
+/// 目录先在这里建出来并确认可写，免得"重启才发现这个位置根本不能用"。
+#[tauri::command]
+pub async fn storage_set_data_dir(app: AppHandle, path: String) -> Result<(), GitError> {
+    let root = PathBuf::from(&path);
+    if !root.is_absolute() {
+        return Err(GitError::Internal(format!("存储目录要用绝对路径：{path}")));
+    }
+    std::fs::create_dir_all(&root).map_err(|err| {
+        GitError::Internal(format!(
+            "无法创建数据目录 {}：{err}。请检查路径是否存在、是否有写权限",
+            root.display()
+        ))
+    })?;
+    let default_config = app
+        .path()
+        .app_config_dir()
+        .map_err(|err| GitError::Internal(format!("无法定位配置目录：{err}")))?;
+    paths::write_config(&default_config, &root)
+}
+
+/// 清掉设置页指定的存储根：下次启动按 `--data-dir` > 环境变量 > 便携标记 > 系统默认走。
+#[tauri::command]
+pub async fn storage_clear_data_dir(app: AppHandle) -> Result<(), GitError> {
+    let default_config = app
+        .path()
+        .app_config_dir()
+        .map_err(|err| GitError::Internal(format!("无法定位配置目录：{err}")))?;
+    paths::clear_config(&default_config)
+}
+
 /// 单独取 API key。前端只在发起 AI 请求的那一刻调它，不混在通用偏好里。
 #[tauri::command]
 pub async fn ai_api_key_get(state: State<'_, Arc<Prefs>>) -> Result<String, GitError> {
@@ -56,15 +107,6 @@ pub async fn ai_api_key_get(state: State<'_, Arc<Prefs>>) -> Result<String, GitE
 pub async fn ai_api_key_set(state: State<'_, Arc<Prefs>>, key: String) -> Result<(), GitError> {
     let prefs = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || prefs.set_api_key(&key))
-        .await
-        .map_err(GitError::internal)?
-}
-
-/// 清除 API key。
-#[tauri::command]
-pub async fn ai_api_key_clear(state: State<'_, Arc<Prefs>>) -> Result<(), GitError> {
-    let prefs = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || prefs.clear_api_key())
         .await
         .map_err(GitError::internal)?
 }

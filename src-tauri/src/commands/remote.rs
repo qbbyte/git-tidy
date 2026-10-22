@@ -8,6 +8,7 @@ use crate::error::GitError;
 use crate::git::clone::{self, Progress};
 use crate::git::repo;
 use crate::store::db::{query, Db};
+use crate::store::paths::Storage;
 use crate::store::repos::{self, Repo, RepoKind};
 
 /// 克隆与补齐过程中的进度事件。参数里没有路径，前端只用 url 认领属于自己的那条进度。
@@ -31,14 +32,11 @@ fn emit(app: &AppHandle, url: &str, progress: &Progress) {
     let _ = app.emit(PROGRESS_EVENT, payload);
 }
 
-/// 克隆目录的根：`<app data>/remote`。放在应用数据目录里，用户不需要自己选路径，
-/// 界面传进来的地址也就永远不会被解释成磁盘路径（§7.1）。
+/// 克隆目录的根：存储根的 `remote/`（默认在 app data 下，便携/自定义时跟着存储根走）。
+/// 用户不需要自己选路径，界面传进来的地址也就永远不会被解释成磁盘路径（§7.1）。
 fn remote_root(app: &AppHandle) -> Result<PathBuf, GitError> {
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|err| GitError::Internal(format!("拿不到应用数据目录：{err}")))?;
-    let root = data_dir.join("remote");
+    let storage = app.state::<Storage>();
+    let root = storage.data_dir.join("remote");
     std::fs::create_dir_all(&root)
         .map_err(|err| GitError::Internal(format!("无法创建克隆目录 {}：{err}", root.display())))?;
     Ok(root)

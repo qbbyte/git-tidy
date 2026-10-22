@@ -21,7 +21,6 @@ import { createDiscreteApi } from "naive-ui";
 
 const { dialog } = createDiscreteApi(["dialog"]);
 import SyncActions from "@/components/SyncActions.vue";
-import SettingsModal from "@/components/SettingsModal.vue";
 import AddRepoModal from "@/components/AddRepoModal.vue";
 import NewBranchModal from "@/components/NewBranchModal.vue";
 import { useReposStore } from "@/stores/repos";
@@ -63,7 +62,6 @@ const route = useRoute();
 const router = useRouter();
 const repos = useReposStore();
 const writes = useWriteStore();
-const settingsVisible = ref(false);
 const addRepoVisible = ref(false);
 const newBranchVisible = ref(false);
 
@@ -81,7 +79,7 @@ function winClose() { void appWindow.close(); }
 
 /** 点击品牌标题：关闭当前仓库，回到空白首页 */
 function onBrandClick() {
-  if (!repos.current) return;
+  if (!repos.current || inSettings.value) return;
   dialog.warning({
     title: "关闭当前仓库？",
     content: "关闭后中间区域将不再显示内容，仓库记录仍保留在侧栏列表中。",
@@ -160,6 +158,25 @@ const activeTab = computed(() => {
 });
 const commitTabEnabled = computed(() => repos.canCommit);
 
+/** 设置是整页子页面：它有自己的左栏与返回按钮，应用外壳整体让位 */
+const inSettings = computed(() => route.name === "settings");
+
+async function openSettings() {
+  if (route.name === "settings") return;
+  try {
+    // 懒加载的页面模块可能取不下来（dev 首次预构建、生产 chunk 丢失）。
+    // 不用 void：导航失败必须出声，否则点一下像是没反应。
+    const failure = await router.push({ name: "settings" });
+    if (failure) throw failure;
+  } catch (err) {
+    console.error("[Git Tidy] 打开设置页失败：", err);
+    dialog.error({
+      title: "设置页打不开",
+      content: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
 
 /** 顶栏右半的仓库名 + 分支显示 */
 const repoName = computed(() => repos.current?.name ?? null);
@@ -188,7 +205,7 @@ const shortcutContext: ShortcutContext = {
     const tab = TAB_SHORTCUTS[index];
     if (tab) go(TAB_ROUTE[tab.label] ?? "history");
   },
-  openSettings() { settingsVisible.value = true; },
+  openSettings,
 };
 
 const TAB_ROUTE: Record<string, string> = {
@@ -300,11 +317,11 @@ onErrorCaptured((err: unknown, _instance: ComponentPublicInstance | null, info: 
           <header class="toolbar" data-tauri-drag-region>
             <!-- 品牌 -->
             <div class="brand">
-              <span class="brand-name" title="点击关闭当前仓库" @click="onBrandClick">Git Tidy</span>
+              <span class="brand-name" :title="inSettings ? undefined : '点击关闭当前仓库'" @click="onBrandClick">Git Tidy</span>
             </div>
 
-            <!-- 导航页签（带图标） -->
-            <nav class="nav" aria-label="主导航">
+            <!-- 导航页签（带图标）：设置页隐藏，让位给整页设置 -->
+            <nav v-if="!inSettings" class="nav" aria-label="主导航">
               <button
                 class="nav-item"
                 :class="{ active: activeTab === 'history' }"
@@ -363,21 +380,22 @@ onErrorCaptured((err: unknown, _instance: ComponentPublicInstance | null, info: 
             </nav>
 
             <!-- 仓库上下文 -->
-            <div v-if="repoName" class="context">
+            <div v-if="!inSettings && repoName" class="context">
               <span class="repo">{{ repoName }}</span>
               <n-icon :component="GitBranchIcon" size="14" class="branch-icon" />
               <span class="branch">{{ branchName }}</span>
               <span v-if="repos.workingFiles.length" class="changes">{{ repos.workingFiles.length }} 待提交</span>
             </div>
-            <div v-else class="context empty">还没有打开仓库</div>
+            <div v-else-if="!inSettings" class="context empty">还没有打开仓库</div>
+            <div v-else class="toolbar-fill" />
 
-            <!-- 右侧动作 -->
-            <n-dropdown :options="themeOptions" trigger="click" @select="onThemeSelect">
+            <!-- 右侧动作：设置页自带主题控制，同步动作也与设置无关 -->
+            <n-dropdown v-if="!inSettings" :options="themeOptions" trigger="click" @select="onThemeSelect">
               <button class="theme-btn" :title="'主题：' + themeLabel" aria-label="切换主题">
                 <n-icon :component="themeMode === 'system' ? DesktopIcon : themeMode === 'light' ? SunIcon : MoonIcon" size="16" />
               </button>
             </n-dropdown>
-            <SyncActions />
+            <SyncActions v-if="!inSettings" />
 
             <!-- 自绘窗口控制按钮 -->
             <div class="win-controls">
@@ -395,14 +413,15 @@ onErrorCaptured((err: unknown, _instance: ComponentPublicInstance | null, info: 
 
           <!-- 下方：侧栏 + 主区 -->
           <div class="body">
-            <aside class="sider-wrap">
-              <repo-sidebar @open-settings="settingsVisible = true" @open-add-repo="addRepoVisible = true" @open-new-branch="newBranchVisible = true" @open-branch-manager="$router.push({ name: 'branches' })" />
+            <!-- 侧栏用 v-show：设置页只是盖住它，回来时仓库筛选与分支展开状态还在 -->
+            <aside v-show="!inSettings" class="sider-wrap">
+              <repo-sidebar @open-settings="openSettings" @open-add-repo="addRepoVisible = true" @open-new-branch="newBranchVisible = true" @open-branch-manager="$router.push({ name: 'branches' })" />
             </aside>
 
             <main class="main-area">
               <!-- 中断态提示 -->
               <n-alert
-                v-if="repos.interrupted"
+                v-if="!inSettings && repos.interrupted"
                 class="banner interrupt"
                 type="warning"
                 :title="interruptTitle"
@@ -421,13 +440,13 @@ onErrorCaptured((err: unknown, _instance: ComponentPublicInstance | null, info: 
                 </n-space>
               </n-alert>
 
-              <div v-if="repos.progress" class="banner">
+              <div v-if="!inSettings && repos.progress" class="banner">
                 <div class="banner-title">下载中：{{ repos.progress.url }}</div>
                 <n-progress type="line" :percentage="repos.progress.percent" :indeterminate="repos.progress.percent === 0" processing show-indicator />
                 <div class="muted">{{ repos.progress.phase }}</div>
               </div>
 
-              <div v-if="updateNotice" class="banner">
+              <div v-if="!inSettings && updateNotice" class="banner">
                 <n-alert type="info" :closable="true" @close="dismissUpdate">
                   <div class="banner-title">发现新版本 v{{ updateNotice.latest?.version }}（当前 v{{ updateNotice.current }}）</div>
                   <n-space size="small">
@@ -437,12 +456,12 @@ onErrorCaptured((err: unknown, _instance: ComponentPublicInstance | null, info: 
                 </n-alert>
               </div>
 
-              <n-alert v-if="repos.error" class="banner" type="error" :title="repos.error.message" closable @close="closeError">
+              <n-alert v-if="!inSettings && repos.error" class="banner" type="error" :title="repos.error.message" closable @close="closeError">
                 <div>错误码：{{ repos.error.code }}</div>
                 <pre v-if="repos.error.detail" class="raw-output">{{ repos.error.detail }}</pre>
               </n-alert>
 
-              <div class="content">
+              <div class="content" :class="{ 'content-settings': inSettings }">
                 <router-view />
               </div>
             </main>
@@ -450,7 +469,6 @@ onErrorCaptured((err: unknown, _instance: ComponentPublicInstance | null, info: 
 
         </div>
 
-        <settings-modal v-model:show="settingsVisible" />
         <add-repo-modal v-model:show="addRepoVisible" />
         <new-branch-modal v-model:show="newBranchVisible" />
       </n-message-provider>
@@ -638,6 +656,12 @@ onErrorCaptured((err: unknown, _instance: ComponentPublicInstance | null, info: 
   font-style: italic;
 }
 
+/* 设置页没有导航与仓库上下文，用占位把窗口控制按钮推到右侧 */
+.toolbar-fill {
+  flex: 1;
+  min-width: 0;
+}
+
 /* ---- 窄窗口自适应 ---- */
 
 /* 中等窗口：藏掉导航文字，只留图标，腾出空间给仓库上下文 */
@@ -689,6 +713,12 @@ onErrorCaptured((err: unknown, _instance: ComponentPublicInstance | null, info: 
   min-height: 0;
   overflow: auto;
   padding: 12px 16px 16px;
+}
+
+/* 设置页自己管理滚动，不留内边距，避免双层滚动条 */
+.content-settings {
+  padding: 0;
+  overflow: hidden;
 }
 
 .muted { font-size: 11px; opacity: 0.7; }

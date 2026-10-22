@@ -59,6 +59,32 @@ export function prefsPath() {
   return call<string>("prefs_path", {});
 }
 
+/** 存储来源：默认系统目录 / 便携模式 / 设置页指定 / 环境变量 / 启动参数 */
+export type StorageSource = "default" | "portable" | "config" | "env" | "arg";
+
+export interface StorageInfo {
+  source: StorageSource;
+  dataDir: string;
+}
+
+/** 当前存储来源与数据目录。位置在启动时解析，改完要重启 */
+export function storageInfo() {
+  return call<StorageInfo>("storage_info", {});
+}
+
+/**
+ * 指定新的存储根。只写"下次启动用哪儿"，**不搬旧数据**，且下一次启动才生效。
+ * 传入的必须是绝对路径（Rust 侧会再校验一次并建目录）。
+ */
+export function storageSetDataDir(path: string) {
+  return call<void>("storage_set_data_dir", { path });
+}
+
+/** 清掉设置页指定的存储根，回到便携标记 / 系统默认。同样下一次启动生效 */
+export function storageClearDataDir() {
+  return call<void>("storage_clear_data_dir", {});
+}
+
 /// API key 不再随通用偏好返回，单独管理。
 export function aiApiKeyGet() {
   return call<string>("ai_api_key_get", {});
@@ -66,10 +92,6 @@ export function aiApiKeyGet() {
 
 export function aiApiKeySet(key: string) {
   return call<void>("ai_api_key_set", { key });
-}
-
-export function aiApiKeyClear() {
-  return call<void>("ai_api_key_clear", {});
 }
 
 export function openTerminal(repoId: number) {

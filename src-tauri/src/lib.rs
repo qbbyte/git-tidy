@@ -16,14 +16,19 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            // 索引库落在 app data dir（§6.7）。开库失败就是启动失败，不做"没有库也能跑"的降级
-            let data_dir = app.path().app_data_dir()?;
-            let db = store::db::Db::open(&data_dir).map_err(|err| format!("{err:?}"))?;
+            // 存储根：默认沿用系统目录；`--data-dir`、`GIT_TIDY_DATA_DIR` 或便携标记可改（见 store::paths）。
+            // 自定义时偏好、索引库、克隆缓存合并到同一个根，搬目录只面对一个路径。
+            let default_data = app.path().app_data_dir()?;
+            let default_config = app.path().app_config_dir()?;
+            let storage = store::paths::Storage::resolve(default_config, default_data)
+                .map_err(|err| format!("{err:?}"))?;
+            // 索引库落在存储根的 data_dir（§6.7）。开库失败就是启动失败，不做"没有库也能跑"的降级
+            let db = store::db::Db::open(&storage.data_dir).map_err(|err| format!("{err:?}"))?;
             app.manage(Arc::new(db));
-            // 个人偏好（§6.7 第二层）在 app config dir 的 preferences.json。
+            // 个人偏好（§6.7 第二层）在存储根的 preferences.json。
             // 读坏了就用默认值，不报错——一份坏设置不该让应用起不来
-            let config_dir = app.path().app_config_dir()?;
-            app.manage(Arc::new(store::prefs::Prefs::load(&config_dir)));
+            app.manage(Arc::new(store::prefs::Prefs::load(&storage.config_dir)));
+            app.manage(storage);
             // 提交图的泳道分配结果（§6.3）。纯内存、以 HEAD 的 sha 为键，
             // 提交/amend/reset 之后键自己就变了，丢了只是慢一次，不会画错
             app.manage(Arc::new(commands::graph::Cache::default()));
@@ -76,9 +81,11 @@ pub fn run() {
             commands::prefs::prefs_update,
             commands::prefs::prefs_reset,
             commands::prefs::prefs_path,
+            commands::prefs::storage_info,
+            commands::prefs::storage_set_data_dir,
+            commands::prefs::storage_clear_data_dir,
             commands::prefs::ai_api_key_get,
             commands::prefs::ai_api_key_set,
-            commands::prefs::ai_api_key_clear,
             commands::shell::shell_open_terminal,
             // M5 §7.24：检查更新（只查不装）
             commands::update::update_compare,

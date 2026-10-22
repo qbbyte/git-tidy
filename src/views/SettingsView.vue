@@ -1,0 +1,1110 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from "vue";
+import { useRouter } from "vue-router";
+import { NAlert, NButton, NIcon, NInput, NPopconfirm, NSelect, NSwitch, NTag } from "naive-ui";
+import {
+  aiApiKeyGet,
+  aiApiKeySet,
+  PULL_STRATEGY_LABEL,
+  storageClearDataDir,
+  storageInfo,
+  storageSetDataDir,
+  type AiConfig,
+  type PullStrategy,
+  type StorageInfo,
+  type StorageSource,
+  type ThemeMode,
+} from "@/api/prefs";
+import { wrapError } from "@/api/client";
+import { validateConfig } from "@/lib/ai";
+import { usePrefsStore } from "@/stores/prefs";
+import { checkForUpdate, updateEndpoint, type CheckResult } from "@/api/update";
+import { THEME_LABELS } from "@/composables/useTheme";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { open } from "@tauri-apps/plugin-dialog";
+import { SHORTCUTS, TAB_SHORTCUTS, formatKeys } from "@/shortcuts";
+import ArrowLeft from "@vicons/tabler/es/ArrowLeft";
+import Download from "@vicons/tabler/es/Download";
+import Folder from "@vicons/tabler/es/Folder";
+import Keyboard from "@vicons/tabler/es/Keyboard";
+import Robot from "@vicons/tabler/es/Robot";
+import Search from "@vicons/tabler/es/Search";
+import Settings from "@vicons/tabler/es/Settings";
+
+/**
+ * 设置页。
+ *
+ * 原来是弹窗，现在是一整页：左边分组导航 + 搜索，右边是宽行式的设置项。
+ * 弹窗的问题不是尺寸，而是它把设置当成"临时任务"——一屏只能塞下三四张卡，
+ * 换组要靠左边那列假导航，搜索更没地方放。这一页替代掉的正是那个 760×560 的盒子。
+ */
+type SectionKey = "general" | "update" | "shortcuts" | "ai" | "storage";
+
+interface Section {
+  key: SectionKey;
+  label: string;
+  icon: Component;
+  desc: string;
+  /** 搜索用：把同义词也收进来，免得用户搜"深色"找不到"主题" */
+  keywords: string[];
+}
+
+const sections: Section[] = [
+  {
+    key: "general",
+    label: "通用",
+    icon: Settings,
+    desc: "拉取、外观与提交列表的显示方式。这些偏好跟着这台机器走，不进仓库。",
+    keywords: ["主题", "深色", "浅色", "暗色", "外观", "拉取", "拉取策略", "快进", "rebase", "前缀", "git flow", "列", "引用标签", "作者", "时间", "提交号"],
+  },
+  {
+    key: "update",
+    label: "更新",
+    icon: Download,
+    desc: "只查不装：发现新版本只会告诉你，并把你领到 Releases 页。",
+    keywords: ["版本", "升级", "release", "releases", "自动检查", "检查更新", "启动时"],
+  },
+  {
+    key: "shortcuts",
+    label: "快捷键",
+    icon: Keyboard,
+    desc: "输入框里不劫持；带修饰键的组合优先于页签数字键。",
+    keywords: ["键盘", "热键", "键位", "页签"],
+  },
+  {
+    key: "ai",
+    label: "AI 模型",
+    icon: Robot,
+    desc: "填写 OpenAI 兼容接口（OpenAI / DeepSeek / 通义 / 本地 Ollama 等）。配好后，提交页的「AI 生成」与「AI 拆分提交」会把已暂存改动发给它起草提交信息，结果先确认再写入；没配置时一个请求都不发。",
+    keywords: ["api", "key", "api key", "base url", "模型", "openai", "deepseek", "ollama", "通义", "拆分", "生成"],
+  },
+  {
+    key: "storage",
+    label: "存储位置",
+    icon: Folder,
+    desc: "个人偏好存在本机；团队规范在仓库里，两者互不覆盖。",
+    keywords: ["路径", "配置文件", "偏好文件", "api key 文件", "恢复默认", "重置"],
+  },
+];
+
+const byKey = Object.fromEntries(sections.map((section) => [section.key, section])) as Record<
+  SectionKey,
+  Section
+>;
+
+const navGroups = [
+  { title: "常规", keys: ["general", "update"] as SectionKey[] },
+  { title: "效率", keys: ["shortcuts"] as SectionKey[] },
+  { title: "集成", keys: ["ai"] as SectionKey[] },
+  { title: "数据", keys: ["storage"] as SectionKey[] },
+].map((group) => ({ title: group.title, items: group.keys.map((key) => byKey[key]) }));
+
+const router = useRouter();
+const activeKey = ref<SectionKey>("general");
+const activeSection = computed(() => byKey[activeKey.value]);
+const query = ref("");
+const scrollEl = ref<HTMLElement | null>(null);
+
+/**
+ * 返回上一层。
+ *
+ * 正常情况下是 `router.back()`——从"文件"页点齿轮进来，回去还是"文件"页，
+ * 不能一律丢回"历史"。只有直接落在 /settings（启动时带了 hash）才没有上一页，
+ * 这时给一个明确的落点，免得按了没反应。
+ */
+function backToApp() {
+  const back = router.options.history.state.back;
+  if (typeof back === "string") router.back();
+  else void router.replace({ name: "history" });
+}
+
+function matches(section: Section, needle: string) {
+  // 多个词按「都出现」算：搜 "API Key" 要能命中，而不是把整句当一个关键词
+  const haystack = `${section.label} ${section.desc} ${section.keywords.join(" ")}`.toLowerCase();
+  return needle.split(/\s+/).every((word) => haystack.includes(word));
+}
+
+const visibleGroups = computed(() => {
+  const needle = query.value.trim().toLowerCase();
+  if (!needle) return navGroups;
+  return navGroups
+    .map((group) => ({ ...group, items: group.items.filter((item) => matches(item, needle)) }))
+    .filter((group) => group.items.length > 0);
+});
+
+const hasResults = computed(() => visibleGroups.value.length > 0);
+
+// 筛掉当前项时落到第一个命中项：搜索的下一步通常就是"看结果"，不该停在空内容上
+watch(query, () => {
+  const visible = visibleGroups.value.flatMap((group) => group.items);
+  if (visible.length === 0) return;
+  if (!visible.some((item) => item.key === activeKey.value)) {
+    activeKey.value = visible[0].key;
+  }
+});
+
+// 换组时回到顶部：右栏内容高度不同，沿用上一组的滚动位置会停在半截
+watch(activeKey, async () => {
+  await nextTick();
+  scrollEl.value?.scrollTo({ top: 0 });
+});
+
+const prefsStore = usePrefsStore();
+const prefs = computed(() => prefsStore.prefs);
+
+const pullOptions = (Object.keys(PULL_STRATEGY_LABEL) as PullStrategy[]).map((value) => ({
+  label: PULL_STRATEGY_LABEL[value],
+  value,
+}));
+
+const themeOptions = (["system", "light", "dark"] as ThemeMode[]).map((value) => ({
+  label: THEME_LABELS[value],
+  value,
+}));
+
+function setTheme(value: ThemeMode) {
+  prefsStore.patch(() => ({ theme: value }));
+}
+
+function setPull(value: PullStrategy) {
+  prefsStore.patch(() => ({ pullStrategy: value }));
+}
+
+const columnOptions = [
+  { key: "refs" as const, label: "描述列显示引用标签" },
+  { key: "author" as const, label: "作者" },
+  { key: "time" as const, label: "时间" },
+  { key: "sha" as const, label: "提交号" },
+];
+
+const flowKeys = ["feature", "hotfix", "release"] as const;
+
+function setColumn(key: "refs" | "author" | "time" | "sha", value: boolean) {
+  prefsStore.patch((current) => ({ columns: { ...current.columns, [key]: value } }));
+}
+
+function setPrefix(key: "feature" | "hotfix" | "release", value: string) {
+  prefsStore.patch((current) => ({ flowPrefixes: { ...current.flowPrefixes, [key]: value } }));
+}
+
+function setAutoUpdate(value: boolean) {
+  prefsStore.patch(() => ({ autoUpdate: value }));
+}
+
+/** 快捷键说明表按分组归拢，顺序跟数组里的一致 */
+const grouped = computed(() => {
+  const groups: { group: string; rows: { keys: string; label: string; when: string }[] }[] = [];
+  for (const shortcut of SHORTCUTS) {
+    let bucket = groups.find((item) => item.group === shortcut.group);
+    if (!bucket) {
+      bucket = { group: shortcut.group, rows: [] };
+      groups.push(bucket);
+    }
+    bucket.rows.push({
+      keys: formatKeys(shortcut.keys),
+      label: shortcut.label,
+      when: shortcut.when,
+    });
+  }
+  return groups;
+});
+
+const updateResult = ref<CheckResult | null>(null);
+const updateError = ref<string | null>(null);
+const updateBusy = ref(false);
+const releasesPage = ref("");
+const currentVersion = ref("");
+
+async function runUpdateCheck() {
+  updateBusy.value = true;
+  updateError.value = null;
+  try {
+    updateResult.value = await checkForUpdate();
+  } catch (err) {
+    updateResult.value = null;
+    updateError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    updateBusy.value = false;
+  }
+}
+
+async function openReleases(url?: string) {
+  await openUrl(url && url !== "" ? url : releasesPage.value);
+}
+
+async function ensureReleasesPage() {
+  if (releasesPage.value !== "") return;
+  const endpoint = await updateEndpoint();
+  releasesPage.value = endpoint.releasesPageUrl;
+  currentVersion.value = endpoint.currentVersion;
+}
+
+/**
+ * AI 三栏先写本地草稿、再防抖落盘：既是明文长串，也是每敲一个字就往磁盘写一次的入口。
+ * 失焦立刻落盘；离开这一页时（`onBeforeUnmount`）把还没到点的那次补上。
+ */
+const aiDraft = ref<AiConfig>({ endpoint: "", apiKey: "", model: "" });
+const AI_SAVE_DELAY_MS = 400;
+let aiTimer: ReturnType<typeof setTimeout> | undefined;
+
+function sameAi(a: AiConfig, b: AiConfig): boolean {
+  return a.endpoint === b.endpoint && a.apiKey === b.apiKey && a.model === b.model;
+}
+
+watch(
+  () => prefs.value?.ai,
+  (value) => {
+    if (!value || sameAi(value, aiDraft.value)) return;
+    if (aiTimer !== undefined) return;
+    // prefs_get 不返回 apiKey（空串），key 由 aiApiKeyGet 单独加载
+    aiDraft.value = {
+      endpoint: value.endpoint,
+      apiKey: aiDraft.value.apiKey,
+      model: value.model,
+    };
+  },
+  { immediate: true },
+);
+
+/** key 落盘的失败单独一条：它不在 `prefsStore.error` 那条链上 */
+const aiKeyError = ref<string | null>(null);
+
+function saveAi() {
+  if (aiTimer !== undefined) {
+    clearTimeout(aiTimer);
+    aiTimer = undefined;
+  }
+  if (!prefs.value) return;
+  // endpoint + model 走通用偏好；api_key 单独存到 .ai_key 文件
+  prefsStore.patch(() => ({
+    ai: { endpoint: aiDraft.value.endpoint, apiKey: "", model: aiDraft.value.model },
+  }));
+  aiKeyError.value = null;
+  // 草稿填齐不等于磁盘上写成功了：写失败必须出声，否则要到提交页发请求才暴露
+  aiApiKeySet(aiDraft.value.apiKey).catch((err: unknown) => {
+    const e = wrapError(err);
+    aiKeyError.value = `API Key 没能写进磁盘：${e.message}（${e.code}）`;
+  });
+}
+
+function setAi(field: keyof AiConfig, value: string) {
+  aiDraft.value = { ...aiDraft.value, [field]: value };
+  if (aiTimer !== undefined) clearTimeout(aiTimer);
+  aiTimer = setTimeout(saveAi, AI_SAVE_DELAY_MS);
+}
+
+/** 重置前先丢掉挂起的 AI 草稿，否则 400ms 后它会把刚写回的默认值又盖掉 */
+function resetPrefs() {
+  if (aiTimer !== undefined) {
+    clearTimeout(aiTimer);
+    aiTimer = undefined;
+  }
+  void prefsStore.reset();
+}
+
+const aiIssue = computed(() => (prefs.value ? validateConfig(aiDraft.value) : null));
+
+/** 后端把 key 存在偏好文件的同级（`store/prefs.rs` 的 `key_path`），没有单独的 IPC 可问 */
+const aiKeyPath = computed(() => {
+  const p = prefsStore.path;
+  if (!p) return "";
+  const cut = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\"));
+  return cut < 0 ? ".ai_key" : `${p.slice(0, cut + 1)}.ai_key`;
+});
+
+const storage = ref<StorageInfo | null>(null);
+const storageError = ref<string | null>(null);
+const storageBusy = ref(false);
+/** 改完给的回执：写进去了、以及"要重启"这件事必须说出来 */
+const storageNotice = ref<string | null>(null);
+const STORAGE_SOURCE_LABEL: Record<StorageSource, string> = {
+  default: "默认位置",
+  portable: "便携模式",
+  config: "设置页指定",
+  env: "环境变量指定",
+  arg: "启动参数指定",
+};
+
+async function loadStorage() {
+  try {
+    storage.value = await storageInfo();
+  } catch (err) {
+    const e = wrapError(err);
+    storageError.value = `读取存储位置失败：${e.message}（${e.code}）`;
+  }
+}
+
+/**
+ * 选一个新目录当存储根。只写"下次启动用哪儿"——**不搬旧数据**：
+ * 索引库正被 sqlite 占着，边跑边拷会拷出半截文件，不如让人关掉应用手动复制。
+ */
+async function pickDataDir() {
+  // dialog 的重载在 `directory + multiple:false` 下会把返回类型退化成数组分支，
+  // 所以这里两种形状都接下来，不硬转——真拿到数组时不能把数组当成路径发过去
+  const picked = (await open({
+    title: "选择数据目录",
+    directory: true,
+    multiple: false,
+  } as const)) as string | string[] | null;
+  const dir = typeof picked === "string" ? picked : Array.isArray(picked) ? picked[0] : null;
+  if (!dir) return;
+  storageBusy.value = true;
+  storageNotice.value = null;
+  storageError.value = null;
+  try {
+    await storageSetDataDir(picked as string);
+    storageNotice.value = `已设为 ${picked}。重启 git-tidy 后生效；旧数据不会自动迁移，要保留请先关掉应用把原目录复制过去。`;
+  } catch (err) {
+    const e = wrapError(err);
+    storageError.value = `设置存储位置失败：${e.message}（${e.code}）`;
+  } finally {
+    storageBusy.value = false;
+  }
+}
+
+/** 清掉设置页那份指定，回到便携标记 / 系统默认。同样重启后生效 */
+async function resetDataDir() {
+  storageBusy.value = true;
+  storageNotice.value = null;
+  storageError.value = null;
+  try {
+    await storageClearDataDir();
+    storageNotice.value = "已清除，重启 git-tidy 后回到便携标记或系统默认位置。";
+  } catch (err) {
+    const e = wrapError(err);
+    storageError.value = `清除存储位置失败：${e.message}（${e.code}）`;
+  } finally {
+    storageBusy.value = false;
+  }
+}
+
+onMounted(async () => {
+  // App 启动时已经读过偏好；这里只在缺失时补读，避免和落盘队列抢同一份文件
+  if (!prefsStore.prefs) await prefsStore.load();
+  try {
+    aiDraft.value = { ...aiDraft.value, apiKey: await aiApiKeyGet() };
+  } catch {
+    // 读不到就用空串，用户重新填一次即可
+  }
+  void ensureReleasesPage();
+  void loadStorage();
+});
+
+onBeforeUnmount(() => {
+  if (aiTimer !== undefined) saveAi();
+});
+</script>
+
+<template>
+  <div class="settings-page">
+    <aside class="settings-side">
+      <button class="back" type="button" @click="backToApp">
+        <n-icon :component="ArrowLeft" size="15" />
+        <span>返回应用</span>
+      </button>
+
+      <n-input v-model:value="query" class="search" size="small" clearable placeholder="搜索设置...">
+        <template #prefix>
+          <n-icon :component="Search" size="14" />
+        </template>
+      </n-input>
+
+      <div class="side-scroll">
+        <div v-for="group in visibleGroups" :key="group.title" class="nav-group">
+          <div class="nav-group-title">{{ group.title }}</div>
+          <button
+            v-for="item in group.items"
+            :key="item.key"
+            class="side-item"
+            :class="{ active: activeKey === item.key }"
+            type="button"
+            @click="activeKey = item.key"
+          >
+            <n-icon :component="item.icon" size="15" />
+            <span>{{ item.label }}</span>
+          </button>
+        </div>
+        <div v-if="!hasResults" class="nav-empty">没有匹配的设置项</div>
+      </div>
+    </aside>
+
+    <div class="settings-main">
+      <div ref="scrollEl" class="settings-scroll">
+        <div v-if="query.trim() && !hasResults" class="empty-state">
+          没有找到与「{{ query.trim() }}」匹配的设置
+        </div>
+
+        <div v-else class="settings-column">
+          <header class="page-head">
+            <h1>{{ activeSection.label }}</h1>
+            <p>{{ activeSection.desc }}</p>
+          </header>
+
+          <n-alert
+            v-if="prefsStore.error"
+            class="prefs-error"
+            type="error"
+            :title="prefsStore.error.message"
+          >
+            <div>错误码：{{ prefsStore.error.code }}</div>
+          </n-alert>
+
+          <!-- 通用 -->
+          <template v-if="activeKey === 'general'">
+            <section class="card">
+              <div class="card-title">拉取</div>
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">拉取策略</div>
+                  <div class="row-desc">
+                    默认是"只快进"：远端有本地没有的提交就停下来问，不自动制造合并提交。
+                  </div>
+                </div>
+                <div class="row-control">
+                  <n-select
+                    :value="prefs?.pullStrategy ?? 'ff_only'"
+                    :options="pullOptions"
+                    size="small"
+                    style="width: 220px"
+                    :disabled="!prefs"
+                    @update:value="setPull"
+                  />
+                </div>
+              </div>
+            </section>
+
+            <section class="card">
+              <div class="card-title">外观</div>
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">主题</div>
+                  <div class="row-desc">
+                    月之亮面是浅色主题，月之暗面是深色主题，跟随系统会自动切换。
+                  </div>
+                </div>
+                <div class="row-control">
+                  <n-select
+                    :value="prefs?.theme ?? 'system'"
+                    :options="themeOptions"
+                    size="small"
+                    style="width: 220px"
+                    :disabled="!prefs"
+                    @update:value="setTheme"
+                  />
+                </div>
+              </div>
+            </section>
+
+            <section class="card">
+              <div class="card-title">Git Flow 命名前缀</div>
+              <div
+                v-for="key in flowKeys"
+                :key="key"
+                class="row"
+              >
+                <div class="row-text">
+                  <div class="row-label">{{ key }}</div>
+                  <div class="row-desc">
+                    生成示例：<code>{{ prefs?.flowPrefixes[key] ?? '' }}{{ key === "release" ? "1.2.0" : "示例" }}</code>
+                  </div>
+                </div>
+                <div class="row-control">
+                  <n-input
+                    :value="prefs?.flowPrefixes[key] ?? ''"
+                    size="small"
+                    style="width: 220px"
+                    :placeholder="key"
+                    @update:value="(value: string) => setPrefix(key, value)"
+                  />
+                </div>
+              </div>
+              <div class="card-note">
+                清空即不加前缀。Git Flow 是自组合的，不依赖系统里装了 git-flow。
+              </div>
+            </section>
+
+            <section class="card">
+              <div class="card-title">提交列表显示的列</div>
+              <div v-for="option in columnOptions" :key="option.key" class="row">
+                <div class="row-text">
+                  <div class="row-label">{{ option.label }}</div>
+                </div>
+                <div class="row-control">
+                  <n-switch
+                    :value="prefs?.columns[option.key] ?? true"
+                    size="small"
+                    :disabled="!prefs"
+                    @update:value="(value: boolean) => setColumn(option.key, value)"
+                  />
+                </div>
+              </div>
+              <div class="card-note">
+                关掉只是不显示，数据还在——报告与 CHANGELOG 照样按它们统计。
+              </div>
+            </section>
+          </template>
+
+          <!-- 更新 -->
+          <template v-else-if="activeKey === 'update'">
+            <section class="card">
+              <div class="card-title">更新</div>
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">启动时检查一次新版本</div>
+                  <div class="row-desc">
+                    关掉就完全不联网问版本。只查不装：发现新版只会告诉你，并把你领到 Releases 页。
+                  </div>
+                </div>
+                <div class="row-control">
+                  <n-switch
+                    :value="prefs?.autoUpdate ?? true"
+                    size="small"
+                    :disabled="!prefs"
+                    @update:value="setAutoUpdate"
+                  />
+                </div>
+              </div>
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">手动检查</div>
+                  <div class="row-desc">
+                    <template v-if="currentVersion">当前版本 v{{ currentVersion }}。</template>
+                    <template v-else>读取版本信息中…</template>
+                  </div>
+                </div>
+                <div class="row-control">
+                  <n-button size="small" :loading="updateBusy" @click="runUpdateCheck">
+                    检查更新
+                  </n-button>
+                  <n-button size="small" quaternary :loading="updateBusy" @click="openReleases()">
+                    打开发布页
+                  </n-button>
+                </div>
+              </div>
+              <div v-if="updateError || updateResult" class="result">
+                <n-alert v-if="updateError" type="warning" :bordered="false">{{ updateError }}</n-alert>
+                <n-alert
+                  v-else-if="updateResult?.available"
+                  type="info"
+                  :bordered="false"
+                  :title="`发现新版本 v${updateResult.latest?.version}（当前 v${updateResult.current}）`"
+                >
+                  <div>{{ updateResult.latest?.name }}</div>
+                  <n-button
+                    size="small"
+                    type="primary"
+                    style="margin-top: 8px"
+                    @click="openReleases(updateResult.latest?.url)"
+                  >
+                    去看看
+                  </n-button>
+                </n-alert>
+                <div v-else-if="updateResult" class="muted">
+                  已是最新（v{{ updateResult.current }}）。
+                </div>
+              </div>
+            </section>
+          </template>
+
+          <!-- 快捷键 -->
+          <template v-else-if="activeKey === 'shortcuts'">
+            <section class="card">
+              <div class="card-title">快捷键</div>
+              <div v-for="bucket in grouped" :key="bucket.group" class="shortcut-group">
+                <div class="group-label">{{ bucket.group }}</div>
+                <table class="shortcut-table">
+                  <tbody>
+                    <tr v-for="row in bucket.rows" :key="row.keys">
+                      <td class="keys">
+                        <n-tag size="small" :bordered="false">{{ row.keys }}</n-tag>
+                      </td>
+                      <td>{{ row.label }}</td>
+                      <td class="when">{{ row.when }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="shortcut-group">
+                <div class="group-label">主区页签直达</div>
+                <table class="shortcut-table">
+                  <tbody>
+                    <tr v-for="tab in TAB_SHORTCUTS" :key="tab.key">
+                      <td class="keys">
+                        <n-tag size="small" :bordered="false">{{ tab.key }}</n-tag>
+                      </td>
+                      <td>切到「{{ tab.label }}」</td>
+                      <td class="when"></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </template>
+
+          <!-- AI 模型 -->
+          <template v-else-if="activeKey === 'ai'">
+            <section class="card">
+              <div class="card-title">接入</div>
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">Base URL</div>
+                  <div class="row-desc">
+                    填到 <code>/v1</code> 即可，<code>/chat/completions</code> 会自动补上。
+                  </div>
+                </div>
+                <div class="row-control wide">
+                  <n-input
+                    :value="aiDraft.endpoint"
+                    size="small"
+                    placeholder="https://api.openai.com/v1"
+                    :disabled="!prefs"
+                    @update:value="(value: string) => setAi('endpoint', value)"
+                    @blur="saveAi"
+                  />
+                </div>
+              </div>
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">API Key</div>
+                  <div class="row-desc">
+                    只保存在本机的 <code>.ai_key</code> 文件里，随请求发给你填写的端点。
+                  </div>
+                </div>
+                <div class="row-control wide">
+                  <n-input
+                    :value="aiDraft.apiKey"
+                    size="small"
+                    type="password"
+                    show-password-on="click"
+                    placeholder="sk-..."
+                    :disabled="!prefs"
+                    @update:value="(value: string) => setAi('apiKey', value)"
+                    @blur="saveAi"
+                  />
+                </div>
+              </div>
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">模型</div>
+                  <div class="row-desc">这个端点上用来起草提交信息的模型名。</div>
+                </div>
+                <div class="row-control wide">
+                  <n-input
+                    :value="aiDraft.model"
+                    size="small"
+                    placeholder="gpt-4o-mini / deepseek-chat / qwen-..."
+                    :disabled="!prefs"
+                    @update:value="(value: string) => setAi('model', value)"
+                    @blur="saveAi"
+                  />
+                </div>
+              </div>
+              <div class="result">
+                <n-alert v-if="aiKeyError" type="error" :bordered="false">{{ aiKeyError }}</n-alert>
+                <n-alert v-else-if="aiIssue" type="warning" :bordered="false">{{ aiIssue }}</n-alert>
+                <n-tag v-else-if="prefs" size="small" :bordered="false" type="success">
+                  已配置，可在提交页使用
+                </n-tag>
+              </div>
+              <div class="card-note warn">
+                API Key 由你自己提供：本应用不内置、不附带、不分发任何 key，只会用你填的这一个。
+                它以明文存在与偏好文件同级的 <code>.ai_key</code> 里（完整路径见「存储位置」），
+                请仅在可信设备填写。
+              </div>
+            </section>
+          </template>
+
+          <!-- 存储位置 -->
+          <template v-else>
+            <section class="card">
+              <div class="card-title">这些设置存在哪</div>
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">存储方式</div>
+                  <div class="row-desc">启动时确定，改完要重启；旧数据不会自动搬过去。</div>
+                </div>
+                <div class="row-control">
+                  <n-tag size="small" :bordered="false">
+                    {{ storage ? STORAGE_SOURCE_LABEL[storage.source] : "读取中" }}
+                  </n-tag>
+                </div>
+              </div>
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">数据目录</div>
+                  <div class="row-desc">索引库与远程克隆缓存；自定义时偏好和 API Key 也在这个根下。</div>
+                </div>
+                <div class="row-control">
+                  <code class="path">{{ storage?.dataDir || "读取中" }}</code>
+                </div>
+              </div>
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">更改数据目录</div>
+                  <div class="row-desc">
+                    选一个新目录，<strong>下一次启动生效</strong>。旧数据不会自动迁移——
+                    索引库在运行时被占用，要保留请先关掉应用把原目录复制过去。
+                  </div>
+                </div>
+                <div class="row-control">
+                  <n-button size="small" :loading="storageBusy" @click="pickDataDir">
+                    选择目录…
+                  </n-button>
+                  <n-button
+                    size="small"
+                    quaternary
+                    :disabled="storage?.source !== 'config'"
+                    :loading="storageBusy"
+                    @click="resetDataDir"
+                  >
+                    恢复默认
+                  </n-button>
+                </div>
+              </div>
+              <n-alert v-if="storageNotice" type="success" :bordered="false" class="result">
+                {{ storageNotice }}
+              </n-alert>
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">偏好文件</div>
+                  <div class="row-desc">主题、拉取策略、列显示、AI 接入配置都在这里。</div>
+                </div>
+                <div class="row-control">
+                  <code class="path">{{ prefsStore.path || "读取中" }}</code>
+                </div>
+              </div>
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">API Key 文件</div>
+                  <div class="row-desc">与偏好文件同级，明文保存，不写进仓库。</div>
+                </div>
+                <div class="row-control">
+                  <code class="path">{{ aiKeyPath || "读取中" }}</code>
+                </div>
+              </div>
+              <n-alert v-if="storageError" type="warning" :bordered="false" class="result">
+                {{ storageError }}
+              </n-alert>
+              <div class="card-note">
+                个人偏好跟着这台机器走，不进仓库；团队规范在仓库里的
+                <code>git-tidy.config.json</code>（或 commitlint / versionrc / cliff）——两者不互相覆盖。
+                <br />
+                要换存储位置，任选一种，均在下一次启动时生效：上面那个按钮最直接
+                （写进默认配置目录的 <code>storage.json</code>，所以它不跟着数据目录走）；
+                或在 exe 同目录建一个空的 <code>portable.flag</code>（数据写进 <code>data/</code>）；
+                或启动时加 <code>--data-dir &lt;目录&gt;</code>；或设置环境变量
+                <code>GIT_TIDY_DATA_DIR</code>。优先级：启动参数 &gt; 环境变量 &gt; 设置页 &gt; portable.flag。
+                旧数据不会自动迁移。
+              </div>
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">恢复默认偏好</div>
+                  <div class="row-desc">
+                    主题、拉取策略、Git Flow 前缀、列显示和 AI 的 Base URL / 模型一次写回默认值，
+                    没有撤销。API Key 在另一个文件里，不会被动。
+                  </div>
+                </div>
+                <div class="row-control">
+                  <n-popconfirm
+                    positive-text="恢复默认"
+                    negative-text="取消"
+                    @positive-click="resetPrefs"
+                  >
+                    <template #trigger>
+                      <n-button size="small" quaternary>恢复默认偏好</n-button>
+                    </template>
+                    确认把这些偏好写回默认值？这一步没有撤销。
+                  </n-popconfirm>
+                </div>
+              </div>
+            </section>
+          </template>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+/* 项目没有全局 border-box；本页多处 width:100% + padding，不补会让侧栏项和滚动区溢出 */
+.settings-page,
+.settings-page *,
+.settings-page *::before,
+.settings-page *::after {
+  box-sizing: border-box;
+}
+
+.settings-page {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+  background: var(--surface);
+  color: var(--text-1);
+}
+
+/* ---- 左栏 ---- */
+.settings-side {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  width: 260px;
+  min-height: 0;
+  padding: 12px 12px 8px;
+  background: var(--surface-app);
+  border-right: 1px solid var(--border);
+}
+
+.back {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 6px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.back:hover {
+  background: var(--surface-hover);
+  color: var(--text-1);
+}
+
+.search {
+  margin: 12px 0 14px;
+}
+
+.side-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.nav-group + .nav-group {
+  margin-top: 16px;
+}
+
+.nav-group-title {
+  padding: 0 8px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-3);
+}
+
+.side-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.side-item:hover {
+  background: var(--surface-hover);
+  color: var(--text-1);
+}
+
+.side-item.active {
+  background: var(--surface-sunken);
+  color: var(--text-1);
+  font-weight: 600;
+}
+
+.nav-empty {
+  padding: 12px 8px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+/* ---- 右栏 ---- */
+.settings-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  background-color: var(--surface);
+  /* 参考稿里的点阵底纹：只是给大片留白一点质感，不承载信息 */
+  background-image: radial-gradient(circle, var(--border-soft) 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+
+.settings-scroll {
+  height: 100%;
+  overflow-y: auto;
+  padding: 36px 40px 56px;
+}
+
+.settings-column {
+  max-width: 780px;
+  margin: 0 auto;
+}
+
+.page-head {
+  margin-bottom: 22px;
+}
+
+.page-head h1 {
+  margin: 0 0 6px;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.page-head p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-3);
+}
+
+.prefs-error {
+  margin-bottom: 16px;
+}
+
+.card {
+  padding: 2px 22px 4px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.card + .card {
+  margin-top: 16px;
+}
+
+.card-title {
+  padding: 14px 0 4px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 340px);
+  gap: 28px;
+  align-items: center;
+  padding: 13px 0;
+}
+
+/* 最小窗口（960）下主区只剩 ~620px，收窄控件列给说明留出行宽 */
+@media (max-width: 1100px) {
+  .row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 280px);
+    gap: 20px;
+  }
+}
+
+.row + .row {
+  border-top: 1px solid var(--border-soft);
+}
+
+.row-label {
+  font-size: 13px;
+}
+
+.row-desc {
+  margin-top: 3px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-3);
+}
+
+.row-control {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  justify-self: end;
+  width: 100%;
+  min-width: 0;
+}
+
+/* NInput 根节点是 inline-flex、按内容取宽，不会自己撑满这一列 */
+.row-control.wide :deep(.n-input) {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.result {
+  padding: 2px 0 12px;
+}
+
+.card-note {
+  padding: 10px 0 12px;
+  border-top: 1px solid var(--border-soft);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-3);
+}
+
+.card-note.warn {
+  color: var(--warn-text);
+}
+
+.muted {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.path {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-3);
+  text-align: right;
+  word-break: break-all;
+}
+
+/* ---- 快捷键表 ---- */
+.shortcut-group + .shortcut-group {
+  margin-top: 18px;
+}
+
+.group-label {
+  margin-bottom: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-3);
+}
+
+.shortcut-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.shortcut-table td {
+  padding: 5px 8px 5px 0;
+  border-bottom: 1px solid var(--border-soft);
+  vertical-align: top;
+}
+
+.keys {
+  width: 120px;
+}
+
+.when {
+  width: 240px;
+  color: var(--text-3);
+}
+
+.empty-state {
+  max-width: 780px;
+  margin: 100px auto 0;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-3);
+}
+</style>
