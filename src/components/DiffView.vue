@@ -3,7 +3,7 @@ import { computed, ref, watch } from "vue";
 import { NAlert, NButton, NEmpty, NRadioButton, NRadioGroup, NSpin } from "naive-ui";
 import { formatBytes, formatDelta } from "@/format";
 import { GitTidyError } from "@/api/client";
-import { LANG_LABEL, detectLang, highlightCached } from "@/lib/highlight";
+import { LANG_LABEL, detectLang, highlightCached, type Token } from "@/lib/highlight";
 import type { Diff, Hunk, Line, LineKind, Blob as ImageBlob } from "@/api/detail";
 
 /**
@@ -39,6 +39,29 @@ type Row =
       oldNo: number | null;
       newNo: number | null;
       pieces: Piece[];
+    };
+
+/** 模板读的那一版片段：多带一份预计算好的高亮 token */
+interface RenderPiece extends Piece {
+  /** null = 这一档不上高亮（开关关了，或这门语言没有规则），模板直接吐原文 */
+  tokens: Token[] | null;
+}
+
+type RenderRow =
+  | {
+      type: "hunk";
+      key: string;
+      oldRange: string;
+      newRange: string;
+      header: string;
+    }
+  | {
+      type: "line";
+      key: string;
+      kind: LineKind;
+      oldNo: number | null;
+      newNo: number | null;
+      pieces: RenderPiece[];
     };
 
 const rows = computed<Row[]>(() => {
@@ -300,12 +323,16 @@ function pixelsOf(
   return ctx.getImageData(0, 0, width, height).data;
 }
 
-// 两侧图片一到就先把叠加图算好：用户点“叠加”时不用等这一次计算
+// 叠加图（差异热力图）按需计算：只在用户切到「叠加」视图时才算，
+// 否则大图在用户永不点「叠加」时也要白白算一遍（compare 大图 CPU 不便宜）。
+// 切走时清空，下次再进叠加会重新算——代价是一次按需计算，换来不用的文件零开销。
 watch(
-  [oldImage, newImage],
-  async ([left, right]) => {
-    blendedUrl.value = null;
-    if (left === null || right === null) return;
+  [oldImage, newImage, imageMode],
+  async ([left, right, mode]) => {
+    if (mode !== "blend" || left === null || right === null) {
+      blendedUrl.value = null;
+      return;
+    }
     blendedUrl.value = await computeBlend(left, right);
   },
   { immediate: true },
@@ -341,10 +368,31 @@ const highlightOn = ref(true);
 const lang = computed(() => detectLang(filePath.value));
 const langSupported = computed(() => lang.value !== "text" && lang.value !== "md");
 
-/** 分词结果按“片段 + 语言”缓存，大 diff 展开时不重复跑正则 */
-function tokensOf(text: string) {
-  return highlightOn.value && langSupported.value ? highlightCached(text, lang.value) : null;
-}
+/**
+ * 模板真正读的那一版行：在 `rows` 之上把每个片段的高亮 token 一次算好。
+ *
+ * 为什么不在模板里写 `tokensOf(piece.text)`：模板里的函数调用**每次重渲染都重跑**
+ * （切高亮开关、父组件更新都会触发），而同一格里 `v-if` 与 `v-for` 各调一次，等于两倍。
+ * 放进 computed 之后只有两种情况会重算——diff 换了（`rows` 变）、或高亮开关/语言变了；
+ * 其余重渲染只是读现成数组。分两层而不是合成一层，是为了让"切开关"不牵连
+ * `rows` 里的词级配对（`trim` 对每一行都要切词，没理由为换个颜色重跑）。
+ *
+ * 分词本身按"文本 + 语言"缓存在 `highlightCached` 里，这里只付一次取回与摊平的代价。
+ */
+const rendered = computed<RenderRow[]>(() => {
+  const on = highlightOn.value && langSupported.value;
+  const language = lang.value;
+  return rows.value.map((row) => {
+    if (row.type === "hunk") return row;
+    return {
+      ...row,
+      pieces: row.pieces.map((piece) => ({
+        ...piece,
+        tokens: on ? highlightCached(piece.text, language) : null,
+      })),
+    };
+  });
+});
 </script>
 
 <template>
@@ -482,7 +530,7 @@ function tokensOf(text: string) {
             这个扩展名没有高亮规则（文本与 Markdown 刻意不做：符号一堆，上色只会妨阅读）
           </span>
         </div>
-        <template v-for="row in rows" :key="row.key">
+        <template v-for="row in rendered" :key="row.key">
           <div v-if="row.type === 'hunk'" class="hunk">
             <span class="hunk-range">旧 {{ row.oldRange }}　新 {{ row.newRange }}</span>
             <span v-if="row.header" class="hunk-name">{{ row.header }}</span>
@@ -495,9 +543,9 @@ function tokensOf(text: string) {
                 v-for="(piece, index) in row.pieces"
                 :key="index"
                 :class="{ mark: piece.changed }"
-                ><template v-if="tokensOf(piece.text)"
+                ><template v-if="piece.tokens"
                   ><span
-                    v-for="(token, j) in tokensOf(piece.text)"
+                    v-for="(token, j) in piece.tokens"
                     :key="j"
                     :class="`tk-${token.kind}`"
                     >{{ token.text }}</span

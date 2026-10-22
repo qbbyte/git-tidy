@@ -23,6 +23,13 @@ const props = defineProps<{
    mergeShas?: Set<string>;
   /** 滚动容器的当前 scrollTop（像素）。null = 不做窗口裁剪，全量渲染。 */
   scrollTop?: number | null;
+  /**
+   * 图的 y=0 相对滚动容器顶端往下偏了多少像素。列表上方压着 sticky 列头
+   * （还有「传出的更改」分节标题），图列垫同样高才不会与行错开——实测过：
+   * 不垫的话第 0 行的点会画在行上方 29px（有分节标题时 66px）。
+   * null = 从容器顶端开始。
+   */
+  offsetTop?: number | null;
   /** 滚动容器的可视高度（像素）。null = 不做窗口裁剪。 */
   viewportHeight?: number | null;
 }>();
@@ -83,10 +90,12 @@ const visibleRange = computed<{ start: number; end: number }>(() => {
   if (top == null || vp == null || top < 0 || vp <= 0) {
     return { start: 0, end: total };
   }
-  // scrollTop 是滚动容器的，分支图从容器顶部 0 开始，所以直接除行高即得起始行。
+  // scrollTop 是滚动容器的，而图的 y=0 在容器顶端往下 offsetTop 处（列头那么高），
+  // 必须先减掉这一段再除行高：不减的话窗口整体偏掉约一行，图元也会比列表行高一截。
+  const from = top - (props.offsetTop ?? 0);
   // 缓冲行吸收曲线进出窗口边缘的延伸段，否则滚动到边缘的行会出现半截断线。
-  const start = Math.max(0, Math.floor(top / ROW_H) - BUFFER_ROWS);
-  const lastVisible = Math.floor((top + vp) / ROW_H);
+  const start = Math.max(0, Math.floor(from / ROW_H) - BUFFER_ROWS);
+  const lastVisible = Math.floor((from + vp) / ROW_H);
   const end = Math.min(total, lastVisible + 1 + BUFFER_ROWS);
   return { start, end };
 });

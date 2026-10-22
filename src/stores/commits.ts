@@ -14,7 +14,7 @@ import {
 const PAGE_SIZE = 200;
 
 export const useCommitStore = defineStore("commits", () => {
-  const commits = ref<Commit[]>([]);
+  const commits = shallowRef<Commit[]>([]);
   const total = ref(0);
   const loading = ref(false);
   const error = ref<GitTidyError | null>(null);
@@ -69,6 +69,7 @@ export const useCommitStore = defineStore("commits", () => {
       const page = await listCommits(repoId, skip, PAGE_SIZE, shot);
       if (!sameFilter(shot, filter.value)) return;
       commits.value = replace ? page.commits : commits.value.concat(page.commits);
+      triggerRef(commits);
       total.value = page.total;
       truncated.value = page.truncated ?? false;
       // 图列跟列表要同一扇窗口，所以放在列表落地之后发：本页实际有几行就取几行。
@@ -90,6 +91,7 @@ export const useCommitStore = defineStore("commits", () => {
   /** 换仓库时先清空，否则新仓库的第一页会追加到上一个仓库的记录后面 */
   function open(repoId: number) {
     commits.value = [];
+    triggerRef(commits);
     total.value = 0;
     return fetchPage(repoId, 0, true);
   }
@@ -106,6 +108,7 @@ export const useCommitStore = defineStore("commits", () => {
   function applyFilter(repoId: number, next: CommitFilter) {
     filter.value = next;
     commits.value = [];
+    triggerRef(commits);
     total.value = 0;
     return fetchPage(repoId, 0, true);
   }

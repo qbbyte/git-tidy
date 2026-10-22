@@ -280,13 +280,66 @@ async function loadHeat() {
   }
 }
 
-function refreshCurrent() {
-  if (view.value === "compliance") {
-    void load();
-    return;
+/**
+ * 三份数据各自记住为哪个 (repo, rev[, preset]) 取过数——切 tab 不再重复拉。
+ * 原先 `watch(view)` 直接调 `refreshCurrent`，activity 视角每次切回都重取 activity + heat，
+ * 反复切 tab 相当于白拉。现在：当前视图还没取过才补拉，已经有的直接显示。
+ */
+function scopeKey() {
+  return `${repoId.value ?? ""}|${rev.value}`;
+}
+
+const complianceKey = ref<string | null>(null);
+const activityKey = ref<string | null>(null);
+const heatKey = ref<string | null>(null);
+
+function loadComplianceIfNeeded() {
+  const k = scopeKey();
+  if (complianceKey.value === k) return;
+  void (async () => {
+    await load();
+    complianceKey.value = repoId.value === null ? null : k;
+  })();
+}
+
+function loadActivityIfNeeded() {
+  const k = `${scopeKey()}|${activityPreset.value}`;
+  if (activityKey.value === k) return;
+  void (async () => {
+    await loadActivity();
+    activityKey.value = repoId.value === null ? null : k;
+  })();
+}
+
+function loadHeatIfNeeded() {
+  const k = scopeKey();
+  if (heatKey.value === k) return;
+  void (async () => {
+    await loadHeat();
+    heatKey.value = repoId.value === null ? null : k;
+  })();
+}
+
+/** 只补取当前视图还缺的那份数据 */
+function ensureViewLoaded() {
+  if (view.value === "compliance") loadComplianceIfNeeded();
+  else {
+    loadActivityIfNeeded();
+    loadHeatIfNeeded();
   }
-  void loadActivity();
-  void loadHeat();
+}
+
+/** 手动「重新统计」：作废当前视图的缓存并强制重取 */
+function forceRefresh() {
+  if (view.value === "compliance") {
+    complianceKey.value = null;
+    loadComplianceIfNeeded();
+  } else {
+    activityKey.value = null;
+    heatKey.value = null;
+    loadActivityIfNeeded();
+    loadHeatIfNeeded();
+  }
 }
 
 /**
@@ -311,15 +364,25 @@ onMounted(async () => {
   } catch {
     // 候选区间取不到不是错误：默认 HEAD 照样能统计
   }
-  await load();
+  ensureViewLoaded();
 });
 
-watch(repoId, refreshCurrent);
-watch(rev, refreshCurrent);
-watch(activityPreset, () => {
-  if (view.value === "activity") void loadActivity();
+// repo / rev 变了：所有缓存作废，且当前视图立刻按新口径重取
+watch([repoId, rev], () => {
+  complianceKey.value = null;
+  activityKey.value = null;
+  heatKey.value = null;
+  ensureViewLoaded();
 });
-watch(view, refreshCurrent);
+
+// 切 tab：只补取「当前视图还没取过」的那份，已经有的不重复拉
+watch(view, ensureViewLoaded);
+
+// 时间预设变了：activity 那份作废，正在看活跃度就重取
+watch(activityPreset, () => {
+  activityKey.value = null;
+  if (view.value === "activity") loadActivityIfNeeded();
+});
 </script>
 
 <template>
@@ -341,7 +404,7 @@ watch(view, refreshCurrent);
       <n-button
         size="small"
         :loading="loading || activityLoading || heatLoading"
-        @click="refreshCurrent"
+        @click="forceRefresh"
       >
         重新统计
       </n-button>

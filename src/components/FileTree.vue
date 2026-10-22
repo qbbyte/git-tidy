@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, watch } from "vue";
+import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { NEmpty, NSpin } from "naive-ui";
 import FileTypeSheet from "@/components/icons/FileTypeSheet.vue";
 import type { TreeEntry } from "@/api/file";
@@ -135,6 +135,78 @@ const rows = computed<Node[]>(() => {
   return out;
 });
 
+/* ---- 文件树窗口化：只渲染「可视 ± OVERSCAN 行」，上下垫等高占位撑出滚动条 ----
+ * 复用 CommitsView 的同一思路。`.row` 固定 24px 高，所以行区高度可直接按行数算，
+ * 不需要逐个量 DOM。折叠 / 展开、选中跳回都只改 `rows` 长度，窗口会自动重算。
+ * 默认仍「全展开」（与改造前一致），窗口化只砍 DOM 数量，不改变用户看到的内容。 */
+const ROW_HEIGHT = 24;
+const OVERSCAN = 8;
+
+const treeEl = ref<HTMLElement | null>(null); // 滚动容器（.tree）
+const bodyEl = ref<HTMLElement | null>(null); // 行区，用于量 rowsTop
+const scrollTop = ref(0);
+const viewportHeight = ref<number | null>(null);
+const rowsTop = ref(0);
+let scrollRaf = 0;
+
+function scheduleScroll() {
+  if (scrollRaf !== 0) return;
+  scrollRaf = requestAnimationFrame(() => {
+    scrollRaf = 0;
+    const el = treeEl.value;
+    if (el) scrollTop.value = el.scrollTop;
+  });
+}
+
+function measure() {
+  const el = treeEl.value;
+  if (!el) return;
+  viewportHeight.value = el.clientHeight;
+  const b = bodyEl.value;
+  if (b) {
+    const top = b.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop;
+    if (Math.abs(top - rowsTop.value) > 0.5) rowsTop.value = top;
+  }
+}
+
+function onScroll() {
+  scheduleScroll();
+}
+
+const visible = computed(() => {
+  const total = rows.value.length;
+  if (total === 0) return { start: 0, end: 0 };
+  // 首帧还没量到视口高度时先按一屏的量给，别让用户先看见一段空白
+  const height = viewportHeight.value ?? ROW_HEIGHT * 40;
+  const from = scrollTop.value - rowsTop.value;
+  const start = Math.max(0, Math.floor(from / ROW_HEIGHT) - OVERSCAN);
+  const end = Math.min(total, Math.ceil((from + height) / ROW_HEIGHT) + OVERSCAN);
+  return { start, end: Math.max(start, end) };
+});
+const padTop = computed(() => visible.value.start * ROW_HEIGHT);
+const padBottom = computed(() => Math.max(0, (rows.value.length - visible.value.end) * ROW_HEIGHT));
+const visibleRows = computed(() => rows.value.slice(visible.value.start, visible.value.end));
+
+// 滚动容器与行区都是 v-if 出来的（loading / 空时不渲染 `.body`），元素一出现就量尺寸 + 挂 ResizeObserver
+watch(
+  [treeEl, bodyEl],
+  (_v, _prev, onCleanup) => {
+    const el = treeEl.value;
+    if (!el) return;
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => measure());
+    observer.observe(el);
+    if (bodyEl.value) observer.observe(bodyEl.value);
+    onCleanup(() => observer.disconnect());
+  },
+  { immediate: true },
+);
+
+onBeforeUnmount(() => {
+  if (scrollRaf !== 0) cancelAnimationFrame(scrollRaf);
+});
+
 function onRow(node: Node) {
   if (node.type === "dir") {
     if (collapsed.has(node.path)) collapsed.delete(node.path);
@@ -226,7 +298,7 @@ function isExec(entry: TreeEntry): boolean {
 </script>
 
 <template>
-  <div class="tree">
+  <div ref="treeEl" class="tree" @scroll="onScroll">
     <!--
       形状表已搬进 FileTypeSheet：那一族自绘记号与页面布局无关，单独立一个组件，
       标准 UI 字形则走图标库（见该组件里的分工说明）。
@@ -244,9 +316,10 @@ function isExec(entry: TreeEntry): boolean {
       class="placeholder"
     />
 
-    <div v-else class="body" role="tree">
+    <div ref="bodyEl" v-else class="body" role="tree">
+      <div class="pad" :style="{ height: `${padTop}px` }" aria-hidden="true" />
       <div
-        v-for="node in rows"
+        v-for="node in visibleRows"
         :key="node.path"
         class="row"
         :class="{
@@ -304,6 +377,7 @@ function isExec(entry: TreeEntry): boolean {
           <span v-else class="size">{{ sizeOf(node.entry) }}</span>
         </template>
       </div>
+      <div class="pad" :style="{ height: `${padBottom}px` }" aria-hidden="true" />
     </div>
   </div>
 </template>
@@ -322,6 +396,11 @@ function isExec(entry: TreeEntry): boolean {
 
 .body {
   padding: 4px 0;
+}
+
+/* 窗口化的上下占位块：只负责撑高度，别吃掉 hover / 点击 */
+.pad {
+  pointer-events: none;
 }
 
 .row {

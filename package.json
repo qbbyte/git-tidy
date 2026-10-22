@@ -13,6 +13,7 @@
     "check:highlight": "node --experimental-strip-types scripts/check-highlight.mjs",
     "check:ai": "node --experimental-strip-types scripts/check-ai.mjs",
     "check:layout": "node --experimental-strip-types scripts/check-layout.mjs",
+    "check:window": "node --experimental-strip-types scripts/check-history-window.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

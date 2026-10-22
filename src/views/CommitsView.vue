@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import dayjs from "dayjs";
 import {
   NAlert,
@@ -63,18 +63,19 @@ const scrollEl = ref<HTMLElement | null>(null);
 
 /**
  * 大仓库虚拟化的滚动窗口。分支图（CommitGraphPanel）拿到这两个值后只画可见行，
- * 不再随加载页数线性增长 SVG 节点。两个值都 null 时分支图退回全量渲染。
- * scrollTop 高频变化，用 rAF 节流到每帧一次，避免一帧内多次重算 renderPaths/renderDots。
+ * 不再随加载页数线性增长 SVG 节点；提交列表这边同样按它裁行（见 `visible`）。
+ * 两个值都 null 时分支图退回全量渲染。
+ * scrollTop 高频变化，用 rAF 节流到每帧一次，避免一帧内多次重算图元与渲染窗口。
  */
-const graphScrollTop = ref(0);
+const scrollTop = ref(0);
 const graphViewportHeight = ref<number | null>(null);
 let scrollRaf = 0;
-function scheduleGraphScroll() {
+function scheduleScroll() {
   if (scrollRaf !== 0) return;
   scrollRaf = requestAnimationFrame(() => {
     scrollRaf = 0;
     const el = scrollEl.value;
-    if (el) graphScrollTop.value = el.scrollTop;
+    if (el) scrollTop.value = el.scrollTop;
   });
 }
 function measureViewport() {
@@ -82,10 +83,85 @@ function measureViewport() {
   if (el) graphViewportHeight.value = el.clientHeight;
 }
 
+/**
+ * 提交列表的窗口化：只把「可视 ± OVERSCAN 行」放进 DOM，上下各垫一块等高占位把
+ * 滚动条撑到全量高度——滚动条长度、分支图对齐都跟不裁剪时一模一样。
+ *
+ * 为什么不引 `n-virtual-list`：它要接管整块滚动容器，而这个滚动区是分支图与列表
+ * 共享的（里面还混着 sticky 列头、分节标题、错误条），交出去就得把整块结构改成它
+ * 要的形状。这里只需要裁行，不动结构，代价是窗口与滚动位置自己算（约 30 行）。
+ *
+ * 行高写死 36 而不是量：`.commit-row` 加了 `box-sizing: border-box`（含 1px 下边框），
+ * 与分支图用的 `COMMIT_ROW_HEIGHT` 是同一个数——两边用同一个数才不会错行。
+ */
+const ROW_HEIGHT = 36;
+/** 上下各多渲染几行：滚到边缘时新行已经画好了，不会先闪一段空白 */
+const OVERSCAN = 8;
+
+/**
+ * 行区顶端相对滚动内容顶端的偏移：上面压着「传出的更改」分节标题与 sticky 列头，
+ * 两者都会显隐，所以按 DOM 量，不按 CSS 推（推出来的数早晚会和样式改动脱节）。
+ */
+const rowsEl = ref<HTMLElement | null>(null);
+const rowsTop = ref(0);
+function measureRowsTop() {
+  const el = rowsEl.value;
+  const sc = scrollEl.value;
+  if (!el || !sc) return;
+  const next = el.getBoundingClientRect().top - sc.getBoundingClientRect().top + sc.scrollTop;
+  if (Math.abs(next - rowsTop.value) > 0.5) rowsTop.value = next;
+}
+
+function measure() {
+  measureViewport();
+  measureRowsTop();
+}
+
+/** 当前该渲染 [start, end) 这一段 */
+const visible = computed(() => {
+  const total = commitStore.commits.length;
+  if (total === 0) return { start: 0, end: 0 };
+  // 首帧还没量到视口高度时先按一屏的量给，别让用户先看见一段空白
+  const height = graphViewportHeight.value ?? ROW_HEIGHT * 40;
+  const from = scrollTop.value - rowsTop.value;
+  const start = Math.max(0, Math.floor(from / ROW_HEIGHT) - OVERSCAN);
+  const end = Math.min(total, Math.ceil((from + height) / ROW_HEIGHT) + OVERSCAN);
+  return { start, end: Math.max(start, end) };
+});
+const padTop = computed(() => visible.value.start * ROW_HEIGHT);
+const padBottom = computed(() =>
+  Math.max(0, (commitStore.commits.length - visible.value.end) * ROW_HEIGHT),
+);
+const visibleCommits = computed(() =>
+  commitStore.commits.slice(visible.value.start, visible.value.end),
+);
+
+/**
+ * 把某一行滚进视口。窗口化之后这是必须的：不在窗口里的行根本没进 DOM，
+ * 不滚就永远看不见（顺带补上原先键盘导航就缺的"选中即滚动"）。
+ */
+function revealIndex(index: number) {
+  const el = scrollEl.value;
+  if (!el || index < 0) return;
+  const top = rowsTop.value + index * ROW_HEIGHT;
+  const bottom = top + ROW_HEIGHT;
+  if (top < el.scrollTop) el.scrollTop = top;
+  else if (bottom > el.scrollTop + el.clientHeight) el.scrollTop = bottom - el.clientHeight;
+  // 同步更新窗口：等 scroll 事件那一帧才更新的话，按方向键会先闪一下空白
+  scrollTop.value = el.scrollTop;
+}
+
+/** 换仓库 / 换分支 / 换筛选：列表整个重来，滚动位置与窗口一起归零 */
+function resetScroll() {
+  const el = scrollEl.value;
+  if (el) el.scrollTop = 0;
+  scrollTop.value = 0;
+}
+
 function onScroll() {
   const el = scrollEl.value;
   if (!el) return;
-  scheduleGraphScroll();
+  scheduleScroll();
   if (el.scrollHeight - el.scrollTop - el.clientHeight > LOAD_AHEAD_PX) return;
   loadMore();
 }
@@ -147,6 +223,7 @@ function selectAt(index: number) {
   const commit = commitStore.commits[index];
   if (!commit || repoId.value === null) return;
   void detail.open(repoId.value, commit.id, commit);
+  revealIndex(index);
 }
 
 function onKeyDown(event: KeyboardEvent) {
@@ -247,12 +324,14 @@ function onMenuSelect(key: string) {
 function applyFilter(next: CommitFilter) {
   if (repoId.value === null) return;
   detail.close();
+  resetScroll();
   void commitStore.applyFilter(repoId.value, next);
 }
 
 function clearFilter() {
   if (repoId.value === null) return;
   detail.close();
+  resetScroll();
   void commitStore.clearFilter(repoId.value);
 }
 
@@ -293,6 +372,7 @@ onMounted(async () => {
   if (repos.repos.length === 0) await repos.load();
   detail.close();
   if (repoId.value !== null) {
+    resetScroll();
     void commitStore.open(repoId.value);
     void loadTypes();
   }
@@ -300,6 +380,7 @@ onMounted(async () => {
 
 watch(repoId, (id) => {
   detail.close();
+  resetScroll();
   if (id === null) return;
   void commitStore.open(id);
   void loadTypes();
@@ -309,19 +390,41 @@ watch(repoId, (id) => {
 watch(
   () => repos.repoState?.branch,
   () => {
-    if (repoId.value !== null) void commitStore.open(repoId.value);
+    if (repoId.value === null) return;
+    resetScroll();
+    void commitStore.open(repoId.value);
   },
 );
 
 onMounted(() => {
   window.addEventListener("keydown", onKeyDown);
-  // 量一次可视高度喂给分支图虚拟窗口；窗口缩放时重测
-  measureViewport();
-  window.addEventListener("resize", measureViewport);
 });
+/**
+ * 滚动区本身是 `v-if` 出来的（没选仓库时整块不存在），所以量尺寸不能只在
+ * onMounted 做——那一刻 `scrollEl` 往往还是 null，首屏就永远量不到，分支图的
+ * 裁剪会静默退回全量（实测：5000 条仓库里圆点照样画满 200 个）。元素一出现就挂
+ * ResizeObserver，分栏拖动、窗口缩放、布局落定都会再量一次。
+ */
+watch(
+  scrollEl,
+  (el, _prev, onCleanup) => {
+    if (!el) return;
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => measure());
+    observer.observe(el);
+    onCleanup(() => observer.disconnect());
+  },
+  { immediate: true },
+);
+// 行区上方那两块（分节标题 / 列头）会显隐，显隐之后行区顶端的位置就变了，
+// 得在 DOM 落定后补量一次，否则窗口会整体偏掉
+watch(
+  [hasRows, () => firstUnpushedIndex.value >= 0],
+  () => void nextTick(measureRowsTop),
+);
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onKeyDown);
-  window.removeEventListener("resize", measureViewport);
   if (scrollRaf !== 0) cancelAnimationFrame(scrollRaf);
 });
 
@@ -385,6 +488,8 @@ onBeforeUnmount(() => {
               >
                 <div>错误码：{{ commitStore.graphError.code }}</div>
               </n-alert>
+              <!-- 与列表行区顶端对齐：列表上方压着列头（+分节标题），图列垫同样高 -->
+              <div class="graph-pad" :style="{ height: `${rowsTop}px` }" />
               <commit-graph-panel
                 v-if="commitStore.graphReady"
                 :rows="graphRows"
@@ -392,7 +497,8 @@ onBeforeUnmount(() => {
                 :selected-sha="detail.sha"
                 :unpushed-shas="unpushedShas"
                 :merge-shas="mergeShas"
-                :scroll-top="graphScrollTop"
+                :scroll-top="scrollTop"
+                :offset-top="rowsTop"
                 :viewport-height="graphViewportHeight"
               />
               <div v-else-if="!commitStore.graphError" class="graph-loading">
@@ -449,8 +555,10 @@ onBeforeUnmount(() => {
                 </span>
               </div>
 
+              <!-- 窗口化：上占位块把行区顶到该在的位置，下面那个撑出剩余高度 -->
+              <div ref="rowsEl" class="rows-pad" :style="{ height: `${padTop}px` }" />
               <div
-                v-for="commit in commitStore.commits"
+                v-for="commit in visibleCommits"
                 :key="commit.id"
                 class="commit-row"
                 :class="{ selected: commit.id === detail.sha }"
@@ -488,6 +596,7 @@ onBeforeUnmount(() => {
                 <span v-if="prefs.time" class="col-time">{{ dayjs(commit.time * 1000).format("MM-DD HH:mm") }}</span>
                 <div v-else class="col-time" />
               </div>
+              <div class="rows-pad" :style="{ height: `${padBottom}px` }" />
             </div>
           </template>
         </div>
@@ -651,10 +760,17 @@ onBeforeUnmount(() => {
   overflow: auto;
 }
 
+/* 窗口化的上下占位块：只负责撑高度，别吃掉 hover / 点击 */
+.rows-pad {
+  pointer-events: none;
+}
+
 /* ---- 提交行 ---- */
 .commit-row {
   display: grid;
   align-items: center;
+  /* border-box：36px 含下边框，窗口化按 36 一行算才准（与 COMMIT_ROW_HEIGHT 一致） */
+  box-sizing: border-box;
   height: 36px;
   padding: 0 8px 0 6px;
   border-bottom: 1px solid var(--border-soft);
