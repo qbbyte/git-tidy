@@ -643,9 +643,15 @@ function toggleExpandAll() {
 .foot {
   flex: none;
   display: flex;
-  padding: 6px 2px;
+  /* 下内边距比上大：按钮贴着窗口底边看得到，多留 18px（再加 .side 的 6px = 24px） */
+  padding: 6px 2px 18px;
   border-top: 1px solid var(--border-soft);
   background: var(--surface-app);
+}
+
+/* 整行都可点，但图标和文字靠左；NButton 的 block 默认把内容居中 */
+.foot :deep(.n-button) {
+  justify-content: flex-start;
 }
 
 /* ---- 分支面板 ---- */

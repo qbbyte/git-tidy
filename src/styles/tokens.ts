@@ -57,7 +57,6 @@ export const tokens = {
 
   // ---- 状态色。四个，各有一个底色 + 一个文字色
   warnBg: "#fff4e5",
-  warnBorder: "#f0dcb0",
   warnText: "#8a5a00",
   errorBg: "#fdeceb",
   errorBorder: "#f3c9c4",
@@ -70,7 +69,6 @@ export const tokens = {
    *
    * 叫「info」是错的——它不代表任何状态，只是为了让左右两栏一眼分得开。
    */
-  surfaceAlt: "#f0f6ff",
 
   // ---- 引用徽标。分支 / 远程 / 标签 / HEAD 各一套，四组在列表里要能一眼分开。
   // 文字色一律比 `--accent` 深一档：#007AFF 落在这些淡底上只有约 3.3:1，
@@ -164,7 +162,6 @@ export const darkTokens: Partial<Record<TokenName, string>> = {
   outgoing: "#a78bfa",
 
   warnBg: "#3d2e1a",
-  warnBorder: "#6b5224",
   warnText: "#fbbf24",
   errorBg: "#3d1e1e",
   errorBorder: "#7a3a32",
@@ -172,7 +169,6 @@ export const darkTokens: Partial<Record<TokenName, string>> = {
   okBg: "#1a3d28",
   okText: "#4ade80",
 
-  surfaceAlt: "#1a2640",
 
   badgeBranchBg: "#1e3a52",
   badgeBranchText: "#7cc4f5",

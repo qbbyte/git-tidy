@@ -425,7 +425,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeyDown));
           全部暂存
         </n-button>
       </header>
-      <div ref="changedList" class="file-list">
+      <div ref="changedList" class="file-list changed-list">
         <div
           v-for="file in changed"
           :key="`changed-${file.path}`"
@@ -511,6 +511,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeyDown));
   gap: 6px;
   flex: none;
   min-width: 0;
+  min-height: 0;
 }
 
 /* 窄布局：清单与差异互斥，谁显示谁占满左区 */
@@ -629,6 +630,19 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeyDown));
   padding: 6px 8px;
   max-height: 38vh;
   overflow: auto;
+}
+
+/**
+ * 「变更」列吃掉剩下的高度。
+ *
+ * 两列都按内容高度时，文件一多只会在 38vh 处截断，大窗口下半屏白白空着；
+ * 而它才是这一页的主清单。已暂存列仍按内容高度（上限 38vh）——没暂存时
+ * 只占一个小空盒，不该和变更列平分整栏。
+ */
+.changed-list {
+  flex: 1 1 0;
+  min-height: 0;
+  max-height: none;
 }
 
 .file-row {
