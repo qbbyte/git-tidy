@@ -6,21 +6,24 @@
  * 贝塞尔曲线在分叉/合入处自然弯转，一条分支全程同色。
  *
  * 大仓库虚拟化：当 scrollTop / viewportHeight 给出时，只产出可见窗口（含上下缓冲）
- * 的 path/dot。SVG 总高仍按 rows.length * ROW_H 撑住滚动条，所以滚动条不变、
+ * 的 path/dot。SVG 总高仍按提交数 * ROW_H 撑住滚动条，所以滚动条不变、
  * 列表对齐不变；只是画不出屏幕外那几千个节点。未给这两个 prop 时退回全量渲染。
+ *
+ * 图行不在这里铺成数组：`rowFor` 按窗口内的下标现查 store 里的 Map（sha → 行），
+ * 翻页新增一批行时不必把几千条已加载提交重组成一份大数组；unpushed / merge 也
+ * 直接读 Commit 上现成的布尔位，不再额外构建两个全量 Set。
  */
 import { computed } from "vue";
-import type { GraphRow } from "@/api/commit";
+import type { Commit, GraphRow } from "@/api/commit";
 import { COMMIT_ROW_HEIGHT } from "@/styles/tokens";
 
 const props = defineProps<{
-  rows: GraphRow[];
+  /** 提交列表（与右列同一份）。图的第 i 行画的就是它第 i 条 */
+  commits: Commit[];
+  /** sha → 图行。图那一层 IPC 比列表多读一些，某几条可能还没到——查不到就先空着 */
+  rowFor: (sha: string) => GraphRow | undefined;
   lanes: number;
   selectedSha?: string | null;
-   /** 未推送的提交集合——它们整行改用 --outgoing 色，推送状态比分支身份更该被一眼看见 */
-   unpushedShas?: Set<string>;
-   /** 合并提交集合——画成空心圆环而非实心点 */
-   mergeShas?: Set<string>;
   /** 滚动容器的当前 scrollTop（像素）。null = 不做窗口裁剪，全量渲染。 */
   scrollTop?: number | null;
   /**
@@ -62,15 +65,13 @@ function branchColor(c: number) {
 }
 
 /** 未推送的行整行用 outgoing 色；其余按分支色号取 */
-function strokeColor(c: number, sha: string) {
-  if (props.unpushedShas?.has(sha)) return OUTGOING_COLOR;
-  return branchColor(c);
+function strokeColor(c: number, unpushed: boolean | undefined) {
+  return unpushed ? OUTGOING_COLOR : branchColor(c);
 }
 
 /** 节点颜色同理 */
-function dotColor(c: number, sha: string) {
-  if (props.unpushedShas?.has(sha)) return OUTGOING_COLOR;
-  return branchColor(c);
+function dotColor(c: number, unpushed: boolean | undefined) {
+  return unpushed ? OUTGOING_COLOR : branchColor(c);
 }
 
 const graphWidth = computed(() =>
@@ -79,12 +80,12 @@ const graphWidth = computed(() =>
 
 /**
  * 可见行索引窗口 [start, end)。scrollTop/viewportHeight 给出时按滚动位置算，
- * 否则 [0, rows.length) 全量。所有行坐标都是 `rowIndex * ROW_H` 的绝对定位，
+ * 否则 [0, commits.length) 全量。所有行坐标都是 `rowIndex * ROW_H` 的绝对定位，
  * 所以窗口裁剪只是限定要产出的那一段索引范围，不动坐标计算本身——这正是
  * 单滚动容器架构的好处：列表和分支图共享一个 scrollTop，天然对齐。
  */
 const visibleRange = computed<{ start: number; end: number }>(() => {
-  const total = props.rows.length;
+  const total = props.commits.length;
   const top = props.scrollTop;
   const vp = props.viewportHeight;
   if (top == null || vp == null || top < 0 || vp <= 0) {
@@ -99,6 +100,12 @@ const visibleRange = computed<{ start: number; end: number }>(() => {
   const end = Math.min(total, lastVisible + 1 + BUFFER_ROWS);
   return { start, end };
 });
+
+/** 窗口内某一条的图行。提交在而图行没到（那一页的图 IPC 还在飞）就返回 undefined */
+function rowAt(index: number): GraphRow | undefined {
+  const commit = props.commits[index];
+  return commit === undefined ? undefined : props.rowFor(commit.id);
+}
 
 function centerX(lane: number) {
   return lane * LANE_W + LANE_W / 2 + PAD_LEFT;
@@ -115,20 +122,22 @@ const renderPaths = computed<RenderPath[]>(() => {
   const result: RenderPath[] = [];
   const { start, end } = visibleRange.value;
   for (let ri = start; ri < end; ri++) {
-    const row = props.rows[ri];
+    const commit = props.commits[ri];
+    const row = rowAt(ri);
+    if (commit === undefined || row === undefined) continue;
     const yT = ri * ROW_H;
     const yM = yT + ROW_H / 2;
     const yB = yT + ROW_H;
 
     if (row.incoming && !row.segments.some((s) => s.to === row.lane)) {
       const x = centerX(row.lane);
-      result.push({ d: `M ${x} ${yT} L ${x} ${yM}`, color: strokeColor(row.color, row.sha), key: `${row.sha}-stub` });
+      result.push({ d: `M ${x} ${yT} L ${x} ${yM}`, color: strokeColor(row.color, commit.unpushed), key: `${row.sha}-stub` });
     }
 
     for (const seg of row.segments) {
       const fx = centerX(seg.from);
       const tx = centerX(seg.to);
-      const col = strokeColor(seg.color, row.sha);
+      const col = strokeColor(seg.color, commit.unpushed);
       if (seg.dangling) {
         const endY = yB - ROW_H * 0.18;
         const gap = ROW_H * 0.18;
@@ -163,21 +172,23 @@ const renderDots = computed<RenderDot[]>(() => {
   const result: RenderDot[] = [];
   const { start, end } = visibleRange.value;
   for (let ri = start; ri < end; ri++) {
-    const row = props.rows[ri];
+    const commit = props.commits[ri];
+    const row = rowAt(ri);
+    if (commit === undefined || row === undefined) continue;
     result.push({
       cx: centerX(row.lane),
       cy: ri * ROW_H + ROW_H / 2,
-      r: props.mergeShas?.has(row.sha) ? MERGE_R : DOT_R,
-      color: dotColor(row.color, row.sha),
+      r: commit.merge ? MERGE_R : DOT_R,
+      color: dotColor(row.color, commit.unpushed),
       key: `${row.sha}-dot`,
       selected: row.sha === props.selectedSha,
-      isMerge: props.mergeShas?.has(row.sha) ?? false,
+      isMerge: commit.merge,
     });
   }
   return result;
 });
 
-const svgHeight = computed(() => props.rows.length * ROW_H);
+const svgHeight = computed(() => props.commits.length * ROW_H);
 defineExpose({ graphWidth });
 </script>
 

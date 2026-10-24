@@ -35,6 +35,13 @@ export interface Detail {
   /** 合并提交：下面这份清单是**对第一父**的差集，界面必须写出来（§7.4） */
   merge: boolean;
   changes: Change[];
+  /**
+   * 改动文件的真实总数与增删行总数。超过 Rust 侧闸门时 changes 只是前缀，
+   * 这三个数不随清单截断——文件数与 +/− 要照完整那份报。
+   */
+  totalChanges: number;
+  addedTotal: number;
+  deletedTotal: number;
 }
 
 /** 与 Rust 侧 git/diff.rs 的 Render 对应。降级路径全在这里枚举，前端不再自己判长度 */

@@ -11,6 +11,7 @@ import { COMMIT_LAYOUT, COMMIT_THREE_PANE_MIN } from "@/lib/layout";
 import { isTypingTarget } from "@/shortcuts";
 import { usePreviewStore, type PreviewSide } from "@/stores/preview";
 import { useReposStore } from "@/stores/repos";
+import { useVirtualList } from "@/composables/useVirtualList";
 import { useWriteStore } from "@/stores/write";
 import type { WorkingFile } from "@/api/status";
 
@@ -109,21 +110,36 @@ const canPartial = computed(
     preview.blocked === null,
 );
 
-function statusOf(file: WorkingFile) {
-  if (file.conflict) return { text: "冲突", type: "error" as const };
+const STATUS_LABELS: Record<
+  string,
+  { text: string; type: "success" | "warning" | "info" | "default" }
+> = {
+  A: { text: "新增", type: "success" },
+  M: { text: "修改", type: "info" },
+  D: { text: "删除", type: "warning" },
+  R: { text: "重命名", type: "info" },
+  C: { text: "复制", type: "info" },
+  "?": { text: "未跟踪", type: "default" },
+  " ": { text: "仅暂存", type: "success" },
+};
+
+/**
+ * 状态拆成两个纯取值函数，不在模板里 `statusOf(file).type` 又 `statusOf(file).text`——
+ * 那样每行要 new 两个对象。冲突单列，因为它特例返回一个固定 pair。
+ */
+function statusCode(file: WorkingFile): string {
+  if (file.conflict) return "conflict";
   // 索引列是"这次要提交的内容"，工作区列是"还没提交的部分"，界面只说最要紧的那个
   const code = file.staged && file.worktreeStatus === " " ? file.indexStatus : file.worktreeStatus;
-  const labels: Record<string, { text: string; type: "success" | "warning" | "info" | "default" }> =
-    {
-      A: { text: "新增", type: "success" },
-      M: { text: "修改", type: "info" },
-      D: { text: "删除", type: "warning" },
-      R: { text: "重命名", type: "info" },
-      C: { text: "复制", type: "info" },
-      "?": { text: "未跟踪", type: "default" },
-      " ": { text: "仅暂存", type: "success" },
-    };
-  return labels[code.trim() || " "] ?? { text: code, type: "default" as const };
+  return code.trim() || " ";
+}
+function statusType(file: WorkingFile) {
+  if (file.conflict) return "error" as const;
+  return STATUS_LABELS[statusCode(file)]?.type ?? "default";
+}
+function statusText(file: WorkingFile): string {
+  if (file.conflict) return "冲突";
+  return STATUS_LABELS[statusCode(file)]?.text ?? statusCode(file);
 }
 
 function check(file: WorkingFile) {
@@ -209,6 +225,37 @@ const stagedList = ref<HTMLElement | null>(null);
 const changedList = ref<HTMLElement | null>(null);
 
 /**
+ * 左栏两份清单各自窗口化：只把「可视 ± OVERSCAN 行」放进 DOM，上下各垫一块等高占位
+ * 把滚动条撑到全量高度。大仓库（几百~上千改动文件）滚动也不掉帧——和已落地的历史页
+ * 是同一套手法，只不过这里有两列、各管各的滚动容器。
+ *
+ * 行高写死 28（`.file-row` 要 `box-sizing: border-box` 与之对齐）：列表行没有分节标题
+ * 之类会显隐的东西压在前面，所以不用像历史页那样按 DOM 量 rowsTop。
+ */
+const ROW_HEIGHT = 28;
+const OVERSCAN = 8;
+const stagedV = useVirtualList(stagedList, () => staged.value.length, ROW_HEIGHT, OVERSCAN);
+const changedV = useVirtualList(changedList, () => changed.value.length, ROW_HEIGHT, OVERSCAN);
+const {
+  start: stagedStart,
+  end: stagedEnd,
+  padTop: stagedPadTop,
+  padBottom: stagedPadBottom,
+  onScroll: stagedOnScroll,
+  scrollToIndex: stagedScrollTo,
+  resetScroll: stagedReset,
+} = stagedV;
+const {
+  start: changedStart,
+  end: changedEnd,
+  padTop: changedPadTop,
+  padBottom: changedPadBottom,
+  onScroll: changedOnScroll,
+  scrollToIndex: changedScrollTo,
+  resetScroll: changedReset,
+} = changedV;
+
+/**
  * 左栏的行序：已暂存在上、变更在下，就是屏幕上看到的那个顺序。
  *
  * 两列合成一条序列，是为了让 ↑ 在「变更」的第一行上继续走到「已暂存」的最后一行。
@@ -228,21 +275,15 @@ const selectedIndex = computed(() =>
  * 一旦写成函数形式，每次重渲染都会换一次身份、把旧的那条以 null 回调进来，
  * 取到的反而可能是已经卸载的那个。
  */
-function rowElement(side: PreviewSide, path: string): HTMLElement | undefined {
-  const box = side === "staged" ? stagedList.value : changedList.value;
-  if (box === null) return undefined;
-  return Array.from(box.children).find(
-    (child) => (child as HTMLElement).dataset.path === path,
-  ) as HTMLElement | undefined;
-}
-
 function selectAt(index: number) {
   const row = rows.value[index];
   if (row === undefined) return;
   select(row.file, row.side);
-  // 键盘往下走时视口不会自己跟：选中态跑出可视区，这一页就失去了反馈。
+  // 键盘往下走时视口不会自己跟：窗口化之后不在窗口里的那一行根本没进 DOM，
+  // 不能靠 scrollIntoView，得按列把对应容器滚到那一行的位置。
   // 窄布局下这条也顺带让"逐个看下一个文件"不必先退回清单——select 会把差异继续盖住左区
-  rowElement(row.side, row.file.path)?.scrollIntoView({ block: "nearest" });
+  const local = row.side === "staged" ? index : index - staged.value.length;
+  (row.side === "staged" ? stagedScrollTo : changedScrollTo)(local);
 }
 
 /** Space：把这一行勾上或取消掉。两列的方向正好相反，那就是它们各自的语义 */
@@ -333,6 +374,9 @@ watch(
 watch(repoId, () => {
   preview.close();
   partialOpen.value = false;
+  // 切仓库时两份清单的滚动位置也归零，免得停在上一仓库的某一行高度上
+  stagedReset();
+  changedReset();
 });
 
 /**
@@ -379,77 +423,101 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeyDown));
     >
       <header class="column-head">
         <span>已暂存（{{ staged.length }}）</span>
+        <!--
+          空列不摆操作：一个禁用的「全部取消暂存」除了多一行灰字什么也不给，
+          而这一列本来就只剩一行空态。
+        -->
         <n-button
+          v-if="staged.length"
           size="small"
           quaternary
-          :disabled="!staged.length || busy"
+          :disabled="busy"
           @click="unstageAll"
         >
           全部取消暂存
         </n-button>
       </header>
-      <div ref="stagedList" class="file-list">
-        <div
-          v-for="file in staged"
-          :key="`staged-${file.path}`"
-          class="file-row"
-          :data-path="file.path"
-          :class="{ picked: preview.side === 'staged' && preview.path === file.path }"
-          @click="select(file, 'staged')"
-        >
-          <!--
-            勾选框单独停掉冒泡：点它是"取消暂存"，同时也是在选中这一行的话，
-            同一次点击会既把它退回工作区、又把中间那栏换成退回之后的内容。
-          -->
-          <n-checkbox
-            :checked="true"
-            :disabled="busy"
-            @click.stop
-            @update:checked="uncheck(file)"
-          />
-          <n-tag :type="statusOf(file).type" size="small" :bordered="false">
-            {{ statusOf(file).text }}
-          </n-tag>
-          <!-- 目录与文件名分开：省略号落在目录上，文件名一直看得见（见 dirOf 的注释） -->
-          <code class="file-path" :title="pathLabel(file)">
-            <span v-if="dirOf(file)" class="dir">{{ dirOf(file) }}</span>
-            <span class="name">{{ nameOf(file) }}</span>
-          </code>
-        </div>
-        <n-empty v-if="!staged.length" size="small" description="暂存区是空的" />
+      <div ref="stagedList" class="file-list" @scroll="stagedOnScroll">
+        <template v-if="staged.length">
+          <div :style="{ height: `${stagedPadTop}px` }" />
+          <div
+            v-for="file in staged.slice(stagedStart, stagedEnd)"
+            :key="`staged-${file.path}`"
+            class="file-row"
+            :data-path="file.path"
+            :class="{ picked: preview.side === 'staged' && preview.path === file.path }"
+            @click="select(file, 'staged')"
+          >
+            <!--
+              勾选框单独停掉冒泡：点它是"取消暂存"，同时也是在选中这一行的话，
+              同一次点击会既把它退回工作区、又把中间那栏换成退回之后的内容。
+            -->
+            <n-checkbox
+              :checked="true"
+              :disabled="busy"
+              @click.stop
+              @update:checked="uncheck(file)"
+            />
+            <n-tag :type="statusType(file)" size="small" :bordered="false">
+              {{ statusText(file) }}
+            </n-tag>
+            <!-- 目录与文件名分开：省略号落在目录上，文件名一直看得见（见 dirOf 的注释） -->
+            <code class="file-path" :title="pathLabel(file)">
+              <span v-if="dirOf(file)" class="dir">{{ dirOf(file) }}</span>
+              <span class="name">{{ nameOf(file) }}</span>
+            </code>
+          </div>
+          <div :style="{ height: `${stagedPadBottom}px` }" />
+        </template>
+        <p v-else class="list-empty">暂存区是空的，勾选下面的文件加进来</p>
       </div>
 
       <header class="column-head">
         <span>变更（{{ changed.length }}）</span>
-        <n-button size="small" quaternary :disabled="!changed.length || busy" @click="stageAll">
+        <n-button
+          v-if="changed.length"
+          size="small"
+          quaternary
+          :disabled="busy"
+          @click="stageAll"
+        >
           全部暂存
         </n-button>
       </header>
-      <div ref="changedList" class="file-list changed-list">
-        <div
-          v-for="file in changed"
-          :key="`changed-${file.path}`"
-          class="file-row"
-          :data-path="file.path"
-          :class="{ picked: preview.side === 'worktree' && preview.path === file.path }"
-          @click="select(file, 'worktree')"
-        >
-          <n-checkbox
-            :checked="false"
-            :disabled="busy"
-            @click.stop
-            @update:checked="check(file)"
-          />
-          <n-tag :type="statusOf(file).type" size="small" :bordered="false">
-            {{ statusOf(file).text }}
-          </n-tag>
-          <!-- 分段暂存的入口在差异栏标题上：这里每行省下的 48px 都归文件名 -->
-          <code class="file-path" :title="pathLabel(file)">
-            <span v-if="dirOf(file)" class="dir">{{ dirOf(file) }}</span>
-            <span class="name">{{ nameOf(file) }}</span>
-          </code>
-        </div>
-        <n-empty v-if="!changed.length" size="small" description="工作区干净" />
+      <div
+        ref="changedList"
+        class="file-list changed-list"
+        :class="{ 'is-empty': !changed.length }"
+        @scroll="changedOnScroll"
+      >
+        <template v-if="changed.length">
+          <div :style="{ height: `${changedPadTop}px` }" />
+          <div
+            v-for="file in changed.slice(changedStart, changedEnd)"
+            :key="`changed-${file.path}`"
+            class="file-row"
+            :data-path="file.path"
+            :class="{ picked: preview.side === 'worktree' && preview.path === file.path }"
+            @click="select(file, 'worktree')"
+          >
+            <n-checkbox
+              :checked="false"
+              :disabled="busy"
+              @click.stop
+              @update:checked="check(file)"
+            />
+            <n-tag :type="statusType(file)" size="small" :bordered="false">
+              {{ statusText(file) }}
+            </n-tag>
+            <!-- 分段暂存的入口在差异栏标题上：这里每行省下的 48px 都归文件名 -->
+            <code class="file-path" :title="pathLabel(file)">
+              <span v-if="dirOf(file)" class="dir">{{ dirOf(file) }}</span>
+              <span class="name">{{ nameOf(file) }}</span>
+            </code>
+          </div>
+          <div :style="{ height: `${changedPadBottom}px` }" />
+        </template>
+        <p v-else class="list-empty">工作区干净，没有待提交的改动</p>
       </div>
     </section>
 
@@ -620,7 +688,8 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeyDown));
   font-size: 12px;
   font-weight: 600;
   color: var(--text-3);
-  padding: 2px 4px;
+  /* 9px = 卡片 1px 边框 + 8px 内边距：列头文字与下面第一行文件名的起点对齐 */
+  padding: 2px 9px;
 }
 
 .file-list {
@@ -645,10 +714,33 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeyDown));
   max-height: none;
 }
 
+/* 空列表不撑满整栏：一行灰字就够了，剩下的高度留白比一大片空心框安静 */
+.changed-list.is-empty {
+  flex: 0 0 auto;
+}
+
+/**
+ * 空态只用一行小字，不再摆 n-empty 的大图标。
+ *
+ * 三列同时空着时（刚提交完、或仓库本来就干净），三个 48px 的空图标并排，
+ * 看起来像三张加载失败的图，比"没有内容"这件事本身更抢眼。
+ */
+.list-empty {
+  margin: 0;
+  /* 左右 0：卡片 8px 内边距 + 行内 4px 的净效果，正好落在勾选框起点上 */
+  padding: 9px 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-3);
+}
+
 .file-row {
   display: flex;
   align-items: center;
   gap: 8px;
+  /* 行高写死 28，与脚本里的 ROW_HEIGHT 对齐：窗口化按 28 一行算才准 */
+  height: 28px;
+  box-sizing: border-box;
   padding: 3px 4px;
   margin: 0 -4px;
   border-radius: 4px;

@@ -46,17 +46,18 @@ const STATUS_CLASS: Record<ChangeStatus, string> = {
 const selectedPath = computed(() => store.file?.path ?? null);
 
 /**
- * 一次提交总共改了多少：合并提交那句提示要说清它是相对谁的
+ * 一次提交总共改了多少。Rust 侧从完整的 numstat 汇总好带过来：清单超过闸门被截断时，
+ * 前端手里的 changes 只是前缀，自己汇总会把总数报少
  */
-const totals = computed(() => {
-  let added = 0;
-  let deleted = 0;
-  for (const change of store.detail?.changes ?? []) {
-    added += change.added ?? 0;
-    deleted += change.deleted ?? 0;
-  }
-  return { added, deleted };
-});
+const totals = computed(() => ({
+  added: store.detail?.addedTotal ?? 0,
+  deleted: store.detail?.deletedTotal ?? 0,
+}));
+
+/** 清单被闸门截断了：文件数照真实总数报，并写明只列了前一段 */
+const changesTruncated = computed(
+  () => (store.detail?.totalChanges ?? 0) > (store.detail?.changes.length ?? 0),
+);
 
 function pick(change: Change) {
   // 子模块指针那两个号是提交号不是 blob，点开只会得到一个查不到的对象（§7.4）
@@ -128,8 +129,12 @@ function retry() {
       <template v-else-if="store.detail">
         <div class="files">
           <div class="files-line muted">
-            <span>{{ store.detail.changes.length }} 个文件</span>
+            <!-- 文件数照 Rust 报的真实总数：清单超过闸门被截断时 changes.length 会少 -->
+            <span>{{ store.detail.totalChanges }} 个文件</span>
             <span>+{{ totals.added }} −{{ totals.deleted }}</span>
+            <span v-if="changesTruncated" class="truncated-note">
+              改动文件太多，只列了前 {{ store.detail.changes.length }} 个
+            </span>
             <!--
               合并提交给的是对**第一父**的差集（Rust 侧显式 diff <sha>^1 <sha>），
               不写这一句，看到"只有一两个文件"会以为这次合并没带别的东西进来。
@@ -257,6 +262,11 @@ function retry() {
 }
 
 .merge-note {
+  color: var(--warn-text);
+}
+
+/* 清单被闸门截断：与 merge-note 同一档警示色，但语义是"这份清单不完整" */
+.truncated-note {
   color: var(--warn-text);
 }
 

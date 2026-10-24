@@ -5,6 +5,7 @@ import { formatBytes, formatDelta } from "@/format";
 import { GitTidyError } from "@/api/client";
 import { LANG_LABEL, detectLang, highlightCached, type Token } from "@/lib/highlight";
 import type { Diff, Hunk, Line, LineKind, Blob as ImageBlob } from "@/api/detail";
+import { useDynamicVirtualList } from "@/composables/useDynamicVirtualList";
 
 /**
  * 单个文件的差异。四种降级都在这里分派，Rust 侧已经把"该画哪一种"判完了
@@ -343,6 +344,8 @@ watch(
   () => props.diff?.path,
   () => {
     swipePercent.value = 50;
+    // 正文的虚拟滚动也要回到顶：留着上一个文件滚到的位置会让人以为新文件也那么长
+    resetScroll();
   },
 );
 
@@ -368,21 +371,35 @@ const highlightOn = ref(true);
 const lang = computed(() => detectLang(filePath.value));
 const langSupported = computed(() => lang.value !== "text" && lang.value !== "md");
 
+// ---- Diff 正文变高虚拟化（D）----
+// 滚动容器收进 .body 内部（.hl-bar 固定不滚），只裁正文行。
+const scrollEl = ref<HTMLElement | null>(null);
+const rowsCount = () => rows.value.length;
+// hunk 比 line 高（上下 3px 内边距 + 上下边框），先给接近的估算，渲染后由 measureRow 量准
+const rowEstimate = (i: number): number => (rows.value[i]?.type === "hunk" ? 24 : 18);
+const { start, end, padTop, padBottom, onScroll, resetScroll, measureRow } = useDynamicVirtualList(
+  scrollEl,
+  rowsCount,
+  rowEstimate,
+);
+
 /**
- * 模板真正读的那一版行：在 `rows` 之上把每个片段的高亮 token 一次算好。
+ * 模板真正读的那一版行：`rows` 的可见窗口切片，每个片段带上算好的高亮 token。
  *
- * 为什么不在模板里写 `tokensOf(piece.text)`：模板里的函数调用**每次重渲染都重跑**
- * （切高亮开关、父组件更新都会触发），而同一格里 `v-if` 与 `v-for` 各调一次，等于两倍。
- * 放进 computed 之后只有两种情况会重算——diff 换了（`rows` 变）、或高亮开关/语言变了；
- * 其余重渲染只是读现成数组。分两层而不是合成一层，是为了让"切开关"不牵连
- * `rows` 里的词级配对（`trim` 对每一行都要切词，没理由为换个颜色重跑）。
+ * 为什么 token 在这一层算而不是铺满全量行：diff 的闸门是 2000 行，而窗口里只有
+ * 几十行——铺满的话换文件、切高亮开关都要对全部行跑一遍分词，虚拟化把 DOM 省下来
+ * 的功夫又全花回正则上。只算窗口的，滚动时新进来的行按 `highlightCached` 的缓存
+ * 增量补（滚回去的行直接命中），切开关也只重算看得见的那几十行。
  *
- * 分词本身按"文本 + 语言"缓存在 `highlightCached` 里，这里只付一次取回与摊平的代价。
+ * 为什么不在模板里写 `tokensOf(piece.text)`：模板里的函数调用**每次重渲染都重跑**，
+ * 而同一格里 `v-if` 与 `v-for` 各调一次，等于两倍。放进 computed 之后只在窗口、diff、
+ * 开关/语言变了才重算，其余重渲染只是读现成数组。词级配对（`rows` 里的 `trim`）
+ * 保持独立一层，"切开关"不牵连它。
  */
-const rendered = computed<RenderRow[]>(() => {
+const visibleRows = computed<RenderRow[]>(() => {
   const on = highlightOn.value && langSupported.value;
   const language = lang.value;
-  return rows.value.map((row) => {
+  return rows.value.slice(start.value, end.value).map((row) => {
     if (row.type === "hunk") return row;
     return {
       ...row,
@@ -530,31 +547,45 @@ const rendered = computed<RenderRow[]>(() => {
             这个扩展名没有高亮规则（文本与 Markdown 刻意不做：符号一堆，上色只会妨阅读）
           </span>
         </div>
-        <template v-for="row in rendered" :key="row.key">
-          <div v-if="row.type === 'hunk'" class="hunk">
-            <span class="hunk-range">旧 {{ row.oldRange }}　新 {{ row.newRange }}</span>
-            <span v-if="row.header" class="hunk-name">{{ row.header }}</span>
-          </div>
-          <div v-else class="line" :class="row.kind">
-            <span class="no">{{ row.oldNo ?? "" }}</span>
-            <span class="no">{{ row.newNo ?? "" }}</span>
-            <span class="code"
-              ><span
-                v-for="(piece, index) in row.pieces"
-                :key="index"
-                :class="{ mark: piece.changed }"
-                ><template v-if="piece.tokens"
-                  ><span
-                    v-for="(token, j) in piece.tokens"
-                    :key="j"
-                    :class="`tk-${token.kind}`"
-                    >{{ token.text }}</span
-                  ></template
-                ><template v-else>{{ piece.text }}</template></span
-              ></span
+        <!-- 正文单独一个滚动容器：窗口化只裁这里的行，上面的开关行固定不滚 -->
+        <div ref="scrollEl" class="scroll" @scroll="onScroll">
+          <div v-if="padTop > 0" class="pad" :style="{ height: padTop + 'px' }"></div>
+          <template v-for="(row, i) in visibleRows" :key="row.key">
+            <div
+              v-if="row.type === 'hunk'"
+              class="hunk"
+              :ref="(el) => measureRow(el, start + i)"
             >
-          </div>
-        </template>
+              <span class="hunk-range">旧 {{ row.oldRange }}　新 {{ row.newRange }}</span>
+              <span v-if="row.header" class="hunk-name">{{ row.header }}</span>
+            </div>
+            <div
+              v-else
+              class="line"
+              :class="row.kind"
+              :ref="(el) => measureRow(el, start + i)"
+            >
+              <span class="no">{{ row.oldNo ?? "" }}</span>
+              <span class="no">{{ row.newNo ?? "" }}</span>
+              <span class="code"
+                ><span
+                  v-for="(piece, index) in row.pieces"
+                  :key="index"
+                  :class="{ mark: piece.changed }"
+                  ><template v-if="piece.tokens"
+                    ><span
+                      v-for="(token, j) in piece.tokens"
+                      :key="j"
+                      :class="`tk-${token.kind}`"
+                      >{{ token.text }}</span
+                    ></template
+                  ><template v-else>{{ piece.text }}</template></span
+                ></span
+              >
+            </div>
+          </template>
+          <div v-if="padBottom > 0" class="pad" :style="{ height: padBottom + 'px' }"></div>
+        </div>
       </div>
     </template>
 
@@ -588,7 +619,24 @@ const rendered = computed<RenderRow[]>(() => {
 }
 
 .body {
+  display: flex;
+  flex-direction: column;
+  /* 撑满 .diff 的可视高度，自己内部再分：开关行固定 + 正文滚动 */
+  flex: 1;
+  min-height: 0;
   font-family: var(--font-mono);
+}
+
+/* 正文滚动容器：虚拟化只裁这里面的行，开关行 (.hl-bar) 留在它上面不滚 */
+.scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+/* 上下占位块：把滚动条撑到全量高度，自身无样式 */
+.pad {
+  /* 高度由内联 style 给定，这里只防基线塌陷 */
 }
 
 /**

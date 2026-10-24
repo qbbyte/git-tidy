@@ -90,7 +90,7 @@ git-tidy 把两件事放进同一个进程：
 
 ## 界面预览
 
-应用仍在开发中，**尚无可用发布版本**，界面截图将随首个发布版本补充。预览窗口默认尺寸为 1280 × 820（最小 960 × 600），采用 Naive UI 浅色主题。
+首个 beta 版 **v0.1.0-beta.1** 已发布，提供 Windows / macOS / Linux 安装包，可直接到 [Releases](https://github.com/qbbyte/git-tidy/releases) 下载试用。预览窗口默认尺寸为 1280 × 820（最小 960 × 600），采用 Naive UI 浅色主题。
 
 ## 从源码构建
 

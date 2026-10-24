@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { NAlert, NButton, NEmpty, NSpin, NSwitch, NTag } from "naive-ui";
+import { NAlert, NButton, NSpin, NSwitch, NTag } from "naive-ui";
 import DiffView from "@/components/DiffView.vue";
 import { formatBytes } from "@/format";
 import { usePreviewStore } from "@/stores/preview";
@@ -65,7 +65,10 @@ const contentView = computed(() => {
 <template>
   <div class="preview">
     <div v-if="preview.path === null" class="placeholder">
-      <n-empty description="点左边的文件，看它改了什么" />
+      <div class="empty-state">
+        <span class="empty-title">还没有选中文件</span>
+        <span class="empty-hint">点左边的文件，看它改了什么</span>
+      </div>
     </div>
 
     <template v-else>
@@ -159,6 +162,30 @@ const contentView = computed(() => {
   align-items: center;
   justify-content: center;
   flex: 1;
+}
+
+/*
+ * 空态只给两行字。
+ *
+ * 这一栏空着时本来就没别的可做，一个大号空图标既不提供信息，又会在三栏同时
+ * 空着时和左右两个空图标凑成三份一样的"空盒子"——比"没有内容"本身更抢眼。
+ */
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  text-align: center;
+}
+
+.empty-title {
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+.empty-hint {
+  font-size: 12px;
+  color: var(--text-3);
 }
 
 .head {

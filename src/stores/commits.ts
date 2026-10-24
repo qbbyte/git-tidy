@@ -23,6 +23,13 @@ export const useCommitStore = defineStore("commits", () => {
    * 界面必须写明"只扫了前一段"，不能让人以为那就是全部。
    */
   const truncated = ref(false);
+  /**
+   * 分页到底的可靠闸门：某次返回的行数不足一页，就说明后面没有更多了。
+   * 不能只信 total——total 是 git 数出来的总数，分段扫描(truncated)或分页边界
+   * 都可能让它比实际能拿到的多，那时末段会一直返回空页，触底监听无限
+   * 触发 loadMore，底部 spinner 转个不停。这个标志兜住这种死循环。
+   */
+  const reachedEnd = ref(false);
 
   /**
    * 当前筛选条件（§7.7）。它同时喂给列表和图两次 IPC——两边必须用同一份，
@@ -44,7 +51,7 @@ export const useCommitStore = defineStore("commits", () => {
   const graphError = ref<GitTidyError | null>(null);
   const graphOutstanding = ref(0);
 
-  const loadedAll = computed(() => commits.value.length >= total.value);
+  const loadedAll = computed(() => reachedEnd.value || commits.value.length >= total.value);
   const graphLoading = computed(() => graphOutstanding.value > 0);
 
   /** 渲染期读 graphRows.value，所以整批 set 完要 triggerRef 通知一次 */
@@ -61,6 +68,7 @@ export const useCommitStore = defineStore("commits", () => {
       graphLanes.value = 0;
       graphReady.value = false;
       graphError.value = null;
+      reachedEnd.value = false;
     }
     // 两次 IPC 各拿一份快照：期间用户又改了筛选条件的话，发出去的是旧条件，
     // 结果落地时靠下面的 generation/条件比对丢掉
@@ -72,6 +80,9 @@ export const useCommitStore = defineStore("commits", () => {
       triggerRef(commits);
       total.value = page.total;
       truncated.value = page.truncated ?? false;
+      // 末段不足一页即视为到底：total 可能比实际能拿到的多（见 reachedEnd 注释），
+      // 只靠 total 比对会让触底监听在空页上无限翻页、spinner 一直转。
+      if (page.commits.length < PAGE_SIZE) reachedEnd.value = true;
       // 图列跟列表要同一扇窗口，所以放在列表落地之后发：本页实际有几行就取几行。
       // 这一步不 await：图那一层要读的比这一页多得多，让它自己到齐。
       loadGraphWindow(repoId, skip, page.commits.length, shot);

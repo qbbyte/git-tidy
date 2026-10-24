@@ -114,6 +114,23 @@ const canSubmit = computed(
     !!outcome.value?.conformant && !checking.value && !submitting.value && !props.locked,
 );
 
+/**
+ * 草稿还是空的。
+ *
+ * 空表单不该一进来就红一片：Rust 侧对空标题必然给出「提交标题为空」这条拦截，
+ * 但那是"你还没开始写"，不是"你写错了"。空草稿时把整段校验结果收起来，
+ * 等落下第一个字符再显示。
+ */
+const draftEmpty = computed(
+  () =>
+    !type.value &&
+    !scope.value.trim() &&
+    !description.value.trim() &&
+    !body.value.trim() &&
+    !footer.value.trim() &&
+    !taskId.value.trim(),
+);
+
 let timer: ReturnType<typeof setTimeout> | undefined;
 /** 只认最后一次请求的结果，否则慢的那次会把新草稿的判定覆盖掉 */
 let checkSeq = 0;
@@ -305,43 +322,53 @@ onUnmounted(() => release?.());
   <n-card title="提交" size="small">
     <template #header-extra>
       <n-space align="center" size="small">
-        <n-tag size="small" :bordered="false" type="info">
+        <!-- 来源是元信息，用默认灰标签；蓝色的 info 会在标题栏抢走主按钮的注意力 -->
+        <n-tag size="small" :bordered="false">
           规范来源：{{ spec ? SOURCE_LABEL[spec.source] : "读取中" }}
         </n-tag>
         <n-button size="small" :loading="checking" @click="open">重新读取</n-button>
       </n-space>
     </template>
 
-    <n-space vertical size="medium">
-      <n-space align="center" size="small">
-        <!-- 仓库没给白名单（"任何 `word: ` 都算有 type"）时放开手输，否则下拉是空的 -->
-        <n-select
-          v-model:value="type"
-          :options="typeOptions"
-          placeholder="type"
-          style="width: 150px"
-          :loading="!spec"
-          filterable
-          :tag="typeOptions.length === 0"
-        />
-        <n-auto-complete
-          v-model:value="scope"
-          :options="scopeOptions"
-          :placeholder="spec?.scopeRequired ? 'scope（本仓库必填）' : 'scope（可选）'"
-          style="width: 190px"
-          clearable
-        />
-      </n-space>
+    <n-space vertical size="small">
+      <!--
+        type 与 scope 各占一半：两个并排控件宽度不同时，右边总留着一截说不清的空白，
+        而表单栏只有 430px，那点宽度不如让 scope 多显示几个字符。
+      -->
+      <div class="identity-row">
+        <div class="identity-cell">
+          <!-- 仓库没给白名单（"任何 `word: ` 都算有 type"）时放开手输，否则下拉是空的 -->
+          <n-select
+            v-model:value="type"
+            :options="typeOptions"
+            placeholder="type"
+            :loading="!spec"
+            filterable
+            :tag="typeOptions.length === 0"
+          />
+        </div>
+        <div class="identity-cell">
+          <n-auto-complete
+            v-model:value="scope"
+            :options="scopeOptions"
+            :placeholder="spec?.scopeRequired ? 'scope（本仓库必填）' : 'scope（可选）'"
+            clearable
+          />
+        </div>
+      </div>
 
-      <n-input
-        v-model:value="description"
-        placeholder="描述这次改动，例如：修复导出 CSV 时列错位"
-        @keyup.enter="submit"
-      />
-
-      <div class="counter" :class="{ over: overLong }">
-        标题 {{ subjectLength }} / {{ spec?.subjectMaxLength ?? 72 }} 字符
-        <span v-if="overLong" class="muted">超长只告警，不拦截</span>
+      <div class="desc-field">
+        <n-input
+          v-model:value="description"
+          placeholder="描述这次改动，例如：修复导出 CSV 时列错位"
+          @keyup.enter="submit"
+        />
+        <!-- 计数只在该写的时候出现：空表单上挂一个 0 / 72 只是白多一行灰字 -->
+        <div v-if="subjectLength" class="counter" :class="{ over: overLong }">
+          <span :title="overLong ? '超长只告警，不拦截' : '标题长度'">
+            {{ subjectLength }} / {{ spec?.subjectMaxLength ?? 72 }}
+          </span>
+        </div>
       </div>
 
       <n-input
@@ -358,11 +385,11 @@ onUnmounted(() => release?.());
         :autosize="{ minRows: 2, maxRows: 4 }"
       />
 
+      <!-- 不写死宽度：表单栏最窄 290px，固定 320px 的输入框会把这一栏撑出横向滚动条 -->
       <n-input
         v-if="spec?.taskIdPattern"
         v-model:value="taskId"
         :placeholder="`任务 ID，本仓库要求匹配 ${spec?.taskIdPattern ?? ''}`"
-        style="width: 320px"
       />
 
       <div v-if="preview" class="preview">
@@ -370,7 +397,8 @@ onUnmounted(() => release?.());
         <pre class="preview-text">{{ preview }}</pre>
       </div>
 
-      <div v-if="blockers.length || warnings.length" class="violations">
+      <!-- 空草稿不摆校验结果：这时候"提交标题为空"是必然的，说它等于什么都没说 -->
+      <div v-if="!draftEmpty && (blockers.length || warnings.length)" class="violations">
         <div v-for="item in [...blockers, ...warnings]" :key="item.reason" class="violation">
           <n-tag :type="item.blocking ? 'error' : 'warning'" size="small" :bordered="false">
             {{ item.blocking ? "拦截" : "告警" }}
@@ -388,39 +416,52 @@ onUnmounted(() => release?.());
         <pre v-if="error.detail" class="raw-output">{{ error.detail }}</pre>
       </n-alert>
 
-      <n-space align="center">
-        <n-button type="primary" :disabled="!canSubmit" :loading="submitting" @click="submit">
-          提交
-        </n-button>
-        <n-button
-          size="small"
-          :disabled="!spec || aiGenerating || !aiEnabled"
-          :loading="aiGenerating"
-          :title="aiEnabled ? '根据已暂存的改动生成提交信息' : '先在设置里配置 AI 模型'"
-          @click="onAiGenerate"
-        >
-          AI 生成
-        </n-button>
-        <n-button
-          size="small"
-          :disabled="!spec || locked || submitting"
-          :title="
-            aiEnabled
-              ? '把全部未提交改动按功能点拆成多条提交，先预览再执行'
-              : 'AI 未配置时也可以打开后手动分组'
-          "
-          @click="splitOpen = true"
-        >
-          AI 拆分提交
-        </n-button>
-        <span v-if="!aiEnabled" class="muted">AI 模型未配置，见设置</span>
-        <span v-if="locked" class="muted">
+      <!--
+        按钮一行、说明一行。三个按钮加一段说明挤在同一行时，430px 的表单栏放不下，
+        说明会被折到第二行、还和按钮左边缘错开；按钮尺寸不统一也会高低不齐。
+      -->
+      <div class="action-block">
+        <div class="actions">
+          <n-button
+            size="small"
+            type="primary"
+            :disabled="!canSubmit"
+            :loading="submitting"
+            @click="submit"
+          >
+            提交
+          </n-button>
+          <n-button
+            size="small"
+            :disabled="!spec || aiGenerating || !aiEnabled"
+            :loading="aiGenerating"
+            :title="aiEnabled ? '根据已暂存的改动生成提交信息' : '先在设置里配置 AI 模型'"
+            @click="onAiGenerate"
+          >
+            AI 生成
+          </n-button>
+          <n-button
+            size="small"
+            :disabled="!spec || locked || submitting"
+            :title="
+              aiEnabled
+                ? '把全部未提交改动按功能点拆成多条提交，先预览再执行'
+                : 'AI 未配置时也可以打开后手动分组'
+            "
+            @click="splitOpen = true"
+          >
+            拆分提交
+          </n-button>
+        </div>
+        <!-- 说明按重要程度三选一：卡在半路的操作 > 拦截级问题 > AI 未配置 -->
+        <div v-if="locked" class="action-note">
           有操作卡在半路，先完成或中止（见顶部提示条），期间不能提交
-        </span>
-        <span v-else-if="!outcome?.conformant" class="muted">
+        </div>
+        <div v-else-if="!draftEmpty && !outcome?.conformant" class="action-note">
           {{ checking ? "校验中" : "有拦截级问题，改完再提交" }}
-        </span>
-      </n-space>
+        </div>
+        <div v-else-if="!aiEnabled" class="action-note">AI 模型未配置，见设置</div>
+      </div>
 
       <n-alert v-if="aiError" type="warning" :bordered="false">{{ aiError }}</n-alert>
     </n-space>
@@ -469,14 +510,58 @@ onUnmounted(() => release?.());
 </template>
 
 <style scoped>
+/* type / scope 并排等宽：多出来的宽度给 scope 看历史值，而不是留成一截空白 */
+.identity-row {
+  display: flex;
+  gap: 8px;
+}
+
+.identity-cell {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+/* naive 的 select / auto-complete 根节点默认按内容宽，放进格子要显式铺满 */
+.identity-cell > * {
+  width: 100%;
+}
+
+/* 描述 + 右对齐的计数：计数自己不再独占一行 */
+.desc-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
 .counter {
-  font-size: 12px;
-  opacity: 0.75;
+  align-self: flex-end;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-3);
 }
 
 .counter.over {
-  opacity: 1;
   color: var(--warn-text);
+}
+
+/* 按钮与说明归成一组，外层 n-space 只按一次间距算 */
+.action-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.action-note {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-3);
 }
 
 .preview {

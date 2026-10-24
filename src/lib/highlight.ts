@@ -266,6 +266,9 @@ function classifyIdent(
  * 让大 diff 展开时不必对每一格重复跑一遍正则。
  *
  * 上限是必要的：diff 面板可能一直开着，不设上限的缓存就是个只增不减的内存池。
+ * 满了删**最早插入的一半**（Map 的迭代序就是插入序）而不是全清——全清之后滚回去
+ * 的行全部重新分词，滚动会周期性地卡一下。不做真 LRU（读时重排）：可见窗口里的
+ * 行天然会被重复访问，多出来的命中率不值那层开销。
  */
 const CACHE_LIMIT = 4000;
 const cache = new Map<string, Token[]>();
@@ -275,7 +278,13 @@ export function highlightCached(line: string, lang: Lang): Token[] {
   const hit = cache.get(key);
   if (hit !== undefined) return hit;
   const tokens = highlight(line, lang);
-  if (cache.size >= CACHE_LIMIT) cache.clear();
+  if (cache.size >= CACHE_LIMIT) {
+    const keep = CACHE_LIMIT / 2;
+    for (const oldest of cache.keys()) {
+      if (cache.size <= keep) break;
+      cache.delete(oldest);
+    }
+  }
   cache.set(key, tokens);
   return tokens;
 }

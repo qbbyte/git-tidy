@@ -75,7 +75,18 @@ pub struct Detail {
     /// 合并提交：改动文件是**对第一父**的差集，界面必须标出来（§7.4）
     pub merge: bool,
     pub changes: Vec<Change>,
+    /// 改动文件的真实总数。超出闸门时 changes 只是前缀，界面必须写明"只列了前一段"，
+    /// 拿 changes.length 当总数会少报。两个增删总数同理：从完整的 numstat 汇总，
+    /// 不随清单一起截断
+    pub total_changes: usize,
+    pub added_total: usize,
+    pub deleted_total: usize,
 }
+
+/// 一条提交的改动清单一次最多构造这么多条。与 diff 的 `MAX_DIFF_LINES` 同一条理由：
+/// 这是"一次显示"的闸门，不是仓库的属性——极端提交（批量重命名、生成物）动辄几千个
+/// 文件，全量铺进 DOM 比读它还贵。截断时上面三个 total 字段给出真实的数。
+pub const MAX_CHANGES: usize = 2000;
 
 /// 读一条提交的改动文件清单 + 行数差。
 ///
@@ -93,11 +104,18 @@ pub fn read(repo: &Path, sha: &str) -> Result<Detail, GitError> {
     let numstat = process::run(Some(repo), &process::strs(&count_args))?.expect_success()?;
     let counts = counts_for(&records, &numstat)?;
 
-    let mut changes = Vec::with_capacity(records.len());
+    // 三个总数都从完整数据里取：截断只作用于 changes 这份清单（见 MAX_CHANGES 的注释）
+    let total_changes = records.len();
+    let (added_total, deleted_total) = counts.iter().fold((0, 0), |(a, d), (add, del)| {
+        (a + add.unwrap_or(0), d + del.unwrap_or(0))
+    });
+
+    let take = total_changes.min(MAX_CHANGES);
+    let mut changes = Vec::with_capacity(take);
     // 与 changes 同序：二进制那一格记下要向 cat-file 查的两个 sha，取不到的一侧是 None。
     // gitlink 排在这里外面——子模块那个提交对象在本仓库里通常根本没有，查了也是 missing。
-    let mut blobs: Vec<(Option<String>, Option<String>)> = Vec::with_capacity(records.len());
-    for (record, (added, deleted)) in records.into_iter().zip(counts) {
+    let mut blobs: Vec<(Option<String>, Option<String>)> = Vec::with_capacity(take);
+    for (record, (added, deleted)) in records.into_iter().zip(counts).take(take) {
         let gitlink = record.old_mode == GITLINK_MODE || record.new_mode == GITLINK_MODE;
         let binary = added.is_none() && deleted.is_none();
         // 先算再搬：下面 `Some(record.old_mode)` 那两行会把模式串搬进 Change 里，
@@ -141,6 +159,9 @@ pub fn read(repo: &Path, sha: &str) -> Result<Detail, GitError> {
         parents,
         merge,
         changes,
+        total_changes,
+        added_total,
+        deleted_total,
     })
 }
 
@@ -712,5 +733,23 @@ mod tests {
         .expect_err("该报错");
         let text = format!("{err:?}");
         assert!(text.contains("字段数对不上"), "报错要说清为什么：{text}");
+    }
+
+    /// 超过闸门的提交：清单截到前缀，三个总数仍然是完整的那份
+    #[test]
+    fn a_huge_change_list_is_truncated_but_totals_stay_complete() {
+        let dir = repo();
+        let n = MAX_CHANGES + 50;
+        for i in 0..n {
+            write(dir.path(), &format!("f{i}.txt"), "x\n");
+        }
+        git_in(dir.path(), &["add", "-A"]);
+        let sha = commit(dir.path(), "chore: 一次铺开一大片");
+
+        let got = read(dir.path(), &sha).expect("read ok");
+        assert_eq!(got.changes.len(), MAX_CHANGES, "清单只给前缀");
+        assert_eq!(got.total_changes, n, "真实总数不能跟着清单一起截");
+        assert_eq!(got.added_total, n, "每个文件一行，增行总数是全部文件数");
+        assert_eq!(got.deleted_total, 0);
     }
 }

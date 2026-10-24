@@ -25,7 +25,7 @@ import { usePrefsStore } from "@/stores/prefs";
 import { usePaneDivider } from "@/composables/usePaneDivider";
 import { useColumnResize } from "@/composables/useColumnResize";
 import { isTypingTarget } from "@/shortcuts";
-import type { Commit, CommitFilter, GraphRow } from "@/api/commit";
+import type { Commit, CommitFilter } from "@/api/commit";
 
 const repos = useReposStore();
 const prefsStore = usePrefsStore();
@@ -348,25 +348,7 @@ async function loadTypes() {
   }
 }
 
-/** 分支图所需的 GraphRow 列表（只含有数据的行） */
-const graphRows = computed<GraphRow[]>(() => {
-  const result: GraphRow[] = [];
-  for (const commit of commitStore.commits) {
-    const row = commitStore.rowFor(commit.id);
-    if (row) result.push(row);
-  }
-  return result;
-});
-
-/** 未推送提交的 sha 集合——传给分支图面板整行改色 */
-const unpushedShas = computed(
-  () => new Set(commitStore.commits.filter((c) => c.unpushed).map((c) => c.id)),
-);
-
-/** 合并提交的 sha 集合——传给分支图面板画成空心圆环 */
-const mergeShas = computed(
-  () => new Set(commitStore.commits.filter((c) => c.merge).map((c) => c.id)),
-);
+/** 分支图所需的图行不在这里铺成数组：面板按可见窗口现查 store 的 Map，翻页时不必全量重组 */
 
 onMounted(async () => {
   if (repos.repos.length === 0) await repos.load();
@@ -492,11 +474,10 @@ onBeforeUnmount(() => {
               <div class="graph-pad" :style="{ height: `${rowsTop}px` }" />
               <commit-graph-panel
                 v-if="commitStore.graphReady"
-                :rows="graphRows"
+                :commits="commitStore.commits"
+                :row-for="commitStore.rowFor"
                 :lanes="commitStore.graphLanes"
                 :selected-sha="detail.sha"
-                :unpushed-shas="unpushedShas"
-                :merge-shas="mergeShas"
                 :scroll-top="scrollTop"
                 :offset-top="rowsTop"
                 :viewport-height="graphViewportHeight"
