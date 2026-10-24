@@ -1,15 +1,16 @@
-// 提交页那几个宽度：CSS 里写的与 lib/layout.ts 里算的必须一致。
+// 提交页那几个尺寸：CSS 里写的与 lib/layout.ts 里算的必须一致。
 //
 // 为什么值得一个脚本：CSS 没法 import 常量，所以同一批数字必然有两份。它们一旦走偏，
 // 症状是「某个窗口宽度下刚好溢出、多出一条横向滚动条」——很难联想到是宽度预算的问题，
 // 而这类偏差在界面上只是"看着有点挤"，不报错、不留痕。
 //
+// 布局是「上：清单 + 表单，下：按需弹出的差异面板」：宽度预算只剩表单栏，
+// 高度预算是底部面板的占比三件套。
+//
 // 跑法：npm run check:layout
 import { readFileSync } from "node:fs";
 
-const { COMMIT_LAYOUT, DIVIDER_TOTAL, COMMIT_THREE_PANE_MIN } = await import(
-  "../src/lib/layout.ts"
-);
+const { COMMIT_LAYOUT } = await import("../src/lib/layout.ts");
 
 let failed = 0;
 
@@ -77,42 +78,38 @@ function thirdOf(value) {
 
 const commit = styleOf("src/views/CommitView.vue");
 const app = styleOf("src/App.vue");
-const conf = JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8"));
-const windowMinWidth = conf.app.windows[0].minWidth;
 
 // ---- 提交页：CSS 与常量逐个对齐 ----
 
-check(
-  "分隔条本体 = COMMIT_LAYOUT.dividerWidth",
-  px(decl(rule(commit, ".divider", "CommitView.vue"), "width")),
-  COMMIT_LAYOUT.dividerWidth,
-);
-check(
-  "分隔条左右外边距之和 = dividerMargin × 2",
-  horizontalTotal(decl(rule(commit, ".divider", "CommitView.vue"), "margin")),
-  COMMIT_LAYOUT.dividerMargin * 2,
-);
-check(
-  "三栏差异栏下限 = COMMIT_LAYOUT.diffMin",
-  px(decl(rule(commit, ".pane:not(.narrow) .preview-pane", "CommitView.vue"), "min-width")),
-  COMMIT_LAYOUT.diffMin,
-);
-check(
-  "窄布局差异栏下限 = COMMIT_LAYOUT.diffMinNarrow",
-  px(decl(rule(commit, ".pane.narrow .preview-pane", "CommitView.vue"), "min-width")),
-  COMMIT_LAYOUT.diffMinNarrow,
-);
-
 const form = rule(commit, ".form-column", "CommitView.vue");
-const cssFormMin = px(decl(form, "min-width"));
-check("表单栏下限 = COMMIT_LAYOUT.formMin", cssFormMin, COMMIT_LAYOUT.formMin);
-check("表单栏首选宽度 = COMMIT_LAYOUT.formBasis", thirdOf(decl(form, "flex")), COMMIT_LAYOUT.formBasis);
-
-// ---- 阈值：必须是加出来的，不是手写的 ----
 check(
-  "COMMIT_THREE_PANE_MIN = listMax + 分隔条 + diffMin + formMin",
-  COMMIT_THREE_PANE_MIN,
-  COMMIT_LAYOUT.listMax + DIVIDER_TOTAL + COMMIT_LAYOUT.diffMin + COMMIT_LAYOUT.formMin,
+  "表单栏下限 = COMMIT_LAYOUT.formMin",
+  px(decl(form, "min-width")),
+  COMMIT_LAYOUT.formMin,
+);
+check(
+  "表单栏首选宽度 = COMMIT_LAYOUT.formBasis",
+  thirdOf(decl(form, "flex")),
+  COMMIT_LAYOUT.formBasis,
+);
+
+check(
+  "底部面板高度兜底 = 160px",
+  px(decl(rule(commit, ".preview-pane", "CommitView.vue"), "min-height")),
+  160,
+);
+
+// ---- 面板占比三件套：必须有序，默认值夹在中间 ----
+check(
+  "panelMin < panelDefault < panelMax",
+  COMMIT_LAYOUT.panelMin < COMMIT_LAYOUT.panelDefault &&
+    COMMIT_LAYOUT.panelDefault < COMMIT_LAYOUT.panelMax,
+  true,
+);
+check(
+  "panelMax 不超过 0.65：面板再高，上面的清单就读不成了",
+  COMMIT_LAYOUT.panelMax <= 0.65,
+  true,
 );
 
 // ---- 外壳：n-layout 管侧栏与主区，不再手写宽度预算 ----
@@ -126,8 +123,9 @@ check("内容区左右内边距 = 32px（16px × 2）", contentPadding, 32);
 console.log(
   [
     "",
-    "提交页宽度预算：",
-    `  三栏阈值 ${COMMIT_THREE_PANE_MIN}  = 清单上限 ${COMMIT_LAYOUT.listMax} + 分隔条 ${DIVIDER_TOTAL} + 差异栏 ${COMMIT_LAYOUT.diffMin} + 表单栏 ${COMMIT_LAYOUT.formMin}`,
+    "提交页尺寸预算：",
+    `  上部两栏：清单 flex:1 + 表单栏 ${COMMIT_LAYOUT.formMin}–${COMMIT_LAYOUT.formBasis}px`,
+    `  底部差异面板：高度占比 ${COMMIT_LAYOUT.panelMin}–${COMMIT_LAYOUT.panelMax}，默认 ${COMMIT_LAYOUT.panelDefault}`,
     `  外壳由 n-layout 管理，侧栏可折叠（280px ↔ 0px）`,
   ].join("\n"),
 );

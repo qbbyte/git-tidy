@@ -22,7 +22,7 @@ defineProps<{
   partialOpen: boolean;
 }>();
 
-const emit = defineEmits<{ togglePartial: [] }>();
+const emit = defineEmits<{ togglePartial: []; close: [] }>();
 
 const preview = usePreviewStore();
 
@@ -99,6 +99,8 @@ const contentView = computed(() => {
             />
             忽略空白
           </label>
+          <!-- 收起整个底部面板：和 Esc、再点一次选中行是同一条退路，摆在面板标题上顺手 -->
+          <n-button size="small" quaternary title="收起预览（Esc）" @click="emit('close')">✕</n-button>
         </div>
       </header>
 

@@ -62,6 +62,13 @@ export interface PaneDividerOptions {
   unit: "ratio" | "px";
   /** 默认值单位下的宽度，拖到两个边界时至少留这么多 */
   containerMinWidth?: number;
+  /**
+   * 拖拽方向。`x`（默认）量横向分栏：值是左栏宽度，鼠标往右值变大；
+   * `y` 量**底部面板**的高度：值是面板占容器高度的比例，鼠标往下拖值变大
+   * （offset 取的是指针到容器底边的距离，所以上下语义和直觉一致）。
+   * 其余三处共用的都是横向，纵向目前只有提交页底部的差异面板。
+   */
+  axis?: "x" | "y";
 }
 
 export interface PaneLimit {
@@ -95,6 +102,7 @@ export function computePaneLimit(input: {
 export function usePaneDivider(options: PaneDividerOptions) {
   const { container, storageKey, min, max, unit } = options;
   const containerMinWidth = options.containerMinWidth ?? 360;
+  const axis = options.axis ?? "x";
 
   const stored = readStored(storageKey);
   /**
@@ -104,7 +112,7 @@ export function usePaneDivider(options: PaneDividerOptions) {
    */
   const preferred = ref(clampValue(stored ?? options.fallback, min, max));
   const dragging = ref(false);
-  /** 容器当前的宽度。0 = 还没量到（挂载之前） */
+  /** 容器当前的尺寸（横向模式是宽度，纵向模式是高度）。0 = 还没量到（挂载之前） */
   const containerWidth = ref(0);
 
   /**
@@ -147,7 +155,8 @@ export function usePaneDivider(options: PaneDividerOptions) {
       if (el === null) return;
       const measure = () => {
         // 与拖拽那条路取同一个量（border box）：两处差一个 padding 就会互相打架
-        containerWidth.value = el.getBoundingClientRect().width;
+        const rect = el.getBoundingClientRect();
+        containerWidth.value = axis === "y" ? rect.height : rect.width;
       };
       observer = new ResizeObserver(measure);
       observer.observe(el);
@@ -169,11 +178,16 @@ export function usePaneDivider(options: PaneDividerOptions) {
 
     const onMove = (move: PointerEvent) => {
       const rect = el.getBoundingClientRect();
-      if (rect.width === 0) return;
-      const offset = move.clientX - rect.left;
-      const raw = unit === "px" ? offset : offset / rect.width;
+      // 纵向（底部面板）：量的是指针到容器底边的距离，往下拖面板变高、值变大
+      const span = axis === "y" ? rect.height : rect.width;
+      if (span === 0) return;
+      const offset =
+        axis === "y"
+          ? rect.bottom - move.clientY
+          : move.clientX - rect.left;
+      const raw = unit === "px" ? offset : offset / span;
       const { lo, hi } = computePaneLimit({
-        containerWidth: rect.width,
+        containerWidth: span,
         unit,
         min,
         max,

@@ -3,11 +3,10 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { NButton, NCheckbox, NEmpty, NTag } from "naive-ui";
 import CommitForm from "@/components/CommitForm.vue";
 import FilePreview from "@/components/FilePreview.vue";
-import HookPanel from "@/components/HookPanel.vue";
 import PartialStage from "@/components/PartialStage.vue";
 import SyncPanel from "@/components/SyncPanel.vue";
 import { usePaneDivider } from "@/composables/usePaneDivider";
-import { COMMIT_LAYOUT, COMMIT_THREE_PANE_MIN } from "@/lib/layout";
+import { COMMIT_LAYOUT } from "@/lib/layout";
 import { isTypingTarget } from "@/shortcuts";
 import { usePreviewStore, type PreviewSide } from "@/stores/preview";
 import { useReposStore } from "@/stores/repos";
@@ -36,55 +35,25 @@ const changed = computed(() => repos.changedFiles);
 const busy = computed(() => repos.staging || writes.busy);
 
 /**
- * 左栏的宽度。像素制而不是比例：它只是一份文件名清单，跟着窗口变宽只会多出几百像素
- * 空白，而中间那栏差异才是要宽的那一个（与文件页的文件树同一条理由）。
- *
- * 默认 320 而不是 220：一行里除了路径还有勾选框、状态标签和两处间隔，固定开销就要
- * 70px 上下，220 的时候留给路径的不到 134px（约 18 个字符），
- * `commands/diff.rs` 与 `commands/commit.rs` 在一栏里长得一模一样。
- *
- * 三个数字都从 `lib/layout.ts` 来——那边同时是"与 CSS 对齐"的锚点，见 check:layout。
+ * 整页容器。差异面板从底部弹出，高度按它的总高算比例、上缘一条分隔条可拖。
  */
-const split = ref<HTMLElement | null>(null);
-const divider = usePaneDivider({
-  container: split,
-  storageKey: "git-tidy:commit:split",
-  fallback: COMMIT_LAYOUT.listDefault,
-  min: COMMIT_LAYOUT.listMin,
-  max: COMMIT_LAYOUT.listMax,
-  unit: "px",
+const paneEl = ref<HTMLElement | null>(null);
+const panel = usePaneDivider({
+  container: paneEl,
+  storageKey: "git-tidy:commit:panel",
+  fallback: COMMIT_LAYOUT.panelDefault,
+  min: COMMIT_LAYOUT.panelMin,
+  max: COMMIT_LAYOUT.panelMax,
+  unit: "ratio",
+  axis: "y",
+  // 纵向不走"补集下限"那套：min/max 两端已经同时保住面板与上部清单的可用高度
+  containerMinWidth: 0,
 });
 
 /**
- * 窄到三栏摆不下。
+ * 分段暂存面板是否展开。它占的就是底部差异面板。
  *
- * 这时左区只摆一个：清单，或者差异。宽窗口下它们是并排的两栏，窄下来只能二选一——
- * 而**表单栏在任何一档都不被牺牲**：它虽是"写完就走"的那一栏，可提交页存在的意义就是它。
- *
- * 阈值是 `lib/layout.ts` 里那四项加出来的（清单上限 + 分隔条 + 差异栏下限 + 表单栏下限），
- * 不是这里手写的一个数：手写的话，改任何一个 CSS 宽度都会让它悄悄失准。
- *
- * 量的是**容器**宽度而不是视口宽度：侧栏宽度是用户可拖的，同样 1280 的窗口，
- * 主区能差出 200px 来。
- */
-const narrow = computed(
-  () =>
-    divider.containerWidth.value > 0 &&
-    divider.containerWidth.value < COMMIT_THREE_PANE_MIN,
-);
-
-/** 窄布局下差异栏是不是正盖着左区。宽布局下这个值不起作用 */
-const covering = ref(false);
-
-// 从宽变窄的那一刻回到清单：用户刚在看的多半还是那一屏的文件名
-watch(narrow, (value) => {
-  if (value) covering.value = false;
-});
-
-/**
- * 分段暂存面板是否展开。它占的就是中间那一栏。
- *
- * 入口在差异栏的标题上而不是列表行里：那个按钮一个就要 48px（本体 + 间隔），
+ * 入口在差异面板的标题上而不是列表行里：那个按钮一个就要 48px（本体 + 间隔），
  * 正好是「变更」列最缺的一段，而它的语义本来就是"对正在看的这个文件挑几段"。
  */
 const partialOpen = ref(false);
@@ -185,13 +154,19 @@ function nameOf(file: WorkingFile): string {
   return file.fromPath ? `${baseName(file.fromPath)} → ${name}` : name;
 }
 
-/** 点一行就是"看这个文件的这一半"。换文件时退出分段模式，否则中间那栏还停在上一个文件上 */
+/**
+ * 点一行就是"看这个文件的这一半"，差异面板从底部弹出。再点一次正在看的那一份
+ * 就是收起——面板弹出后这是最顺手的一条退路，和 Esc、标题上的 ✕ 等价。
+ * 换文件时退出分段模式，否则面板还停在上一个文件上。
+ */
 function select(file: WorkingFile, side: PreviewSide) {
   const id = repoId.value;
   if (id === null) return;
   partialOpen.value = false;
-  // 窄布局下差异栏是盖在左区上的，点一行就是要看它
-  if (narrow.value) covering.value = true;
+  if (preview.path === file.path && preview.side === side) {
+    preview.close();
+    return;
+  }
   void preview.open(id, file, side);
 }
 
@@ -201,22 +176,13 @@ function togglePartial() {
 }
 
 /**
- * 进来先替用户选上一个文件。
+ * 进来不自动选文件。
  *
- * 中间那一栏空着的时候，这一页就只剩两份文件名清单，"我到底要提交什么"依然没有答案，
- * 而这一栏有 700px 宽。优先「已暂存」的第一个——那才是提交按钮要落盘的内容。
- *
- * 已有选中（比如从别的页签切回来）就不动：那一次选择是用户自己做的。
- * 窄布局下也不选：自动盖上清单，等于把"有哪几个文件"这件事藏起来。
+ * 差异面板只在真的点了某个文件之后才从底部弹出：没点的时候整块收起，
+ * 清单吃满左区——用户先扫一遍"改了哪些文件"，要看哪个再点哪个，不替他做决定。
+ * 已有选中（比如从别的页签切回来）就保持：那一次选择是用户自己做的。
  */
-function selectFirst() {
-  const id = repoId.value;
-  if (id === null || preview.path !== null || narrow.value) return;
-  const fromStaged = staged.value.length > 0;
-  const file = fromStaged ? staged.value[0] : changed.value[0];
-  if (file === undefined) return;
-  void preview.open(id, file, fromStaged ? "staged" : "worktree");
-}
+const previewVisible = computed(() => preview.path !== null);
 
 // ---------------------------------------------------------------- 键盘导航（§7.23）
 
@@ -280,8 +246,7 @@ function selectAt(index: number) {
   if (row === undefined) return;
   select(row.file, row.side);
   // 键盘往下走时视口不会自己跟：窗口化之后不在窗口里的那一行根本没进 DOM，
-  // 不能靠 scrollIntoView，得按列把对应容器滚到那一行的位置。
-  // 窄布局下这条也顺带让"逐个看下一个文件"不必先退回清单——select 会把差异继续盖住左区
+  // 不能靠 scrollIntoView，得按列把对应容器滚到那一行的位置
   const local = row.side === "staged" ? index : index - staged.value.length;
   (row.side === "staged" ? stagedScrollTo : changedScrollTo)(local);
 }
@@ -311,17 +276,9 @@ function onKeyDown(event: KeyboardEvent) {
   if (isTypingTarget(event.target)) return;
 
   if (event.key === "Escape") {
-    // 分段面板先收：它盖在预览上面，收掉之后才谈得上关预览
+    // 分段面板先收：它叠在差异上面，收掉之后才谈得上收差异
     if (partialOpen.value) {
       partialOpen.value = false;
-      event.preventDefault();
-      return;
-    }
-    // 窄布局下 Esc 只是"从差异退回清单"：预览并没有关掉，只是没显示出来，
-    // 所以这里不 close——那样窗口放宽回来的时候选中就没了
-    if (narrow.value) {
-      if (!covering.value) return;
-      covering.value = false;
       event.preventDefault();
       return;
     }
@@ -365,8 +322,6 @@ watch(
     if (id !== null) preview.sync(id, files);
     // 这个文件整份都进索引之后就不在「变更」列了，分段面板跟着收起来
     if (partialOpen.value && partialFile.value === null) partialOpen.value = false;
-    // 工作区是异步读进来的：直接落在提交页时挂载那一刻它还是空的，要等它到位再补选
-    selectFirst();
   },
 );
 
@@ -387,9 +342,9 @@ watch(repoId, () => {
  */
 onMounted(() => {
   window.addEventListener("keydown", onKeyDown);
+  // 只对账、不代选：预览是用户点出来的，没点过就保持中间栏收起（见 previewVisible）
   const id = repoId.value;
   if (id !== null) preview.sync(id, repos.workingFiles);
-  selectFirst();
 });
 
 onBeforeUnmount(() => window.removeEventListener("keydown", onKeyDown));
@@ -408,20 +363,22 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeyDown));
 
   <div
     v-else
-    ref="split"
+    ref="paneEl"
     class="pane"
-    :class="{ resizing: divider.dragging.value, narrow }"
+    :class="{ resizing: panel.dragging.value }"
   >
+    <!-- 上部：清单 + 表单两栏。差异面板从底部弹出，这里永远完整摆着 -->
+    <div class="upper">
     <!--
-      窄布局下这一栏与差异栏互斥（各占满左区），所以宽度交给 flex，
-      不再用拖出来的那个像素值——那个值只在三栏并排时有意义。
+      清单吃满上部左区（flex:1）：差异不再横向挤进来，宽度只跟表单栏的下限走。
     -->
-    <section
-      v-show="!narrow || !covering"
-      class="column"
-      :style="narrow ? undefined : { width: `${divider.size.value}px` }"
-    >
-      <header class="column-head">
+    <section class="column">
+    <!--
+      左栏两列各自是一张完整卡片（头部 + 滚动清单）：与右栏 n-card 同顶、同边框圆角、
+      同 12px 卡片间距——左右两栏的顶部起点和卡片节奏完全一致，不再一裸一卡。
+    -->
+    <section class="list-card">
+      <header class="list-head">
         <span>已暂存（{{ staged.length }}）</span>
         <!--
           空列不摆操作：一个禁用的「全部取消暂存」除了多一行灰字什么也不给，
@@ -471,8 +428,10 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeyDown));
         </template>
         <p v-else class="list-empty">暂存区是空的，勾选下面的文件加进来</p>
       </div>
+    </section>
 
-      <header class="column-head">
+    <section class="list-card fill" :class="{ 'is-empty': !changed.length }">
+      <header class="list-head">
         <span>变更（{{ changed.length }}）</span>
         <n-button
           v-if="changed.length"
@@ -486,8 +445,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeyDown));
       </header>
       <div
         ref="changedList"
-        class="file-list changed-list"
-        :class="{ 'is-empty': !changed.length }"
+        class="file-list"
         @scroll="changedOnScroll"
       >
         <template v-if="changed.length">
@@ -520,35 +478,6 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeyDown));
         <p v-else class="list-empty">工作区干净，没有待提交的改动</p>
       </div>
     </section>
-
-    <!-- 窄布局下这一栏不摆：左区让给清单或差异，多一条分隔条只会白占 17px -->
-    <div
-      v-show="!narrow"
-      class="divider"
-      role="separator"
-      aria-orientation="vertical"
-      :aria-valuenow="Math.round(divider.size.value)"
-      title="拖动调宽窄，双击恢复默认"
-      @pointerdown="divider.onPointerDown"
-      @dblclick="divider.reset"
-    />
-
-    <section v-show="!narrow || covering" class="preview-pane">
-      <!-- 窄布局下差异盖住了清单，就得给一条回去的路；宽布局下它一直在，不需要 -->
-      <div v-if="narrow" class="back-bar">
-        <n-button size="small" quaternary @click="covering = false">← 返回清单</n-button>
-        <span class="back-hint">↑ / ↓ 直接换文件</span>
-      </div>
-      <!-- 分段暂存自己带滚动与内边距，这里只负责给它一块够宽的地方 -->
-      <div v-if="partialFile" class="scrolling">
-        <partial-stage :file="partialFile" />
-      </div>
-      <file-preview
-        v-else
-        :can-partial="canPartial"
-        :partial-open="partialOpen"
-        @toggle-partial="togglePartial"
-      />
     </section>
 
     <section class="form-column">
@@ -559,104 +488,158 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeyDown));
       />
       <!-- 提交与推送是连着的两步：提交完 `ahead` 一变，这里立刻显示「↑ N 待推送」 -->
       <sync-panel />
-      <hook-panel :repo-id="repoId" />
     </section>
+    </div>
+
+    <!--
+      底部差异面板：点清单里的文件才弹出，横向占满整行——diff 最需要的正是宽度；
+      上缘一条分隔条可拖高度。收起的三条路等价：Esc、面板标题上的 ✕、再点一次选中行。
+    -->
+    <template v-if="previewVisible">
+      <div
+        class="panel-divider"
+        role="separator"
+        aria-orientation="horizontal"
+        :aria-valuenow="Math.round(panel.size.value * 100)"
+        title="拖动调整面板高度，双击恢复默认"
+        @pointerdown="panel.onPointerDown"
+        @dblclick="panel.reset"
+      />
+      <section class="preview-pane" :style="{ height: `${panel.size.value * 100}%` }">
+        <!-- 分段暂存自己带滚动与内边距，这里只负责给它一块够宽的地方；
+             「返回差异」由它自己 emit close——入口替换了 FilePreview，退路也得跟着它走 -->
+        <div v-if="partialFile" class="scrolling">
+          <partial-stage :file="partialFile" @close="partialOpen = false" />
+        </div>
+        <file-preview
+          v-else
+          :can-partial="canPartial"
+          :partial-open="partialOpen"
+          @toggle-partial="togglePartial"
+          @close="preview.close()"
+        />
+      </section>
+    </template>
   </div>
 </template>
 
 <style scoped>
-/* 栏距一律由分隔条自己的左右外边距给：分隔条按指针位置算宽度，中间再垫一层 gap
-   会让"拖着拖着就偏了"变成常驻现象 */
+/* 整页纵向分：上部两栏（清单 + 表单），底部按需弹出差异面板 */
 .pane {
   display: flex;
-  align-items: stretch;
+  flex-direction: column;
   height: 100%;
+}
+
+/* 上部两栏：清单 flex:1 吃满左区，表单栏按自己的宽度预算让位 */
+.upper {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  gap: 12px;
 }
 
 .column {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  flex: none;
+  /* 与右栏表单的卡片间距同一节奏：两栏的卡片上下起点、间隔完全一致 */
+  gap: 12px;
+  flex: 1;
   min-width: 0;
   min-height: 0;
 }
 
-/* 窄布局：清单与差异互斥，谁显示谁占满左区 */
-.pane.narrow .column {
-  flex: 1;
+/*
+ * 清单卡片：与右栏 n-card 同一套壳（surface 底 + 1px 边框 + 6px 圆角），
+ * 顶部从 pane 顶端起——左右两栏第一张卡片同一水平线。
+ * flex 允许收缩（0 1 auto）：底部面板弹出来挤掉上部高度时，卡片内部转入滚动，
+ * 而不是把表单栏顶出屏幕。
+ */
+.list-card {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 38vh;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
 }
 
-.divider {
+/* 变更这一张吃掉剩余高度：它才是这一页的主清单 */
+.list-card.fill {
+  flex: 1 1 0;
+  max-height: none;
+}
+
+/* 空卡片不撑满整栏：一行灰字就够了，剩下的高度留白比一大片空心框安静 */
+.list-card.is-empty {
+  flex: 0 0 auto;
+}
+
+/*
+ * 卡片头部。与 naive 卡片头同一形态：字重、底边框、28px 高。
+ * 左内边距 9px = 1px 卡片边框 + 8px 清单内边距，标题文字与下面勾选框起点对齐。
+ */
+.list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+  height: 28px;
+  padding: 0 9px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-3);
+}
+
+/* 滚动区：壳（边框/底色/圆角）都在卡片上，这里只管滚与行距 */
+.file-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 6px 8px;
+}
+
+/* 底部面板上缘的横向分隔条：拖动改面板高度（ratio 由 usePaneDivider 管） */
+.panel-divider {
   position: relative;
   flex: none;
-  width: 3px;
-  margin: 0 7px;
-  cursor: col-resize;
+  height: 3px;
+  margin: 7px 0 6px;
+  cursor: row-resize;
   border-radius: 2px;
   transition: background 120ms ease;
 }
 
-/* 热区扩到 17px，不占布局——理由见 CommitsView 里的同一条注释 */
-.divider::after {
+/* 热区上下各扩 7px，不占布局——与横向分隔条同一条理由 */
+.panel-divider::after {
   content: "";
   position: absolute;
-  inset: 0 -7px;
+  inset: -7px 0;
 }
 
-.divider:hover,
-.pane.resizing .divider {
+.panel-divider:hover,
+.pane.resizing .panel-divider {
   background: var(--accent);
 }
 
+/*
+ * 底部差异面板：横向占满整行，高度由拖出来的比例给定（style 内联），这里只兜底。
+ * 里面自己滚：正文长起来不能把这一页撑出滚动条。
+ */
 .preview-pane {
   display: flex;
   flex-direction: column;
-  flex: 1;
+  flex: none;
+  min-height: 160px;
   min-width: 0;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 6px;
-  /* 里面自己滚：正文长起来不能把这一栏整体撑高，把窗口拖出滚动条 */
   overflow: hidden;
-}
-
-/**
- * 三栏并排时差异栏不许被压没。
- *
- * 没有这一条时它是 `flex: 1`（`flex-basis: 0%`）——基准为 0 意味着**只有富余宽度时
- * 才分得到**，富余不够就一点都拿不到，缺口全被表单栏（基准 430）吸收：1280 的默认窗口
- * 下它只有 194px，960 的最小窗口下是 **0px**。给了下限之后，flex 解算会回头把表单栏
- * 压下去让位（表单栏有 `flex-shrink: 1`）。
- *
- * 窄布局下不加这条：那时它独占左区，反而是清单在让位。
- */
-.pane:not(.narrow) .preview-pane {
-  min-width: 240px;
-}
-
-/**
- * 窄布局下差异栏独占左区，同样要有下限——表单栏的基准是 430，富余宽度先被它占着，
- * 不给下限的话最小窗口下差异栏只剩 211px，比三栏时的下限还窄。
- * 300px 之下 flex 解算会去压表单栏（它有 `flex-shrink: 1`，下限 290）。
- */
-.pane.narrow .preview-pane {
-  min-width: 300px;
-}
-
-/* 窄布局下盖在清单上面的那条退路 */
-.back-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: none;
-  padding: 4px 8px;
-  border-bottom: 1px solid var(--border);
-  font-size: 12px;
-}
-
-.back-hint {
-  color: var(--text-3);
 }
 
 .scrolling {
@@ -666,8 +649,8 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeyDown));
 }
 
 /**
- * 表单栏。可以收窄到 290px，因为它和差异栏抢的是同一行的宽度：最小窗口下三栏
- * 只有 700px 出头，430px 原样不动的话差异栏就没地方了。
+ * 表单栏。可以收窄到 290px：窗口窄时它和清单抢的是同一行的宽度，而清单的路径
+ * 有自己的两级省略号，先让它一让。
  *
  * 290px 是表单里最宽那一行（type / scope 两个下拉并排）还铺得开的下限，再窄会开始折行。
  */
@@ -681,45 +664,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeyDown));
   overflow: auto;
 }
 
-.column-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-3);
-  /* 9px = 卡片 1px 边框 + 8px 内边距：列头文字与下面第一行文件名的起点对齐 */
-  padding: 2px 9px;
-}
-
-.file-list {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 6px 8px;
-  max-height: 38vh;
-  overflow: auto;
-}
-
-/**
- * 「变更」列吃掉剩下的高度。
- *
- * 两列都按内容高度时，文件一多只会在 38vh 处截断，大窗口下半屏白白空着；
- * 而它才是这一页的主清单。已暂存列仍按内容高度（上限 38vh）——没暂存时
- * 只占一个小空盒，不该和变更列平分整栏。
- */
-.changed-list {
-  flex: 1 1 0;
-  min-height: 0;
-  max-height: none;
-}
-
-/* 空列表不撑满整栏：一行灰字就够了，剩下的高度留白比一大片空心框安静 */
-.changed-list.is-empty {
-  flex: 0 0 auto;
-}
-
-/**
+/*
  * 空态只用一行小字，不再摆 n-empty 的大图标。
  *
  * 三列同时空着时（刚提交完、或仓库本来就干净），三个 48px 的空图标并排，
