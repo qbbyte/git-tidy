@@ -35,7 +35,7 @@ import { useDetailStore } from "@/stores/detail";
  * 报告页（需求 7.21）。
  *
  * 页面只做两件事：把 Rust 侧算好的数字摆出来，以及把不合规的提交送到能处理它的地方。
- * **所有判定都在 Rust 侧**——报告页不重写规则，所以表单、hook、报告永远是同一把尺子。
+ * **所有判定都在 Rust 侧**——报告页不重写规则，所以表单、报告永远是同一把尺子。
  *
  * 两个视角（`n-tabs`）共用同一份区间选择器：
  * - **符合率**：提交信息守没守规范；
@@ -442,17 +442,6 @@ watch(activityPreset, () => {
                   这个区间的历史比统计上限还长，下面所有数字只覆盖最近 {{ report.scanned }} 条，
                   不是全量结论。想看全量请缩小区间（例如按 tag 切段）。
                 </n-alert>
-
-                <n-alert v-if="report.suspectedBypass > 0" type="warning" :bordered="false">
-                  有 {{ report.suspectedBypass }} 条提交「疑似」用
-                  <code>--no-verify</code> 绕过了 hook。
-                  commit 对象里不会留下任何被绕过的痕迹，这是「该仓库已装 hook + 提交晚于安装时间 + 不合规」
-                  推出来的间接判断，所以只能叫疑似。
-                </n-alert>
-                <n-alert v-else-if="!report.hookInstalled" type="info" :bordered="false">
-                  这个仓库还没装 commit-msg hook，所以无法推断有没有人绕过规范——
-                  在「提交」页一键安装之后，新提交的拦截与审计才闭环。
-                </n-alert>
               </div>
             </div>
 
@@ -523,9 +512,6 @@ watch(activityPreset, () => {
               <tr v-for="item in offenders" :key="item.id" class="offender" @click="openDetail(item.id)">
                 <td class="subject" :title="item.subject">
                   {{ item.subject }}
-                  <n-tag v-if="item.suspectedBypass" size="small" :bordered="false" type="warning">
-                    疑似绕过
-                  </n-tag>
                 </td>
                 <td class="author">{{ item.authorName }}</td>
                 <td class="time">{{ when(item.time) }}</td>

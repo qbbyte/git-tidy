@@ -146,7 +146,7 @@ pub fn build(repo: &std::path::Path, spec: &Spec, range: &Range) -> Result<Chang
             continue;
         }
         let summary = message::summarize(&commit.subject, &commit.body);
-        // 判定内核只有这一处：报告、hook、CHANGELOG 用的是同一把尺子
+        // 判定内核只有这一处：报告、CHANGELOG 用的是同一把尺子
         if !check::evaluate(spec, &commit.subject, &commit.body).conformant {
             non_conformant += 1;
             if samples.len() < 20 {

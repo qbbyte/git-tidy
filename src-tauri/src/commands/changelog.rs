@@ -15,7 +15,7 @@ use crate::write::{backup, journal};
 ///
 /// 区间默认 `<上一个 tag>..HEAD`（`git describe --tags --abbrev=0`）；
 /// 仓库一个 tag 都没有时 `previous_tag` 是 `null`，界面让人手选起点。
-/// 判定与分组都走 `config::check` 与 `Spec.groups`——和表单、hook、报告同一份规则。
+/// 判定与分组都走 `config::check` 与 `Spec.groups`——和表单、报告同一份规则。
 #[tauri::command]
 pub async fn changelog_build(
     state: State<'_, Arc<Db>>,

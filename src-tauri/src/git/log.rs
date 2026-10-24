@@ -301,7 +301,7 @@ pub fn visible_nodes(
 
 /// 解析层判定：type 白名单 + 合规。git 不认这两样，所以只能在我们这边判。
 ///
-/// 合规判定走 `check::evaluate`，与提交表单、commit-msg hook 共用同一份规则（需求 6.7）——
+/// 合规判定走 `check::evaluate`，与提交表单共用同一份规则（需求 6.7）——
 /// 筛选出来的"合规"集合和表单里亮绿灯的必须是同一个定义。
 fn keeps(commit: &Commit, filter: &Filter, spec: &Spec) -> bool {
     if !filter.types.is_empty() {

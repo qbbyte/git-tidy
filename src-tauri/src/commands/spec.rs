@@ -6,7 +6,6 @@ use crate::config::check::Outcome;
 use crate::config::spec::{self, Spec};
 use crate::error::GitError;
 use crate::git::commit::{self, Draft};
-use crate::git::hook::{self, HookInstall, HookStatus};
 use crate::git::log;
 use crate::store::db::{query, Db};
 use crate::store::repos::{self, RepoKind};
@@ -22,8 +21,7 @@ pub async fn spec_for(state: State<'_, Arc<Db>>, id: i64) -> Result<Spec, GitErr
     resolve_spec(state.inner(), id).await
 }
 
-/// 同一个读取逻辑的库内版本：hook 那几条命令没有 `State`（要连着跑好几步），
-/// 走这个而不是把 `State` 到处传。
+/// 同一个读取逻辑的库内版本：不带 `State` 的调用路径走这个，不把 `State` 到处传。
 async fn resolve_spec(db: &Arc<Db>, id: i64) -> Result<Spec, GitError> {
     let (path, kind) = query(db.clone(), move |conn| repos::locate(conn, id)).await?;
     tauri::async_runtime::spawn_blocking(move || match kind {
@@ -35,8 +33,8 @@ async fn resolve_spec(db: &Arc<Db>, id: i64) -> Result<Spec, GitError> {
     .map_err(GitError::internal)
 }
 
-/// 校验一条草稿信息但不提交。这是"实时提示"的入口，也是 hook 与报告共用的那颗内核
-/// （需求 6.2/6.6）：三处必须同生同源，否则表单放过、hook 拦下，用户就得到一个解释不了的报错。
+/// 校验一条草稿信息但不提交。这是"实时提示"的入口，也是符合率报告共用的那颗内核
+/// （需求 6.2/6.6）：两处同生同源，表单放过、报告算不合规这种解释不了的结果不会出现。
 /// 入参就是 `commit_create` 的那个 Draft，预览与落库走的是同一次判定。
 #[tauri::command]
 pub async fn message_check(
@@ -55,57 +53,6 @@ pub async fn commit_scopes(state: State<'_, Arc<Db>>, id: i64) -> Result<Vec<Str
     tauri::async_runtime::spawn_blocking(move || scopes_from_history(&path))
         .await
         .map_err(GitError::internal)?
-}
-
-/// commit-msg hook 的当前状态（需求 7.20）。纯读，进页面就能调。
-#[tauri::command]
-pub async fn hook_status(state: State<'_, Arc<Db>>, id: i64) -> Result<HookStatus, GitError> {
-    let spec = resolve_spec(state.inner(), id).await?;
-    let path = worktree_path(state.inner(), id).await?;
-    tauri::async_runtime::spawn_blocking(move || hook::status(&path, &spec))
-        .await
-        .map_err(GitError::internal)?
-}
-
-/// 一键安装 / 强制覆盖（`force` 仅对默认 .git/hooks 下别人写的 commit-msg 有意义，
-/// 会先备份）。被 `core.hooksPath` 占着时一定不写文件，只把共存方案带回去。
-#[tauri::command]
-pub async fn hook_install(
-    state: State<'_, Arc<Db>>,
-    id: i64,
-    force: Option<bool>,
-) -> Result<HookInstall, GitError> {
-    let spec = resolve_spec(state.inner(), id).await?;
-    let path = worktree_path(state.inner(), id).await?;
-    let force = force.unwrap_or(false);
-    tauri::async_runtime::spawn_blocking(move || hook::install(&path, &spec, force))
-        .await
-        .map_err(GitError::internal)?
-}
-
-/// 卸载。只删本工具生成的那一份，别人的 hook 不动。
-#[tauri::command]
-pub async fn hook_uninstall(state: State<'_, Arc<Db>>, id: i64) -> Result<HookInstall, GitError> {
-    let spec = resolve_spec(state.inner(), id).await?;
-    let path = worktree_path(state.inner(), id).await?;
-    tauri::async_runtime::spawn_blocking(move || hook::uninstall(&path, &spec))
-        .await
-        .map_err(GitError::internal)?
-}
-
-/// 将要写入磁盘的那份脚本原文（需求 7.20：规则以字面量快照进脚本，且不依赖本工具）。
-/// 界面用它做「查看规则快照」与共存时的复制粘贴内容。
-#[tauri::command]
-pub async fn hook_script(state: State<'_, Arc<Db>>, id: i64) -> Result<String, GitError> {
-    let spec = resolve_spec(state.inner(), id).await?;
-    Ok(hook::render(&spec))
-}
-
-/// hook 写入的是 .git 下的文件，不是工作区文件，所以不走写操作日志；
-/// 但只读浏览仓库（treeless）同样没有 .git/hooks，那边在 Rust 侧就拒。
-async fn worktree_path(db: &Arc<Db>, id: i64) -> Result<std::path::PathBuf, GitError> {
-    let db = db.clone();
-    query(db, move |conn| repos::ensure_worktree(conn, id)).await
 }
 
 fn scopes_from_history(repo: &std::path::Path) -> Result<Vec<String>, GitError> {

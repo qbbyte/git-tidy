@@ -63,10 +63,6 @@ pub fn run() {
             commands::spec::spec_for,
             commands::spec::message_check,
             commands::spec::commit_scopes,
-            commands::spec::hook_status,
-            commands::spec::hook_install,
-            commands::spec::hook_uninstall,
-            commands::spec::hook_script,
             // M4 §7.21：符合率报告
             commands::report::compliance_report,
             commands::report::compliance_revisions,

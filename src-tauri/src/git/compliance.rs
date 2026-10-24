@@ -3,7 +3,6 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use super::hook;
 use super::log::{self, Filter};
 use super::process;
 use crate::config::check::{self, Reason};
@@ -43,9 +42,6 @@ pub struct Offender {
     pub breaking: bool,
     /// 命中的原因（可能多个）。标题直接从 `Reason::title` 取，界面不再自己编一套说法
     pub reasons: Vec<ReasonLabel>,
-    /// 疑似绕过 `--no-verify`：装了 hook、提交时间晚于 hook 安装、且不合规。
-    /// **只是疑似**：commit 对象里没有任何"被绕过"的痕迹（需求 7.21）
-    pub suspected_bypass: bool,
 }
 
 /// 原因 + 标题成对带出去，前端不需要维护第二份中文对照表。
@@ -107,11 +103,7 @@ pub struct Report {
     pub truncated: bool,
     /// 不计入分母的提交数（合并、revert：信息是 git 生成的，不该算谁没守规范）
     pub excluded: usize,
-    /// 疑似绕过 `--no-verify` 的条数
-    pub suspected_bypass: usize,
-    /// 仓库里装没装 hook。没装就无从推断"绕过"，界面要说明这一点
-    pub hook_installed: bool,
-    /// 规范从哪读的：报告的尺子和表单、hook 必须同一份
+    /// 规范从哪读的：报告的尺子和表单必须同一份
     pub spec_source: SpecSource,
     /// 区间里一共多少条（git 自己数的），用来对比"扫了多少"
     pub total_in_range: usize,
@@ -136,7 +128,7 @@ pub fn build(repo: &Path, spec: &Spec, range: &Range) -> Result<Report, GitError
     if filter.rev.is_none() {
         let head = process::run(Some(repo), &["rev-parse", "--verify", "-q", "HEAD"])?;
         if !head.success {
-            return Ok(empty_report(repo, spec, rev));
+            return Ok(empty_report(spec, rev));
         }
     }
 
@@ -149,11 +141,6 @@ pub fn build(repo: &Path, spec: &Spec, range: &Range) -> Result<Report, GitError
         commits.len()
     };
 
-    // 能不能推断"绕过"：得先装过 hook，且要知道装的时间。
-    // 用脚本文件的 mtime 近似——它只在安装/更新时被改写，正好就是"从这一刻起有 hook"
-    let hook_since = hook::installed_since(repo);
-    let hook_installed = hook_since.is_some();
-
     let mut reasons = HashMap::<Reason, usize>::new();
     let mut by_type: BTreeMap<Option<String>, (usize, usize)> = BTreeMap::new();
     let mut by_author: BTreeMap<String, (usize, usize)> = BTreeMap::new();
@@ -161,7 +148,6 @@ pub fn build(repo: &Path, spec: &Spec, range: &Range) -> Result<Report, GitError
     let mut offenders = Vec::new();
     let mut conformant_total = 0usize;
     let mut excluded = 0usize;
-    let mut suspected = 0usize;
     let mut offender_total = 0usize;
 
     for commit in &commits {
@@ -202,10 +188,6 @@ pub fn build(repo: &Path, spec: &Spec, range: &Range) -> Result<Report, GitError
             continue;
         }
 
-        let bypass = hook_since.is_some_and(|since| commit.time >= since);
-        if bypass {
-            suspected += 1;
-        }
         if offenders.len() < OFFENDER_LIMIT {
             offenders.push(Offender {
                 id: commit.id.clone(),
@@ -223,7 +205,6 @@ pub fn build(repo: &Path, spec: &Spec, range: &Range) -> Result<Report, GitError
                         title: violation.title.clone(),
                     })
                     .collect(),
-                suspected_bypass: bypass,
             });
         }
     }
@@ -264,8 +245,6 @@ pub fn build(repo: &Path, spec: &Spec, range: &Range) -> Result<Report, GitError
         offenders,
         truncated,
         excluded,
-        suspected_bypass: suspected,
-        hook_installed,
         spec_source: spec.source,
         total_in_range,
         rev,
@@ -273,7 +252,7 @@ pub fn build(repo: &Path, spec: &Spec, range: &Range) -> Result<Report, GitError
 }
 
 /// 空仓库的报告：所有计数为 0，而不是报错——"还没有提交"不是异常。
-fn empty_report(repo: &Path, spec: &Spec, rev: String) -> Report {
+fn empty_report(spec: &Spec, rev: String) -> Report {
     Report {
         scanned: 0,
         conformant: 0,
@@ -286,8 +265,6 @@ fn empty_report(repo: &Path, spec: &Spec, rev: String) -> Report {
         offenders_truncated: false,
         truncated: false,
         excluded: 0,
-        suspected_bypass: 0,
-        hook_installed: hook::installed_since(repo).is_some(),
         spec_source: spec.source,
         total_in_range: 0,
         rev,
@@ -354,7 +331,6 @@ fn count(repo: &std::path::Path, filter: &Filter) -> Result<usize, GitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::hook;
 
     fn git_in(dir: &std::path::Path, args: &[&str]) {
         let out = process::run(Some(dir), args).expect("spawn git");
@@ -456,7 +432,6 @@ mod tests {
         assert_eq!(count_of(Reason::FullwidthColon), 5);
         assert_eq!(count_of(Reason::TrailingPeriod), 5);
         assert_eq!(report.offenders.len(), 30, "不合规明细");
-        assert_eq!(report.suspected_bypass, 0, "没装 hook 就不推断绕过");
     }
 
     #[test]
@@ -529,53 +504,6 @@ mod tests {
             report.by_month[0].key.contains('-'),
             "月份键：{}",
             report.by_month[0].key
-        );
-    }
-
-    /// `--no-verify` 绕过在 commit 对象里不留痕迹，只能"疑似"：
-    /// 装了 hook + 提交晚于安装 + 不合规，三个条件齐了才标疑似（需求 7.21）。
-    #[test]
-    fn bypass_is_only_suspected_and_only_after_the_hook_exists() {
-        let dir = repo_with(&["feat: 一", "更新了一批文件"]);
-        let spec = Spec::default();
-
-        let before = build(dir.path(), &spec, &Range::default()).expect("report");
-        assert!(!before.hook_installed, "还没装 hook");
-        assert_eq!(before.suspected_bypass, 0, "还没装 hook 就不能推断绕过");
-        assert!(before.offenders.iter().all(|o| !o.suspected_bypass));
-
-        // 装 hook 前后各跨过一秒：hook 安装时间只精确到秒，同一秒里的提交到底是
-        // "安装前的"还是"安装后绕过的"分不出来，不该在测试里被当成一种结论
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        hook::install(dir.path(), &spec, false).expect("install");
-        // 装完之后用 --no-verify 提交一条不合规的：这就是"疑似绕过"的真实场景
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        std::fs::write(dir.path().join("f.txt"), "later\n").expect("write");
-        git_in(dir.path(), &["add", "f.txt"]);
-        git_in(
-            dir.path(),
-            &[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@example.com",
-                "commit",
-                "-q",
-                "--no-verify",
-                "-m",
-                "更新了一批文件",
-            ],
-        );
-
-        let after = build(dir.path(), &spec, &Range::default()).expect("report");
-        assert!(after.hook_installed);
-        assert_eq!(after.suspected_bypass, 1, "绕过的那一条要被标疑似");
-        assert!(
-            after
-                .offenders
-                .iter()
-                .any(|item| item.suspected_bypass && item.subject == "更新了一批文件"),
-            "明细里要能定位到具体那一条"
         );
     }
 

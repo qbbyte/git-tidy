@@ -5,7 +5,7 @@ use serde::Serialize;
 /// 团队规范：一个仓库"什么算合规提交"的全部可变项。
 ///
 /// 语法拆解在 `git::message`（只看 Conventional Commits 的形状），本模块只提供判定要用的
-/// 取值，两层分开是为了让提交表单、commit-msg hook、符合率报告、CHANGELOG 共用同一份规则，
+/// 取值，两层分开是为了让提交表单、符合率报告、CHANGELOG 共用同一份规则，
 /// 而不是四处各写一遍再各自漂移（需求 6.7）。
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

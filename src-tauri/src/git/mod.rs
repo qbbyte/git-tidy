@@ -9,7 +9,6 @@ pub mod conflict;
 pub mod detail;
 pub mod diff;
 pub mod graph;
-pub mod hook;
 pub mod log;
 pub mod message;
 pub mod process;

@@ -13,7 +13,7 @@ use crate::store::repos::{self, RepoKind};
 
 /// 符合率报告（需求 7.21）。
 ///
-/// 与表单、hook 同源：判定内核只有 `config::check::evaluate` 一处，本命令不重写规则。
+/// 与表单同源：判定内核只有 `config::check::evaluate` 一处，本命令不重写规则。
 /// 区间与历史列表页共用 `git log` 的口径（同一组筛选、同一套字段），
 /// 所以"报告里的条数"与"历史里筛出来的条数"不会各说各话。
 #[tauri::command]

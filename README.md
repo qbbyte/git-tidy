@@ -37,7 +37,7 @@
 git-tidy 把两件事放进同一个进程：
 
 1. **通用的历史浏览与仓库操作能力**——提交历史、提交图、commit 详情、文件级 diff、blame、文件历史、跨修订文件树、暂存与提交、分支与标签、stash、远端同步、合并冲突解决；
-2. **提交规范治理闭环**——规范配置、可视化提交表单、commit-msg hook 安装、符合率报告、就地整改、CHANGELOG 生成。
+2. **提交规范治理闭环**——规范配置、可视化提交表单、符合率报告、就地整改、CHANGELOG 生成。
 
 闭环部分是这个项目的重点。单独看每一环都有替代品：`git-cliff` 能生成 CHANGELOG，Commitizen 能规范化输入，GitButler 的 virtual branches 能做提交级压缩与拖拽；但把「判定不合规 → 就地改写 → 度量结果 → 生成日志」串在同一个工具里、并且在任何改写之前都能看清将要改什么，目前没有现成方案。
 
@@ -58,8 +58,7 @@ git-tidy 把两件事放进同一个进程：
 - **三层配置**：团队规范（仓库根 `git-tidy.config.json`）、个人偏好（app config dir 的 `preferences.json`）、本地索引（app data dir 的 SQLite，WAL + `busy_timeout`）。
 - **兼容既有生态**：没有自研配置时按序从 `commitlint.config.js` / `.commitlintrc*`、`.versionrc.json`、`cliff.toml` 推导等价规范。自研格式是覆盖手段，不是唯一入口，因此对既有项目零迁移成本。
 - **提交表单**：type / scope / subject / body / footer / 任务 ID，实时校验与预览，拦截空 subject、无信息量词、中文冒号、句尾句号等；提交走 `git commit -F`。
-- **commit-msg hook 一键安装**：规则以字面量写进自包含的 POSIX 脚本，安装时快照，不依赖本工具在 PATH 里。检测到 `core.hooksPath` 被 husky 等占用时不覆盖文件，只给共存方案。
-- **符合率报告**：整体符合率、type 分布、原因分桶、按作者与按月趋势，每条不合规明细可跳详情与 diff。被 `--no-verify` 绕过的提交在 git 里不留痕迹，因此只标「疑似绕过」而非断言。
+- **符合率报告**：整体符合率、type 分布、原因分桶、按作者与按月趋势，每条不合规明细可跳详情与 diff。
 - **CHANGELOG 生成**：按 Conventional Commits 1.0.0 解析，Breaking 判定涵盖 type 后 `!` 与 `BREAKING CHANGE:` footer，按 feat / fix / perf / refactor 分组、scope 作二级、revert 单独一组；不合规提交不静默丢弃而是单独计数并链回报告。
 
 ### 通用客户端能力
