@@ -11,11 +11,11 @@ import {
   type HunkSelection,
   type PartialSupport,
 } from "@/api/write";
-import type { Diff, LineKind } from "@/api/detail";
+import type { Diff } from "@/api/detail";
 import type { WorkingFile } from "@/api/status";
 
 /**
- * 逐行 / 分块暂存（§7.8）。
+ * 分块暂存（§7.8）。
  *
  * 三条硬边界都在这里落地，而且**界面不给不能做的入口**（§3 的期边界）：
  * - 未跟踪文件没有暂存区版本可比 → 只给整文件暂存，并说清原因；
@@ -23,8 +23,11 @@ import type { WorkingFile } from "@/api/status";
  *   行号对不上，出来的补丁会改错内容 → 明确禁用；
  * - 二进制与超阈值文件 → 只给整文件操作。
  *
- * 勾选的形态是"第几段 + 第几行"，补丁由 Rust 侧从 git 自己的 diff 原文里裁：
- * 让前端拼补丁文本等于让它自己算行号，而行号错一位就是暂存错内容，且不会报错。
+ * 勾选以**段**为单位：勾哪段暂存哪段，行只读展示。行级裁剪 Rust 侧仍支持
+ * （`HunkSelection.lines`），但界面不摆逐行复选框——一屏几十个勾的繁琐配不上
+ * 它的使用频率，真要行级精确暂存的人会去用 `git add -p`。
+ * 补丁由 Rust 侧从 git 自己的 diff 原文里裁：让前端拼补丁文本等于让它自己算行号，
+ * 而行号错一位就是暂存错内容，且不会报错。
  */
 const repos = useReposStore();
 const detail = useDetailStore();
@@ -32,76 +35,35 @@ const writes = useWriteStore();
 
 const props = defineProps<{ file: WorkingFile }>();
 
+/**
+ * 收起这一栏、回到普通差异视图。按钮必须摆在这里：「收起分段」原来只存在于
+ * FilePreview 的头部，而进入分段模式后它被本组件整个替换掉——那条退路也跟着
+ * 消失了，只剩 Esc 还能回去。入口跟着谁显示，就得由谁负责给退路。
+ */
+const emit = defineEmits<{ close: [] }>();
+
 const diff = ref<Diff | null>(null);
 const support = ref<PartialSupport | null>(null);
 const loading = ref(false);
 const error = ref<string | null>(null);
-/** 选中的：段号 → 行号集合（空集合＝整段） */
-const picked = ref<Record<number, number[]>>({});
+/** 选中的段号集合 */
+const picked = ref<Set<number>>(new Set());
 
 const repoId = computed(() => repos.currentId);
-/** 二进制 / 超阈值的 diff 仍然读得出来，只是没有可勾的行——那种情况下整块不可勾 */
+/** 二进制 / 超阈值的 diff 仍然读得出来，只是没有可勾的段——那种情况下整块不可勾 */
 const hunkCount = computed(() => diff.value?.hunks.length ?? 0);
 
-/** hunk 内每一行在 diff 里的下标：前端按显示顺序编号，Rust 按这个下标裁 */
-const rows = computed(() => {
-  const out: { hunk: number; line: number; kind: LineKind; text: string; no: number | null }[] = [];
-  diff.value?.hunks.forEach((hunk, hunkIndex) => {
-    hunk.lines.forEach((line, lineIndex) => {
-      out.push({
-        hunk: hunkIndex,
-        line: lineIndex,
-        kind: line.kind,
-        text: line.text,
-        no: line.kind === "delete" ? line.oldNo : line.newNo,
-      });
-    });
-  });
-  return out;
-});
-
-function isWholeHunkPicked(hunk: number) {
-  const lines = picked.value[hunk];
-  return lines !== undefined && lines.length === 0;
-}
-
-function isLinePicked(hunk: number, line: number) {
-  const lines = picked.value[hunk];
-  if (lines === undefined) return false;
-  if (lines.length === 0) return true; // 整段都算选中
-  return lines.includes(line);
-}
-
-/** 勾一行＝这一行的改动。勾走时整段选退化成"逐行列"的形式 */
-function toggleLine(hunk: number, line: number, checked: boolean) {
-  const current = picked.value[hunk];
-  const asList = current === undefined || current.length === 0 ? [] : [...current];
-  const next = checked
-    ? [...asList.filter((item) => item !== line), line].sort((a, b) => a - b)
-    : asList.filter((item) => item !== line);
-  const copy = { ...picked.value };
-  if (next.length === 0) {
-    delete copy[hunk];
-  } else {
-    copy[hunk] = next;
-  }
-  picked.value = copy;
-}
-
 function toggleHunk(hunk: number, checked: boolean) {
-  const copy = { ...picked.value };
-  if (checked) {
-    copy[hunk] = [];
-  } else {
-    delete copy[hunk];
-  }
-  picked.value = copy;
+  const next = new Set(picked.value);
+  if (checked) next.add(hunk);
+  else next.delete(hunk);
+  picked.value = next;
 }
 
 const selection = computed<HunkSelection[]>(() =>
-  Object.entries(picked.value)
-    .map(([hunk, lines]) => ({ hunk: Number(hunk), lines }))
-    .sort((a, b) => a.hunk - b.hunk),
+  [...picked.value]
+    .sort((a, b) => a - b)
+    .map((hunk) => ({ hunk, lines: [] })),
 );
 
 async function load() {
@@ -109,7 +71,7 @@ async function load() {
   if (id === null) return;
   loading.value = true;
   error.value = null;
-  picked.value = {};
+  picked.value = new Set();
   diff.value = null;
   try {
     // 先问能不能分段暂存：不能做时连 diff 都不必取
@@ -134,7 +96,7 @@ async function stageSelected() {
     // 以 git 返回的整份列表为准：暂存之后索引变了，界面不自己猜
     repos.workingFiles = staged.files;
     detail.close();
-    picked.value = {};
+    picked.value = new Set();
     /* 剩下的改动通常还要接着挑，所以重读一次而不是清空。清空之后这一栏会显示
        「这个文件没有未暂存的改动」，而刚暂存掉的往往只是其中几段——那句话是错的，
        而且正好错在用户最需要看清剩下什么的时候 */
@@ -155,15 +117,14 @@ watch(() => props.file.path, load, { immediate: true });
   <div class="partial">
     <div class="head">
       <span class="muted">分段暂存</span>
-      <n-button
-        size="small"
-        quaternary
-        :loading="loading"
-        :disabled="writes.busy"
-        @click="load"
-      >
-        重读
-      </n-button>
+      <span class="head-ops">
+        <n-button size="small" quaternary :loading="loading" :disabled="writes.busy" @click="load">
+          重读
+        </n-button>
+        <n-button size="small" quaternary title="回到普通差异视图（Esc）" @click="emit('close')">
+          返回差异
+        </n-button>
+      </span>
     </div>
 
     <n-alert v-if="error" type="error" :title="error" class="block" />
@@ -181,28 +142,24 @@ watch(() => props.file.path, load, { immediate: true });
     <n-empty v-else-if="hunkCount === 0" size="small" description="这个文件没有未暂存的改动" />
 
     <template v-else>
-      <div v-for="(hunk, index) in diff?.hunks ?? []" :key="`${hunk.oldStart}-${hunk.newStart}`" class="hunk">
+      <div v-for="(hunk, index) in diff?.hunks ?? []" :key="`${hunk.oldStart}-${hunk.newStart}`" class="hunk" :class="{ picked: picked.has(index) }">
         <div class="hunk-head">
           <n-checkbox
-            :checked="isWholeHunkPicked(index)"
+            :checked="picked.has(index)"
             :disabled="writes.busy"
             @update:checked="(checked) => toggleHunk(index, checked)"
           >
             第 {{ index + 1 }} 段 · 旧 {{ hunk.oldStart }} → 新 {{ hunk.newStart }}
           </n-checkbox>
         </div>
+        <!-- 行只读：勾选的单位是段，一屏几十个行级复选框只会让人不知道从哪勾起 -->
         <div
-          v-for="line in rows.filter((row) => row.hunk === index)"
-          :key="`${index}-${line.line}`"
+          v-for="(line, lineIndex) in hunk.lines"
+          :key="lineIndex"
           class="line"
           :class="line.kind"
         >
-          <n-checkbox
-            :checked="isLinePicked(index, line.line)"
-            :disabled="line.kind !== 'add' && line.kind !== 'delete'"
-            @update:checked="(checked) => toggleLine(index, line.line, checked)"
-          />
-          <span class="no">{{ line.no ?? "" }}</span>
+          <span class="no">{{ (line.kind === "delete" ? line.oldNo : line.newNo) ?? "" }}</span>
           <span class="text">{{ line.text }}</span>
         </div>
       </div>
@@ -217,7 +174,7 @@ watch(() => props.file.path, load, { immediate: true });
         暂存选中的 {{ selection.length }} 段
       </n-button>
       <div class="muted">
-        只勾增删行也可以，上下文会自动带上 3 行（<code>git apply</code> 靠它定位）。
+        勾哪段就暂存哪段，上下文行会自动带上（<code>git apply</code> 靠它定位）。
         整块预验不通过时索引一动不动，不会出现"半个 hunk 入栈"。
       </div>
     </template>
@@ -243,11 +200,22 @@ watch(() => props.file.path, load, { immediate: true });
   color: var(--text-3);
 }
 
+.head-ops {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .hunk {
   border: 1px solid var(--border);
   border-radius: 6px;
   overflow: hidden;
   background: var(--surface);
+}
+
+/* 勾中的段给一条主色边：段头的勾很小，"哪几段会暂存"要一眼扫得出来 */
+.hunk.picked {
+  border-color: var(--accent);
 }
 
 .hunk-head {
