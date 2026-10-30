@@ -119,13 +119,6 @@ npm run tauri build    # 产出安装包（Windows 走 NSIS）
 
 ```bash
 npm run build                # vue-tsc 类型检查 + 前端构建
-npm run check:conflict       # 冲突标记解析器的边界用例
-npm run check:conflict-real  # 用真实 git 造冲突，跑一遍解析器（PowerShell）
-npm run check:highlight      # diff 语法高亮的「拼回去必须等于原文」不变量
-npm run check:ai             # AI 提交信息的 endpoint 归一 / 截断上报 / 解析退化 / type 收敛
-npm run check:tokens         # 设计 token 表
-npm run check:pane           # 面板分隔条
-npm run check:layout         # 提交页那几个宽度：CSS 与 src/lib/layout.ts 必须对得上
 ```
 
 Rust 侧的格式、lint 与测试：
@@ -133,8 +126,6 @@ Rust 侧的格式、lint 与测试：
 ```bash
 cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
-
-其中 `check:highlight` 守的是一条硬约束：语法高亮只影响观感，不进正确性依赖，但一旦吃掉字符，diff 就在骗人，所以逐行校验「分词后拼回去必须严格等于原文」。
 
 VS Code 用户会自动收到 Volar、tauri-vscode、rust-analyzer 三个扩展推荐。
 

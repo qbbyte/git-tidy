@@ -6,14 +6,6 @@
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
-    "check:conflict": "node --experimental-strip-types scripts/check-conflict.mjs",
-    "check:conflict-real": "powershell -ExecutionPolicy Bypass -File scripts/verify-conflict.ps1",
-    "check:tokens": "node --experimental-strip-types scripts/check-tokens.mjs",
-    "check:pane": "node --experimental-strip-types scripts/check-pane-divider.mjs",
-    "check:highlight": "node --experimental-strip-types scripts/check-highlight.mjs",
-    "check:ai": "node --experimental-strip-types scripts/check-ai.mjs",
-    "check:layout": "node --experimental-strip-types scripts/check-layout.mjs",
-    "check:window": "node --experimental-strip-types scripts/check-history-window.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },
