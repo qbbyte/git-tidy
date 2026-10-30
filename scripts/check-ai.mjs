@@ -5,6 +5,7 @@
 // 所以这里逐条钉住四件事：endpoint 归一、截断必须如实上报、解析的退化策略、
 // type 收敛到白名单。全是纯函数，不碰网络也不碰 git。
 import {
+  GROUP_MAX_DIFF_CHARS,
   MAX_DIFF_CHARS,
   buildGroupPrompt,
   buildPrompt,
@@ -101,6 +102,17 @@ check("锁文件只留统计不给正文", shrunk.text.includes("LOCKLINE"), fal
 check("锁文件仍在清单里", shrunk.text.includes("b/package-lock.json"), true);
 check("普通文件正文保留", shrunk.text.includes("APPLINE"), true);
 check("折叠也算压缩过", shrunk.truncated, true);
+
+// 分组用更小的独立预算：分组靠完整文件清单，正文只是辅助
+const groupLong = shrinkDiff(big, GROUP_MAX_DIFF_CHARS);
+check("分组预算确实更小", GROUP_MAX_DIFF_CHARS < MAX_DIFF_CHARS, true);
+check("分组压缩后不超分组预算", groupLong.text.length <= GROUP_MAX_DIFF_CHARS, true);
+check(
+  "分组压缩后每个文件仍露头",
+  files.every((path) => groupLong.text.includes(`b/${path}`)),
+  true,
+);
+check("不传预算时仍用提交信息那份", long.text.length > GROUP_MAX_DIFF_CHARS, true);
 
 // ── 提示词：白名单必须进提示词；截断过必须在提示词里说明 ───────────────────
 const prompt = buildPrompt("diff --git a/x b/x", ["feat", "fix", "chore"]);
