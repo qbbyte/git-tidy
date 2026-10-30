@@ -6,7 +6,7 @@
  *   每行都跑一遍真正的 parser 会让展开大文件时卡一下，而收益只是颜色；
  * - 判不出来就当普通文本，颜色少几处不会有人在意，**但一个字都不能少**。
  *   唯一硬约束是 `tokens.map(t => t.text).join("") === line`——
- *   高亮器一旦吃掉字符，diff 就在骗人了。`scripts/check-highlight.mjs` 守着这一条。
+ *   高亮器一旦吃掉字符，diff 就在骗人了。
  *
  * 每种语言只认四类东西：注释、字符串、数字、关键字/字面量，外加"看起来像调用"和
  * "首字母大写"这两个启发（函数名与类型名）。启发判错就是颜色错，不会造成别的。
@@ -191,7 +191,7 @@ function scannerFor(lang: Lang): RegExp | null {
 
 /**
  * 把一行拆成若干 token。**`tokens.map(t => t.text).join("")` 必须等于入参**——
- * 这是这个模块唯一的硬约束，改动时先用 `scripts/check-highlight.mjs` 验一遍。
+ * 这是这个模块唯一的硬约束，改动时务必逐行核对拼回去是否与原文一致。
  */
 export function highlight(line: string, lang: Lang): Token[] {
   const scanner = scannerFor(lang);

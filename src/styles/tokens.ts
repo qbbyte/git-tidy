@@ -196,8 +196,6 @@ export const darkTokens: Partial<Record<TokenName, string>> = {
  *
  * 数字前也要补横线：`text1` 直接转出来是 `text1`，而样式里写的是 `--text-1`——
  * 差一个横线那个颜色就静默失效（不报错，只是不生效）。
- *
- * `scripts/check-tokens.mjs` 导入的是这一个函数，两边不可能算出两个名字。
  */
 export function toKebab(name: string): string {
   return name
