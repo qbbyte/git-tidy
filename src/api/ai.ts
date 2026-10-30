@@ -32,11 +32,28 @@ export type {
  * 在设置页与 README 里都写明了。
  */
 
-/** 单条提交信息的超时。取 60 秒：本地小模型慢，但让用户对着表单干等更久没有意义。 */
+/**
+ * 单条提交信息的空闲超时。流式响应里 **60 秒没有收到任何新数据** 才判定失败：
+ * 本地小模型慢，但持续在吐字就不该被杀掉。
+ */
 const REQUEST_TIMEOUT_MS = 60_000;
 
-/** 分组要看整份改动，输出也长一些，给它更宽的预算。 */
+/** 分组要看整份改动，输出也长一些，给更宽的空闲预算。 */
 const GROUP_TIMEOUT_MS = 90_000;
+
+/**
+ * 服务端明确不接受 `enable_thinking` 时用它跳出，由 `chat` 去掉这个参数重试一次。
+ * 不并进普通错误：只有"参数不认识"才值得退化，限流 / 鉴权重试只会把真正的原因盖住。
+ */
+class UnknownParameter extends Error {}
+
+/** 400 响应里同时出现参数名与"不认识"之类的措辞，才认作该参数不被支持 */
+const REJECTED_WORD =
+  "unknown|unrecogni\\w*|unsupported|unexpected|invalid|not supported|不支持|未知|无效";
+const PARAM_REJECTED = new RegExp(
+  `enable_thinking[^。.]{0,60}(?:${REJECTED_WORD})|(?:${REJECTED_WORD})[^。.]{0,60}enable_thinking`,
+  "i",
+);
 
 /**
  * 真正发请求的唯一出口。校验、取 key、超时、错误脱敏都在这里，
@@ -58,52 +75,173 @@ async function chat(
   const invalid = validateConfig({ ...config, apiKey });
   if (invalid) throw new Error(invalid);
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const payload = {
+    model: config.model.trim(),
+    temperature,
+    messages: [{ role: "user", content: prompt }],
+    stream: true,
+  };
 
-  let response: Response;
+  // 关闭思考模式：百炼等混合思考模型（deepseek-v4 系列、qwen3 系列）默认先吐一大段
+  // 思维链，长 diff 下光思考就能吃掉几十秒，把"写一条提交信息"这种格式化任务的等待
+  // 拖到超时。这是百炼的扩展参数；不认它的服务会在 400 里点名，那时去掉再发一次。
   try {
-    response = await fetch(normalizeEndpoint(config.endpoint), {
-      method: "POST",
-      signal: controller.signal,
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: config.model.trim(),
-        temperature,
-        messages: [{ role: "user", content: prompt }],
-      }),
-    });
+    return await post(config, apiKey, { ...payload, enable_thinking: false }, timeoutMs);
   } catch (err) {
+    if (!(err instanceof UnknownParameter)) throw err;
+    return await post(config, apiKey, payload, timeoutMs);
+  }
+}
+
+/**
+ * 发一次请求并读完响应。
+ *
+ * 优先按 SSE 流读：只有服务端回 `text/event-stream` 才走流式，否则按普通 JSON 处理
+ * （有的网关忽略 `stream: true`）。流式下每收到一块数据就重置空闲计时，总时长不设死。
+ */
+async function post(
+  config: AiConfig,
+  apiKey: string,
+  body: Record<string, unknown>,
+  timeoutMs: number,
+): Promise<string> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const restart = () => {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(), timeoutMs);
+  };
+  restart();
+
+  const failure = (err: unknown) => {
     if (err instanceof DOMException && err.name === "AbortError") {
-      throw new Error(`AI 请求超时（${timeoutMs / 1000} 秒未返回）`);
+      return new Error(`AI 请求超时（${timeoutMs / 1000} 秒没有收到新数据）`);
     }
     const reason = err instanceof Error ? err.message : String(err);
-    throw new Error(`调用 AI 失败：${redactKey(reason, { ...config, apiKey })}`);
+    return new Error(`调用 AI 失败：${redactKey(reason, { ...config, apiKey })}`);
+  };
+
+  try {
+    let response: Response;
+    try {
+      response = await fetch(normalizeEndpoint(config.endpoint), {
+        method: "POST",
+        signal: controller.signal,
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(body),
+      });
+    } catch (err) {
+      throw failure(err);
+    }
+
+    if (!response.ok) {
+      // 错误响应体多半很小，读完整再脱敏：网关经常把请求头（含 key）原样回显
+      const detail = await response.text().catch(() => "");
+      const redacted = redactKey(detail, { ...config, apiKey }).slice(0, 200);
+      if (response.status === 400 && PARAM_REJECTED.test(detail)) {
+        throw new UnknownParameter(redacted);
+      }
+      throw new Error(`AI 返回 ${response.status}：${redacted}`);
+    }
+
+    const streamed =
+      !!response.body && (response.headers.get("content-type") ?? "").includes("text/event-stream");
+    let content: string;
+    try {
+      if (streamed) {
+        content = await readEventStream(response, restart);
+      } else {
+        content = contentOf(await response.json().catch(() => null));
+      }
+    } catch (err) {
+      throw failure(err);
+    }
+
+    // content 在 OpenAI 规范里是 string，但 tool-call 类响应里会是数组（甚至对象）；
+    // 不判类型直接 .trim() 会抛 "content.trim is not a function"，盖掉下面的友好文案。
+    if (!content) {
+      throw new Error("AI 返回为空，或响应不是 OpenAI 兼容格式，请检查 Base URL 与模型名");
+    }
+    return content;
   } finally {
-    clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
   }
+}
 
-  if (!response.ok) {
-    const detail = await response.text().catch(() => "");
-    throw new Error(
-      `AI 返回 ${response.status}：${redactKey(detail, { ...config, apiKey }).slice(0, 200)}`,
-    );
-  }
+/** 非流式响应取第一段 content；类型不对就当空，交给上面统一报"返回为空"。 */
+function contentOf(data: unknown): string {
+  const choices = (data as { choices?: { message?: { content?: unknown } }[] } | null)?.choices;
+  const raw = choices?.[0]?.message?.content;
+  return typeof raw === "string" ? raw.trim() : "";
+}
 
-  const data = (await response.json().catch(() => null)) as {
-    choices?: { message?: { content?: unknown } }[];
-  } | null;
-  // content 在 OpenAI 规范里是 string，但 tool-call 类响应里会是数组（甚至对象）；
-  // 不判类型直接 .trim() 会抛 "content.trim is not a function"，盖掉下面的友好文案。
-  const rawContent = data?.choices?.[0]?.message?.content;
-  const content = typeof rawContent === "string" ? rawContent.trim() : "";
-  if (!content) {
-    throw new Error("AI 返回为空，或响应不是 OpenAI 兼容格式，请检查 Base URL 与模型名");
+/** SSE 的结束标记，用来和"这一段没有正文"（空串）区分开 */
+const DONE = Symbol("done");
+
+/**
+ * 读 SSE 流，按 `delta.content` 拼出最终文本。
+ *
+ * 每收到一块数据就重置空闲计时（`restart`）：首包晚到没关系，只要还在吐字就不该
+ * abort。`reasoning_content`（思考过程）与心跳注释一律忽略——提交信息只要最终答案。
+ */
+async function readEventStream(response: Response, restart: () => void): Promise<string> {
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let content = "";
+  let finished = false;
+  try {
+    while (!finished) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      restart();
+      buffer += decoder.decode(value, { stream: true });
+      // 事件之间以空行分隔；一个事件可能横跨多个数据块，所以按空行切而不是按行切
+      const events = buffer.split(/\r?\n\r?\n/);
+      buffer = events.pop() ?? "";
+      for (const event of events) {
+        const piece = readEvent(event);
+        if (piece === DONE) {
+          finished = true;
+          break;
+        }
+        content += piece;
+      }
+    }
+    // 最后一个事件后面可能没有空行
+    if (!finished && buffer.trim()) {
+      const piece = readEvent(buffer);
+      if (piece !== DONE) content += piece;
+    }
+  } finally {
+    // 提前遇到 [DONE] 时 cancel 掉连接；已经读完则是个空操作
+    await reader.cancel().catch(() => undefined);
   }
-  return content;
+  return content.trim();
+}
+
+/** 解析一个 SSE 事件里的所有 `data:` 行，返回增量正文 / DONE / 空串。 */
+function readEvent(event: string): string | typeof DONE {
+  let text = "";
+  for (const line of event.split(/\r?\n/)) {
+    if (!line.startsWith("data:")) continue; // 注释(:)、event:、id: 都不关心
+    const data = line.slice(5).trim();
+    if (!data) continue;
+    if (data === "[DONE]") return DONE;
+    try {
+      const payload = JSON.parse(data) as {
+        choices?: { delta?: { content?: unknown } }[];
+      };
+      const delta = payload.choices?.[0]?.delta?.content;
+      if (typeof delta === "string") text += delta;
+    } catch {
+      // 半截 JSON / 网关自定义心跳：跳过这一行，别让一行坏数据打断整段流
+    }
+  }
+  return text;
 }
 
 /** 单条提交信息：带上 diff 与 type 白名单，返回可直接填进表单的一组字段。 */

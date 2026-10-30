@@ -75,6 +75,15 @@ export function redactKey(text: string, config: AiConfig): string {
 export const MAX_DIFF_CHARS = 12000;
 
 /**
+ * 拆分分组的单独预算，比单条提交信息小一半。
+ *
+ * 分组要回答的是"哪些文件属于同一个功能点"，依据是完整文件清单 + 每个文件改了多少；
+ * diff 正文只是辅助。提示词短一半，模型吐得更快（长提交很容易撞上超时），
+ * 也不会把真正想看的那点正文挤掉——文件清单本来就不参与压缩，覆盖范围不受影响。
+ */
+export const GROUP_MAX_DIFF_CHARS = 6000;
+
+/**
  * 这一类文件的逐行内容对"写提交信息"没有价值，只会把额度吃光：
  * 锁文件是包管理器算出来的，产物是编译器吐出来的。它们仍然要出现在提示词里
  * （否则模型不知道这次还改了依赖），但只给文件名 + 增删统计。
@@ -186,6 +195,8 @@ function fairShare(demand: number[], room: number): number[] {
 /**
  * 压缩送进模型的 diff：给每个文件留头 + 统计，正文按额度公平分配。
  *
+ * `budget` 默认是 `MAX_DIFF_CHARS`；拆分分组会传更小的 `GROUP_MAX_DIFF_CHARS`。
+ *
  * 旧的写法是 `diff.slice(0, MAX_DIFF_CHARS)`——一刀切在第 N 个字符上，切点之后的文件
  * 连名字都进不了提示词，模型于是对着一小半改动写说明（实测一次 6 文件的提交里，
  * 后 4 个文件全部消失）。现在的顺序是：
@@ -197,15 +208,15 @@ function fairShare(demand: number[], room: number): number[] {
  *
  * 任何一步动了内容，`truncated` 都为 true——界面据此提示用户，不静默。
  */
-export function shrinkDiff(diff: string): ShrunkDiff {
-  if (diff.length <= MAX_DIFF_CHARS) {
+export function shrinkDiff(diff: string, budget: number = MAX_DIFF_CHARS): ShrunkDiff {
+  if (diff.length <= budget) {
     return { text: diff, truncated: false, clippedFiles: 0, foldedFiles: 0, skippedFiles: 0 };
   }
 
   const chunks = splitDiff(diff);
   if (chunks.length === 0) {
     return {
-      text: diff.slice(0, MAX_DIFF_CHARS),
+      text: diff.slice(0, budget),
       truncated: true,
       clippedFiles: 0,
       foldedFiles: 0,
@@ -223,7 +234,7 @@ export function shrinkDiff(diff: string): ShrunkDiff {
       sum + chunk.head.length + summaryLine(stats[index], chunk.noise, !chunk.noise).length + 3,
     0,
   );
-  const grants = fairShare(demand, Math.max(0, MAX_DIFF_CHARS - fixedCost));
+  const grants = fairShare(demand, Math.max(0, budget - fixedCost));
 
   const parts: string[] = [];
   let used = 0;
@@ -244,7 +255,7 @@ export function shrinkDiff(diff: string): ShrunkDiff {
 
     // 固定开销已经算进预算，正常路径不会走到下面这两个分支：只有病态输入才会——
     // 整片当成一个文件（没有 `diff --git` 段头）、或者文件多到光文件头就超预算。
-    const room = MAX_DIFF_CHARS - used - 1;
+    const room = budget - used - 1;
     if (room <= 0) {
       skippedFiles += 1;
       continue;
@@ -356,6 +367,9 @@ function describeFile(file: GroupPromptFile): string {
  * 文件清单先于 diff 给出，且是**完整**的：diff 再压缩也不能丢覆盖范围，
  * 否则模型会把没看见的文件当成不存在，分组必然漏文件。清单里也写明每个文件的状态，
  * 未跟踪文件即使正文被省略，模型仍知道它是个新文件。
+ *
+ * diff 正文只给 `GROUP_MAX_DIFF_CHARS`：分组靠清单与统计，正文是把它们归类得更准的
+ * 辅助材料；预算越小，模型返回越快，撞上超时的机会越少。
  */
 export function buildGroupPrompt(
   files: GroupPromptFile[],
@@ -365,7 +379,7 @@ export function buildGroupPrompt(
 ): string {
   const allowed =
     allowedTypes.length > 0 ? allowedTypes.join("、") : "（本仓库未限制，按惯例选）";
-  const { text, truncated } = shrinkDiff(diff);
+  const { text, truncated } = shrinkDiff(diff, GROUP_MAX_DIFF_CHARS);
   const fileLines = files.map((file) => `- ${file.path}（${describeFile(file)}）`);
   return [
     "你是一个 Git 提交拆分助手。下面是一次改动里的全部文件，以及这些改动的 diff。",
