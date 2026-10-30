@@ -58,6 +58,9 @@ import MinusIcon from "@vicons/tabler/es/Minus";
 import MaxIcon from "@vicons/tabler/es/ArrowsDiagonal";
 import RestoreIcon from "@vicons/tabler/es/ArrowsDiagonal2";
 import CloseWinIcon from "@vicons/tabler/es/X";
+import SearchIcon from "@vicons/tabler/es/Search";
+import ReflogIcon from "@vicons/tabler/es/ArrowBackUp";
+import SubmoduleIcon from "@vicons/tabler/es/Package";
 const route = useRoute();
 const router = useRouter();
 const repos = useReposStore();
@@ -154,6 +157,9 @@ const activeTab = computed(() => {
   if (route.name === "report") return "report";
   if (route.name === "changelog") return "changelog";
   if (route.name === "branches") return "branches";
+  if (route.name === "grep") return "grep";
+  if (route.name === "reflog") return "reflog";
+  if (route.name === "submodules") return "submodules";
   return "history";
 });
 const commitTabEnabled = computed(() => repos.canCommit);
@@ -209,7 +215,7 @@ const shortcutContext: ShortcutContext = {
 };
 
 const TAB_ROUTE: Record<string, string> = {
-  历史: "history", 文件: "files", 提交: "commit", 报告: "report", CHANGELOG: "changelog", 分支: "branches",
+  历史: "history", 文件: "files", 提交: "commit", 报告: "report", CHANGELOG: "changelog", 分支: "branches", 搜索: "grep", 撤销: "reflog", 子模块: "submodules",
 };
 
 function onKeyDown(event: KeyboardEvent) {
@@ -376,6 +382,33 @@ onErrorCaptured((err: unknown, _instance: ComponentPublicInstance | null, info: 
               >
                 <n-icon :component="BranchNavIcon" size="16" />
                 <span>分支</span>
+              </button>
+              <button
+                class="nav-item"
+                :class="{ active: activeTab === 'grep' }"
+                :aria-current="activeTab === 'grep' ? 'page' : undefined"
+                @click="go('grep')"
+              >
+                <n-icon :component="SearchIcon" size="16" />
+                <span>搜索</span>
+              </button>
+              <button
+                class="nav-item"
+                :class="{ active: activeTab === 'reflog' }"
+                :aria-current="activeTab === 'reflog' ? 'page' : undefined"
+                @click="go('reflog')"
+              >
+                <n-icon :component="ReflogIcon" size="16" />
+                <span>撤销</span>
+              </button>
+              <button
+                class="nav-item"
+                :class="{ active: activeTab === 'submodules' }"
+                :aria-current="activeTab === 'submodules' ? 'page' : undefined"
+                @click="go('submodules')"
+              >
+                <n-icon :component="SubmoduleIcon" size="16" />
+                <span>子模块</span>
               </button>
             </nav>
 

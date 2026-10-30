@@ -23,7 +23,7 @@ import {
 } from "@/api/split";
 import type { WorkingFile } from "@/api/status";
 import { requestCommitGroups, type GeneratedGroup } from "@/api/ai";
-import { shrinkDiff, type ShrunkDiff } from "@/lib/ai";
+import { GROUP_MAX_DIFF_CHARS, shrinkDiff, type ShrunkDiff } from "@/lib/ai";
 import { usePrefsStore } from "@/stores/prefs";
 
 /**
@@ -78,8 +78,9 @@ let nextKey = 1;
 let checkTimer: ReturnType<typeof setTimeout> | undefined;
 let checkSeq = 0;
 /**
- * 每次重新加载自增。AI 分组最长要等 90 秒，期间用户可能关掉再打开、或切到别的仓库：
- * 在途请求回来时必须能认出自己已经过期，否则旧仓库的分组会盖在新界面上。
+ * 每次重新加载自增。AI 分组最长要等 90 秒（且是"多久没有新数据"而不是总时长），
+ * 期间用户可能关掉再打开、或切到别的仓库：在途请求回来时必须能认出自己已经过期，
+ * 否则旧仓库的分组会盖在新界面上。
  */
 let session = 0;
 
@@ -267,7 +268,7 @@ async function generate(loaded: SplitContext, seq: number) {
   unknownFromAi.value = [];
   duplicateFromAi.value = [];
   try {
-    shrink.value = shrinkDiff(loaded.diff);
+    shrink.value = shrinkDiff(loaded.diff, GROUP_MAX_DIFF_CHARS);
     const files = loaded.files.map((file) => ({
       path: file.path,
       indexStatus: file.indexStatus,
