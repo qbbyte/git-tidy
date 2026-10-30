@@ -320,9 +320,12 @@ onErrorCaptured((err: unknown, _instance: ComponentPublicInstance | null, info: 
         </div>
         <div class="app" v-else>
           <!-- 全宽顶栏：品牌 + 导航页签 + 仓库上下文 + 引用按钮 -->
-          <header class="toolbar" data-tauri-drag-region>
+          <!-- deep：顶栏几乎被子元素铺满，裸属性只认顶栏自身那几个像素；deep 让任意非可点击
+               子元素（空白区、文字、图标）都能起拖。按钮/输入框仍由 Tauri 的规则自动阻断。 -->
+          <header class="toolbar" data-tauri-drag-region="deep">
             <!-- 品牌 -->
-            <div class="brand">
+            <!-- 这里的文字有"点击关闭当前仓库"，而 span 不算可点击元素，必须显式禁用拖拽 -->
+            <div class="brand" data-tauri-drag-region="false">
               <span class="brand-name" :title="inSettings ? undefined : '点击关闭当前仓库'" @click="onBrandClick">Git Tidy</span>
             </div>
 
