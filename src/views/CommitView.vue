@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { NButton, NCheckbox, NEmpty, NTag } from "naive-ui";
+import { NButton, NCheckbox, NEmpty, NIcon, NTag } from "naive-ui";
 import CommitForm from "@/components/CommitForm.vue";
 import FilePreview from "@/components/FilePreview.vue";
 import PartialStage from "@/components/PartialStage.vue";
@@ -8,11 +8,14 @@ import SyncPanel from "@/components/SyncPanel.vue";
 import { usePaneDivider } from "@/composables/usePaneDivider";
 import { COMMIT_LAYOUT } from "@/lib/layout";
 import { isTypingTarget } from "@/shortcuts";
+import { provideShell } from "@/shell";
 import { usePreviewStore, type PreviewSide } from "@/stores/preview";
 import { useReposStore } from "@/stores/repos";
 import { useVirtualList } from "@/composables/useVirtualList";
 import { useWriteStore } from "@/stores/write";
 import type { WorkingFile } from "@/api/status";
+
+import RefreshIcon from "@vicons/tabler/es/Refresh";
 
 /**
  * 提交页（§7.8）：左栏两列勾选——已暂存 / 变更，中间画选中文件的差异，右边规范表单。
@@ -340,14 +343,30 @@ watch(repoId, () => {
  * 预览状态活在 store 里，不会随组件卸载消失；而这一页的 watch 只在工作区状态变化时
  * 才跑，重新进来时它并没有变过。
  */
+/** F5 在这一页的落点：和刷新图标同一个动作（见 refreshWorktree） */
+let releaseRefresh: (() => void) | undefined;
+
 onMounted(() => {
   window.addEventListener("keydown", onKeyDown);
   // 只对账、不代选：预览是用户点出来的，没点过就保持中间栏收起（见 previewVisible）
   const id = repoId.value;
   if (id !== null) preview.sync(id, repos.workingFiles);
+  releaseRefresh = provideShell("refresh", refreshWorktree);
 });
 
-onBeforeUnmount(() => window.removeEventListener("keydown", onKeyDown));
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", onKeyDown);
+  releaseRefresh?.();
+});
+
+/**
+ * 重读工作区。清单不会自动感知外部改动（编辑器里改了文件、终端里做了 git 操作），
+ * 这条是唯一的手动对账入口——走 `refreshAll` 而不是只刷文件列表：外部若做过提交
+ * 或切分支，refs 与 ahead/behind 也一起对齐，和提交完成后的刷新同一语义。
+ */
+function refreshWorktree() {
+  if (repoId.value !== null) void repos.refreshAll();
+}
 </script>
 
 <template>
@@ -433,15 +452,30 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeyDown));
     <section class="list-card fill" :class="{ 'is-empty': !changed.length }">
       <header class="list-head">
         <span>变更（{{ changed.length }}）</span>
-        <n-button
-          v-if="changed.length"
-          size="small"
-          quaternary
-          :disabled="busy"
-          @click="stageAll"
-        >
-          全部暂存
-        </n-button>
+        <span class="head-ops">
+          <n-button
+            v-if="changed.length"
+            size="small"
+            quaternary
+            :disabled="busy"
+            @click="stageAll"
+          >
+            全部暂存
+          </n-button>
+          <!-- 刷新作用于两份清单与整个页面状态，挂在主清单（变更）的头部；
+               走 circle 图标钮：和文字操作按钮并排时不抢位置 -->
+          <n-button
+            size="tiny"
+            quaternary
+            circle
+            :loading="repos.loading"
+            title="重读工作区（F5）"
+            aria-label="重读工作区"
+            @click="refreshWorktree"
+          >
+            <template #icon><n-icon :component="RefreshIcon" /></template>
+          </n-button>
+        </span>
       </header>
       <div
         ref="changedList"
@@ -593,6 +627,12 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeyDown));
   font-size: 12px;
   font-weight: 600;
   color: var(--text-3);
+}
+
+.head-ops {
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 
 /* 滚动区：壳（边框/底色/圆角）都在卡片上，这里只管滚与行距 */

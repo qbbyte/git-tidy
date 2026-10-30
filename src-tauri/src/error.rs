@@ -14,6 +14,9 @@ pub enum GitError {
     /// 粘贴进来的仓库地址不被接受。git 能把 `ext::`、`fd::` 这类形态当命令执行，
     /// 而地址是从界面传进来的，所以不合规的一律拒绝、绝不传给 git。
     BadRepoUrl,
+    /// 前端传来的参数不合法（空搜索内容、未知枚举值等）。这类错误不碰仓库，
+    /// 只说明入参哪里不对，让用户改输入而非仓库状态。
+    InvalidArgument { detail: String },
     /// git 以非零退出，且该退出码在本上下文里没有更具体的含义
     GitFailed { stderr: String },
     /// 提交信息不符合本仓库规范。需求 7.5 要求拦截在 Rust 侧兜底，
@@ -92,6 +95,7 @@ impl GitError {
             Self::RepoNotFound => "repo_not_found",
             Self::ReadOnlyRepo => "read_only_repo",
             Self::BadRepoUrl => "bad_repo_url",
+            Self::InvalidArgument { .. } => "invalid_argument",
             Self::GitFailed { .. } => "git_failed",
             Self::NotConformant { .. } => "message_not_conformant",
             Self::GroupNotConformant { .. } => "group_message_not_conformant",
@@ -124,6 +128,7 @@ impl GitError {
                 "仓库地址无法识别。支持 https:// 、http:// 、git:// 、ssh:// 或 git@host:org/repo.git"
                     .into()
             }
+            Self::InvalidArgument { detail } => format!("参数不合法：{detail}"),
             Self::GitFailed { stderr } => {
                 let first_line = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
                 if first_line.is_empty() {
@@ -226,6 +231,7 @@ impl GitError {
             Self::PatchApplyFailed { detail } => Some(detail.clone()),
             Self::Diverged { detail } => Some(detail.clone()),
             Self::Internal(msg) => Some(msg.clone()),
+            Self::InvalidArgument { detail } => Some(detail.clone()),
             _ => None,
         }
     }
