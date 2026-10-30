@@ -19,6 +19,9 @@ export const router = createRouter({
     { path: "/report", name: "report", component: () => import("@/views/ReportView.vue") },
     { path: "/changelog", name: "changelog", component: () => import("@/views/ChangelogView.vue") },
     { path: "/branches", name: "branches", component: () => import("@/views/BranchesView.vue") },
+    { path: "/grep", name: "grep", component: () => import("@/views/GrepView.vue") },
+    { path: "/reflog", name: "reflog", component: () => import("@/views/ReflogView.vue") },
+    { path: "/submodules", name: "submodules", component: () => import("@/views/SubmoduleView.vue") },
     { path: "/settings", name: "settings", component: () => import("@/views/SettingsView.vue") },
   ],
 });

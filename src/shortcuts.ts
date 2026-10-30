@@ -91,6 +91,9 @@ export const TAB_SHORTCUTS: { key: string; label: string }[] = [
   { key: "3", label: "提交" },
   { key: "4", label: "报告" },
   { key: "5", label: "CHANGELOG" },
+  { key: "6", label: "搜索" },
+  { key: "7", label: "撤销" },
+  { key: "8", label: "子模块" },
 ];
 
 /** `Ctrl+Shift+P` → 比较用的形状。小写化，避免写两遍 Shift。 */
