@@ -5,14 +5,15 @@ import {
   NAutoComplete,
   NButton,
   NCard,
+  NIcon,
   NInput,
   NModal,
-  NResult,
   NSelect,
   NSpace,
   NSpin,
   NTag,
 } from "naive-ui";
+import CircleCheckIcon from "@vicons/tabler/es/CircleCheck";
 import { wrapError, type GitTidyError } from "@/api/client";
 import { messageCheck, type Draft, type Spec, type Violation } from "@/api/spec";
 import {
@@ -428,7 +429,7 @@ watch(groups, scheduleChecks, { deep: true });
     :show="show"
     preset="card"
     title="AI 拆分提交"
-    class="split-modal"
+    :class="success ? 'split-modal split-modal--done' : 'split-modal'"
     :bordered="false"
     :mask-closable="false"
     :close-on-esc="false"
@@ -436,32 +437,30 @@ watch(groups, scheduleChecks, { deep: true });
   >
     <n-spin :show="loading || aiLoading">
       <div class="split-body">
-        <n-result
-          v-if="success"
-          status="success"
-          title="已按分组提交"
-          :description="`共创建 ${success.commits.length} 条提交`"
-        >
-          <template #footer>
-            <n-space vertical size="small" style="width: 100%">
-              <div v-for="commit in success.commits" :key="commit.id" class="commit-row">
-                <code>{{ commit.id.slice(0, 8) }}</code>
-                <span>{{ commit.subject }}</span>
-              </div>
-              <n-alert type="info" :bordered="false">
-                <template v-if="success.headBefore">
-                  整批提交已记入操作日志；还原点 {{ success.backupRef }} 指向提交前的位置。
-                </template>
-                <template v-else>
-                  这是仓库的第一批提交。提交前没有 HEAD，历史无法软回退，操作日志里记有本次拆分。
-                </template>
-              </n-alert>
-              <n-space justify="end">
-                <n-button type="primary" @click="close">完成</n-button>
-              </n-space>
-            </n-space>
-          </template>
-        </n-result>
+        <div v-if="success" class="done">
+          <div class="done-head">
+            <n-icon :component="CircleCheckIcon" size="18" class="done-check" />
+            <span class="done-title">已按分组提交 {{ success.commits.length }} 条</span>
+          </div>
+
+          <div v-for="commit in success.commits" :key="commit.id" class="commit-row">
+            <code>{{ commit.id.slice(0, 8) }}</code>
+            <span :title="commit.subject">{{ commit.subject }}</span>
+          </div>
+
+          <div class="done-note">
+            <template v-if="success.headBefore">
+              整批提交已记入操作日志；还原点 <code>{{ success.backupRef }}</code> 指向提交前的位置。
+            </template>
+            <template v-else>
+              这是仓库的第一批提交。提交前没有 HEAD，历史无法软回退，操作日志里记有本次拆分。
+            </template>
+          </div>
+
+          <n-space justify="end">
+            <n-button type="primary" size="small" @click="close">完成</n-button>
+          </n-space>
+        </div>
 
         <n-space v-else vertical size="medium">
           <n-alert v-if="locked" type="warning" :bordered="false">
@@ -708,11 +707,54 @@ watch(groups, scheduleChecks, { deep: true });
   word-break: break-all;
 }
 
+/* 成功态：一行结论 + 每条提交一行 + 灰字还原点，不再用大图标居中那套 */
+.done {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.done-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.done-check {
+  color: var(--ok-text);
+}
+
+.done-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
 .commit-row {
   display: flex;
   align-items: center;
   gap: 10px;
   font-size: 13px;
+  min-width: 0;
+}
+
+.commit-row code {
+  flex: none;
+}
+
+/* 标题不折行：长描述省略号收尾，完整内容在 title 里 */
+.commit-row span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.done-note {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-3);
 }
 
 .raw-output {
@@ -727,5 +769,10 @@ watch(groups, scheduleChecks, { deep: true });
 .n-card.split-modal {
   width: 880px;
   max-width: 94vw;
+}
+
+/* 成功态只有一列短行，880 的编辑宽度会让它看起来像坏了的对话框 */
+.n-card.split-modal--done {
+  width: 520px;
 }
 </style>
