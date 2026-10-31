@@ -18,7 +18,7 @@ use crate::error::GitError;
 pub struct Preferences {
     /// 拉取策略。快进优先是这里的默认：合不进去就停住让人决定（需求 6.14）
     pub pull_strategy: PullStrategy,
-    /// 主题模式：跟随系统 / 月之亮面 / 月之暗面
+    /// 主题模式：跟随系统 / 月之亮面 / 月之暗面 / 羊皮纸
     pub theme: ThemeMode,
     /// Git Flow 的命名前缀（需求 7.16）：可改，不用就改空串
     pub flow_prefixes: FlowPrefixes,
@@ -377,9 +377,30 @@ mod tests {
         let (dir, prefs) = store();
         assert_eq!(prefs.path(), dir.path().join("preferences.json"));
     }
+
+    /// 主题的线格式名字钉死在这里：改了名，老设置文件里那一档就解析不回来了
+    #[test]
+    fn theme_modes_keep_their_wire_names() {
+        for (variant, name) in [
+            (ThemeMode::System, "system"),
+            (ThemeMode::Light, "light"),
+            (ThemeMode::Dark, "dark"),
+            (ThemeMode::Sepia, "sepia"),
+        ] {
+            assert_eq!(serde_json::to_string(&variant).expect("encode"), format!("\"{name}\""));
+            assert_eq!(
+                serde_json::from_str::<ThemeMode>(&format!("\"{name}\"")).expect("decode"),
+                variant
+            );
+        }
+    }
 }
 
-/// 主题模式。默认跟随系统——三个值就够了，不需要更多档位。
+/// 主题模式。默认跟随系统。
+///
+/// `Sepia` 是第四个档位「羊皮纸」——暖黄的纸面色，前端在 `styles/tokens.ts` 里铺。
+/// 它和 `Light` 都走 Naive UI 的浅色 theme，区别只在 CSS 变量那层，所以这里必须是个
+/// 独立的值：解析成 palette 的逻辑在前端，Rust 只管把它原样存回去。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
@@ -387,4 +408,5 @@ pub enum ThemeMode {
     System,
     Light,
     Dark,
+    Sepia,
 }

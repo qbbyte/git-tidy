@@ -28,7 +28,7 @@ import { useReposStore } from "@/stores/repos";
 import { useWriteStore } from "@/stores/write";
 import { usePrefsStore as usePrefs } from "@/stores/prefs";
 import { INTERRUPT_LABEL, type Interrupt } from "@/api/refs";
-import { FONT_UI, RADIUS_CONTROL, tokens } from "@/styles/tokens";
+import { FONT_UI, RADIUS_CONTROL, paletteValues } from "@/styles/tokens";
 import { useTheme, THEME_LABELS } from "@/composables/useTheme";
 import type { ThemeMode } from "@/api/prefs";
 import type { DropdownOption } from "naive-ui";
@@ -56,6 +56,7 @@ import BranchNavIcon from "@vicons/tabler/es/GitBranch";
 import SunIcon from "@vicons/tabler/es/Sun";
 import MoonIcon from "@vicons/tabler/es/Moon";
 import DesktopIcon from "@vicons/tabler/es/DeviceDesktop";
+import BookIcon from "@vicons/tabler/es/Book";
 import MinusIcon from "@vicons/tabler/es/Minus";
 import MaxIcon from "@vicons/tabler/es/ArrowsDiagonal";
 import RestoreIcon from "@vicons/tabler/es/ArrowsDiagonal2";
@@ -103,14 +104,21 @@ function onBrandClick() {
 
 /** 主题模式：跟随 prefs 持久化，传给 useTheme 做解析 */
 const themeMode = ref<ThemeMode>("system");
-const { isDark, init: initTheme } = useTheme(themeMode);
+const { isDark, palette, init: initTheme } = useTheme(themeMode);
 
-/** 主题切换菜单选项 */
-const themeOptions: DropdownOption[] = [
-  { label: THEME_LABELS.system, key: "system" },
-  { label: THEME_LABELS.light, key: "light" },
-  { label: THEME_LABELS.dark, key: "dark" },
-];
+/** 主题切换菜单选项。顺序跟 THEME_LABELS 的键一致，加档位只改 useTheme 那一处 */
+const themeOptions: DropdownOption[] = (Object.keys(THEME_LABELS) as ThemeMode[]).map((mode) => ({
+  label: THEME_LABELS[mode],
+  key: mode,
+}));
+
+/** 顶栏那颗图标跟着档位走：羊皮纸用一本摊开的书 */
+const THEME_ICONS: Record<ThemeMode, Component> = {
+  system: DesktopIcon,
+  light: SunIcon,
+  dark: MoonIcon,
+  sepia: BookIcon,
+};
 
 function onThemeSelect(key: string) {
   themeMode.value = key as ThemeMode;
@@ -123,22 +131,46 @@ const themeLabel = computed(() => {
   return labels[themeMode.value];
 });
 
+/**
+ * Naive UI 的配色。组件库不读我们的 CSS 变量，所以强调色和（羊皮纸档的）一片底色
+ * 都得在这里显式给一遍，值从 `paletteValues()` 取——和 CSS 里那一份同一个出口。
+ */
 const themeOverrides = computed<GlobalThemeOverrides>(() => {
-  const base: GlobalThemeOverrides = {
-    common: {
-      primaryColor: tokens.accent,
-      primaryColorHover: tokens.accentHover,
-      primaryColorPressed: tokens.accentPressed,
-      fontFamily: FONT_UI,
-      borderRadius: RADIUS_CONTROL,
-    },
+  const p = paletteValues(palette.value);
+  const common: GlobalThemeOverrides["common"] = {
+    primaryColor: p.accent,
+    primaryColorHover: p.accentHover,
+    primaryColorPressed: p.accentPressed,
+    fontFamily: FONT_UI,
+    borderRadius: RADIUS_CONTROL,
   };
-  if (isDark.value) {
-    base.common!.primaryColor = "#3b8eff";
-    base.common!.primaryColorHover = "#5ba2ff";
-    base.common!.primaryColorPressed = "#2a7adf";
+  if (palette.value === "sepia") {
+    // 暗色有 naive 的 darkTheme 兜底，羊皮纸没有对应的那套内置 theme，
+    // 不给就会在纸色卡片里嵌一个纯白输入框、灰底 n-tag。
+    // 这些键都是 naive 亮色主题里偏冷灰的那批底色，逐个换成同一档的纸色。
+    Object.assign(common, {
+      bodyColor: p.surfaceApp,
+      cardColor: p.surface,
+      modalColor: p.surface,
+      popoverColor: p.surface,
+      tableColor: p.surface,
+      tableHeaderColor: p.surfaceSunken,
+      actionColor: p.surfaceSunken,
+      tabColor: p.surfaceSunken,
+      inputColor: p.surface,
+      inputColorDisabled: p.surfaceSunken,
+      codeColor: p.surfaceSunken,
+      hoverColor: p.surfaceHover,
+      pressedColor: p.surfaceSelected,
+      tagColor: p.badgeMoreBg,
+      borderColor: p.border,
+      dividerColor: p.borderSoft,
+      textColor1: p.text1,
+      textColor2: p.text2,
+      textColor3: p.text3,
+    });
   }
-  return base;
+  return { common };
 });
 
 const activeTheme = computed(() => (isDark.value ? naiveDarkTheme : null));
@@ -484,7 +516,7 @@ onErrorCaptured((err: unknown, _instance: ComponentPublicInstance | null, info: 
             <!-- 右侧动作：设置页自带主题控制，同步动作也与设置无关 -->
             <n-dropdown v-if="!inSettings" :options="themeOptions" trigger="click" @select="onThemeSelect">
               <button class="theme-btn" :title="'主题：' + themeLabel" aria-label="切换主题">
-                <n-icon :component="themeMode === 'system' ? DesktopIcon : themeMode === 'light' ? SunIcon : MoonIcon" size="16" />
+                <n-icon :component="THEME_ICONS[themeMode]" size="16" />
               </button>
             </n-dropdown>
             <SyncActions v-if="!inSettings" />

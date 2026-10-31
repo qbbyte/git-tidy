@@ -4,8 +4,8 @@ import type { AiConfig } from "@/lib/ai";
 /** 与 Rust 侧 store/prefs.rs 的 Preferences 一一对应（camelCase）。 */
 export type PullStrategy = "ff_only" | "rebase" | "merge";
 
-/** 主题模式：跟随系统 / 月之亮面 / 月之暗面 */
-export type ThemeMode = "system" | "light" | "dark";
+/** 主题模式：跟随系统 / 月之亮面 / 月之暗面 / 羊皮纸 */
+export type ThemeMode = "system" | "light" | "dark" | "sepia";
 
 export interface FlowPrefixes {
   feature: string;

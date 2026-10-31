@@ -55,7 +55,7 @@ const sections: Section[] = [
     label: "通用",
     icon: Settings,
     desc: "拉取、外观与提交列表的显示方式。这些偏好跟着这台机器走，不进仓库。",
-    keywords: ["主题", "深色", "浅色", "暗色", "外观", "拉取", "拉取策略", "快进", "rebase", "前缀", "git flow", "列", "引用标签", "作者", "时间", "提交号"],
+    keywords: ["主题", "深色", "浅色", "暗色", "羊皮纸", "护眼", "纸质", "黄色", "外观", "拉取", "拉取策略", "快进", "rebase", "前缀", "git flow", "列", "引用标签", "作者", "时间", "提交号"],
   },
   {
     key: "update",
@@ -157,7 +157,7 @@ const pullOptions = (Object.keys(PULL_STRATEGY_LABEL) as PullStrategy[]).map((va
   value,
 }));
 
-const themeOptions = (["system", "light", "dark"] as ThemeMode[]).map((value) => ({
+const themeOptions = (Object.keys(THEME_LABELS) as ThemeMode[]).map((value) => ({
   label: THEME_LABELS[value],
   value,
 }));
@@ -479,7 +479,7 @@ onBeforeUnmount(() => {
                 <div class="row-text">
                   <div class="row-label">主题</div>
                   <div class="row-desc">
-                    月之亮面是浅色主题，月之暗面是深色主题，跟随系统会自动切换。
+                    月之亮面是浅色主题，月之暗面是深色主题，羊皮纸是偏黄的纸色底（长时间看代码不那么刺眼），跟随系统会自动切换。
                   </div>
                 </div>
                 <div class="row-control">

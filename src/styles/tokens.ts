@@ -205,6 +205,93 @@ export function toKebab(name: string): string {
 }
 
 /**
+ * 羊皮纸档（书页黄）的 token 覆盖。
+ *
+ * 和暗色档一样，只列与亮色不同的值。这一档的三条约束是算出来的，不是凭感觉调的：
+ * - **看得出换了主题**：四层底对亮面档同色的 ΔE 是 9.4 / 12.7 / 13.3 / 17.5 / 27.4，
+ *   最小的一档（卡片）也在"并排一眼能分辨"之上。只把卡片调黄是看不出来的。
+ * - **正文与徽标过 WCAG AA**：纸色底比白底吃掉约半档对比度，所以文字与徽标文字整体压深一档
+ *   （text1 11.7、text2 5.8、强调 5.7、五支徽标 5.0~6.3）。
+ * - **选中行仍是最低那一档**：文件类型记号在 `--surface-selected` 上原本只剩 3.6~4.4，
+ *   所以这一档把 `file*` 十支按**同色相**只压暗（`deepen` 那种等比向黑走，不改色相与饱和度），
+ *   压完最差 4.60。色相不动是关键——记号靠色相认类型，改了色相就等于换了类型。
+ */
+export const sepiaTokens: Partial<Record<TokenName, string>> = {
+  surfaceApp: "#e9dcc2",
+  surface: "#faf3e3",
+  surfaceSunken: "#f1e7d2",
+  surfaceHover: "#f2e8d4",
+  surfaceSelected: "#ecdcbb",
+
+  border: "#d8caa9",
+  borderSoft: "#e6d9bd",
+  borderStrong: "#c3b183",
+
+  text1: "#3a3022",
+  text2: "#6b5d44",
+  text3: "#7f6e50",
+
+  accent: "#1a5fb4",
+  accentHover: "#0f4f9e",
+  accentPressed: "#0a4184",
+
+  outgoing: "#6b3fd0",
+
+  warnBg: "#f4e2b8",
+  warnText: "#6f4600",
+  errorBg: "#f4d9cf",
+  errorBorder: "#dba494",
+  errorText: "#a3362a",
+  okBg: "#d9e9c3",
+  okText: "#366319",
+
+  badgeBranchBg: "#d6e4ef",
+  badgeBranchText: "#0a5394",
+  badgeRemoteBg: "#e3d8bd",
+  badgeRemoteText: "#575039",
+  badgeTagBg: "#f0dca6",
+  badgeTagText: "#6f4600",
+  badgeHeadBg: "#e2d5ee",
+  badgeHeadText: "#5f2f9c",
+  badgeMoreBg: "#e3d8bd",
+  badgeMoreText: "#5f5842",
+
+  statusRenameBg: "#5f6cc9",
+
+  codeComment: "#6d6753",
+  codeString: "#08644a",
+  codeNumber: "#7d4a00",
+  codeKeyword: "#6b32a0",
+  codeFunction: "#15539e",
+  codeType: "#8f4500",
+
+  fileJs: "#7f5900",
+  fileTs: "#2961a5",
+  fileVue: "#276d4a",
+  fileShell: "#0e6b64",
+  fileMarkup: "#ab3458",
+  fileData: "#57616f",
+  fileDoc: "#5c634b",
+  fileImage: "#7537df",
+  // fileRust(#a0401c) 与 fileStyle(#a21caf) 在纸色选中底上本来就有 4.78 / 4.67，不用动
+};
+
+/** 三档外观的名字。`light` 是底，`dark` 与 `sepia` 各自只写差异项 */
+export type PaletteName = "light" | "dark" | "sepia";
+
+/**
+ * 某一档的完整取值：亮色全量打底，再盖上这一档的差异项。
+ *
+ * 给 Naive UI 的 `themeOverrides` 用——组件库不读 CSS 变量，而它那份底色必须和 CSS 里
+ * 写的是同一个值，否则纸色卡片里嵌一个纯白的输入框。所以这里出口，`App.vue` 不再抄一遍十六进制。
+ */
+export function paletteValues(palette: PaletteName): Record<TokenName, string> {
+  if (palette === "dark") return { ...tokens, ...darkTokens };
+  if (palette === "sepia") return { ...tokens, ...sepiaTokens };
+  return { ...tokens };
+}
+
+/**
  * 字体栈。
  *
  * 拉丁与中文**分开列**：系统栈里 `-apple-system` 在 mac 上是 SF、在 Windows 上
@@ -273,26 +360,31 @@ export function installTokens(target: Document = document): void {
 }
 
 /**
- * 切换暗色 token。在亮色铺好的基础上，用 `darkTokens` 覆盖差异项。
- * 传 `true` 上暗色、`false` 回亮色。
+ * 切到某一档外观。在亮色铺好的基础上，用那一档的差异项覆盖。
+ *
+ * `light` 就是把覆盖层清空回到底色；`dark` 与 `sepia` 各盖各的表。
+ * 覆盖层始终只有一处（同一个 `<style>`），所以从羊皮纸直接切暗色不会残留纸色。
  */
-export function toggleDarkTokens(dark: boolean, target: Document = document): void {
-  const root = target.documentElement;
-  if (dark) {
-    const declarations = Object.entries(darkTokens)
+export function applyPalette(palette: PaletteName, target: Document = document): void {
+  const overrides =
+    palette === "dark" ? darkTokens : palette === "sepia" ? sepiaTokens : null;
+  let style = target.querySelector<HTMLStyleElement>("style[data-git-tidy-palette]");
+  if (overrides) {
+    const declarations = Object.entries(overrides)
       .map(([name, value]) => `--${toKebab(name)}: ${value};`)
       .join("\n");
-    let style = target.querySelector<HTMLStyleElement>("style[data-git-tidy-dark]");
     if (!style) {
       style = target.createElement("style");
-      style.setAttribute("data-git-tidy-dark", "");
+      // data-* 让调试时在 devtools 里一眼认出这是覆盖层而不是 token 底表
+      style.setAttribute("data-git-tidy-palette", "");
       target.head.appendChild(style);
     }
     style.textContent = `:root {\n${declarations}\n}`;
-  } else {
-    const style = target.querySelector<HTMLStyleElement>("style[data-git-tidy-dark]");
-    if (style) style.textContent = "";
+  } else if (style) {
+    style.textContent = "";
   }
-  root.setAttribute("data-theme", dark ? "dark" : "light");
-  root.style.colorScheme = dark ? "dark" : "light";
+  target.documentElement.setAttribute("data-theme", palette);
+  // 只有暗色档该告诉原生控件"我在深底上"：滚动条、表单兜底都跟着这一句走，
+  // 羊皮纸是纸不是夜，它要的还是浅色那套原生外观
+  target.documentElement.style.colorScheme = palette === "dark" ? "dark" : "light";
 }
