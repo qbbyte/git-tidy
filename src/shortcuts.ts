@@ -22,6 +22,8 @@ export interface ShortcutContext {
   gotoTab(index: number): void;
   /** Ctrl+,：打开设置页（设置不在页签里，入口是左下角的齿轮） */
   openSettings(): void;
+  /** Ctrl+`：开关底部的 Git 命令日志（诊断用） */
+  toggleGitLog(): void;
 }
 
 export interface Shortcut {
@@ -75,6 +77,14 @@ export const SHORTCUTS: Shortcut[] = [
     group: "全局",
     when: "任何页面（设置入口是左下角的齿轮）",
     run: (ctx) => ctx.openSettings(),
+  },
+  {
+    id: "git-log",
+    keys: ["Ctrl+`"],
+    label: "开关 Git 命令日志",
+    group: "全局",
+    when: "任何页面（诊断用，看实际跑了哪些 git 命令）",
+    run: (ctx) => ctx.toggleGitLog(),
   },
 ];
 

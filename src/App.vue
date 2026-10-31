@@ -23,6 +23,7 @@ const { dialog } = createDiscreteApi(["dialog"]);
 import SyncActions from "@/components/SyncActions.vue";
 import AddRepoModal from "@/components/AddRepoModal.vue";
 import NewBranchModal from "@/components/NewBranchModal.vue";
+import GitLogDrawer from "@/components/GitLogDrawer.vue";
 import { useReposStore } from "@/stores/repos";
 import { useWriteStore } from "@/stores/write";
 import { usePrefsStore as usePrefs } from "@/stores/prefs";
@@ -61,12 +62,15 @@ import CloseWinIcon from "@vicons/tabler/es/X";
 import SearchIcon from "@vicons/tabler/es/Search";
 import ReflogIcon from "@vicons/tabler/es/ArrowBackUp";
 import SubmoduleIcon from "@vicons/tabler/es/Package";
+import TerminalIcon from "@vicons/tabler/es/Terminal";
 const route = useRoute();
 const router = useRouter();
 const repos = useReposStore();
 const writes = useWriteStore();
 const addRepoVisible = ref(false);
 const newBranchVisible = ref(false);
+/** 底部 Git 命令日志抽屉。诊断用，收起时组件整个卸载，不占布局也不轮询 */
+const gitLogOpen = ref(false);
 
 /** 自绘标题栏的窗口控制 */
 const appWindow = getCurrentWindow();
@@ -212,6 +216,10 @@ const shortcutContext: ShortcutContext = {
     if (tab) go(TAB_ROUTE[tab.label] ?? "history");
   },
   openSettings,
+  toggleGitLog() {
+    if (inSettings.value) return;
+    gitLogOpen.value = !gitLogOpen.value;
+  },
 };
 
 const TAB_ROUTE: Record<string, string> = {
@@ -295,6 +303,15 @@ watch(
     void writes.loadAll();
   },
   { immediate: true },
+);
+
+// 写操作一失败就把底部命令日志弹开：右上角的 toast 几秒就消失，而"为什么失败"要看
+// 完整的 `git …` 和它的 stderr。设置页没有这块抽屉（它整个不渲染），所以那里不开。
+watch(
+  () => writes.error,
+  (err) => {
+    if (err && !inSettings.value) gitLogOpen.value = true;
+  },
 );
 
 // 全局错误边界：捕获组件树里未被 try/catch 接住的异常，渲染兜底 UI 而非白屏。
@@ -433,6 +450,18 @@ onErrorCaptured((err: unknown, _instance: ComponentPublicInstance | null, info: 
             </n-dropdown>
             <SyncActions v-if="!inSettings" />
 
+            <!-- 诊断：Git 命令日志开关（与底部抽屉同一个状态） -->
+            <button
+              v-if="!inSettings"
+              class="theme-btn"
+              :class="{ active: gitLogOpen }"
+              title="Git 命令日志（Ctrl+`）"
+              aria-label="Git 命令日志"
+              @click="gitLogOpen = !gitLogOpen"
+            >
+              <n-icon :component="TerminalIcon" size="16" />
+            </button>
+
             <!-- 自绘窗口控制按钮 -->
             <div class="win-controls">
               <button class="win-btn" title="最小化" aria-label="最小化" @click="winMinimize">
@@ -503,6 +532,9 @@ onErrorCaptured((err: unknown, _instance: ComponentPublicInstance | null, info: 
             </main>
           </div>
 
+          <!-- 底部抽屉：只在打开时挂载，收起时不轮询、不占高度 -->
+          <git-log-drawer v-if="!inSettings && gitLogOpen" @close="gitLogOpen = false" />
+
         </div>
 
         <add-repo-modal v-model:show="addRepoVisible" />
@@ -558,6 +590,12 @@ onErrorCaptured((err: unknown, _instance: ComponentPublicInstance | null, info: 
 .theme-btn:hover {
   background: var(--surface-hover);
   color: var(--text-1);
+}
+
+/* 开关型按钮（现在只有 Git 日志）：打开时用强调色标出 */
+.theme-btn.active {
+  color: var(--accent);
+  background: var(--surface-hover);
 }
 
 /* 自绘窗口控制按钮：Windows 风格的平铺按钮 */

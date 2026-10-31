@@ -121,7 +121,10 @@ pub fn run() {
             commands::write::write_journal,
             commands::write::write_backups,
             commands::write::write_backup_target,
-            commands::write::write_undo
+            commands::write::write_undo,
+            // 诊断：git 进程调用日志（只读内存，不落盘）
+            commands::diag::git_command_log,
+            commands::diag::git_command_log_clear
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -2,9 +2,10 @@ use std::io::{Read, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 use crate::error::GitError;
+use crate::git::call_log;
 
 /// CREATE_NO_WINDOW：Tauri 是 GUI 子系统程序，不加这个标志每次调用 git 都会闪一个控制台窗口。
 #[cfg(windows)]
@@ -38,12 +39,26 @@ impl GitOutput {
 /// 3. `i18n.logOutputEncoding=utf-8` —— 提交信息里的中文按 UTF-8 输出
 /// 4. `--no-pager` —— 防止 log/diff 类命令挂在读管道上等分页器
 pub fn run(repo: Option<&Path>, args: &[&str]) -> Result<GitOutput, GitError> {
-    let output = build(repo, args, &[])?.output()?;
+    let call = call_log::begin(repo, args);
+    let output = match build(repo, args, &[]).and_then(exec) {
+        Ok(output) => output,
+        Err(err) => {
+            call.failed(&format!("{err:?}"));
+            return Err(err);
+        }
+    };
+    let stderr = lossy(&output.stderr);
+    call.finish(output.status.code(), output.status.success(), &stderr);
     Ok(GitOutput {
         stdout: lossy(&output.stdout),
-        stderr: lossy(&output.stderr),
+        stderr,
         success: output.status.success(),
     })
+}
+
+/// 真正起进程。抽出来是为了让上面几个入口的"失败"都走同一条记录路径。
+fn exec(mut cmd: Command) -> Result<Output, GitError> {
+    cmd.output().map_err(GitError::from)
 }
 
 /// 需要给单次调用加环境变量时用这个（比如 `GIT_NO_LAZY_FETCH=1` 做离线完整性校验）。
@@ -53,10 +68,19 @@ pub fn run_with_env(
     args: &[&str],
     extra_env: &[(&str, &str)],
 ) -> Result<GitOutput, GitError> {
-    let output = build(repo, args, extra_env)?.output()?;
+    let call = call_log::begin(repo, args);
+    let output = match build(repo, args, extra_env).and_then(exec) {
+        Ok(output) => output,
+        Err(err) => {
+            call.failed(&format!("{err:?}"));
+            return Err(err);
+        }
+    };
+    let stderr = lossy(&output.stderr);
+    call.finish(output.status.code(), output.status.success(), &stderr);
     Ok(GitOutput {
         stdout: lossy(&output.stdout),
-        stderr: lossy(&output.stderr),
+        stderr,
         success: output.status.success(),
     })
 }
@@ -69,8 +93,28 @@ pub fn run_with_env(
 pub fn run_streaming(
     repo: Option<&Path>,
     args: &[&str],
-    mut on_line: impl FnMut(&str),
+    on_line: impl FnMut(&str),
 ) -> Result<GitOutput, GitError> {
+    let call = call_log::begin(repo, args);
+    match stream_inner(repo, args, on_line) {
+        Ok((out, code)) => {
+            call.finish(code, out.success, &out.stderr);
+            Ok(out)
+        }
+        Err(err) => {
+            call.failed(&format!("{err:?}"));
+            Err(err)
+        }
+    }
+}
+
+/// `run_streaming` 的实现。单独一层是为了让失败路径也能落到调用日志里：
+/// 出错时 `?` 会提前返回，包在外面的 `run_streaming` 只拿得到"成功还是失败"。
+fn stream_inner(
+    repo: Option<&Path>,
+    args: &[&str],
+    mut on_line: impl FnMut(&str),
+) -> Result<(GitOutput, Option<i32>), GitError> {
     let mut cmd = build(repo, args, &[])?;
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
 
@@ -117,11 +161,14 @@ pub fn run_streaming(
     let mut out = String::new();
     stdout.read_to_string(&mut out)?;
 
-    Ok(GitOutput {
-        stdout: out,
-        stderr: collected,
-        success: status.success(),
-    })
+    Ok((
+        GitOutput {
+            stdout: out,
+            stderr: collected,
+            success: status.success(),
+        },
+        status.code(),
+    ))
 }
 
 /// stdout 原样按字节返回，**读取二进制内容必须走这里**。
@@ -133,6 +180,24 @@ pub fn run_streaming(
 /// 写在前、读在后，所以喂进去的量要小：本项目只喂"这一条提交里的对象号"，几十行，
 /// 撑不满管道，不会和子进程的输出互相堵死。
 pub fn run_bytes(repo: Option<&Path>, args: &[&str], stdin: &[u8]) -> Result<ByteOutput, GitError> {
+    let call = call_log::begin(repo, args);
+    match bytes_inner(repo, args, stdin) {
+        Ok((out, code)) => {
+            call.finish(code, out.success, &out.stderr);
+            Ok(out)
+        }
+        Err(err) => {
+            call.failed(&format!("{err:?}"));
+            Err(err)
+        }
+    }
+}
+
+fn bytes_inner(
+    repo: Option<&Path>,
+    args: &[&str],
+    stdin: &[u8],
+) -> Result<(ByteOutput, Option<i32>), GitError> {
     let mut cmd = build(repo, args, &[])?;
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = cmd.spawn()?;
@@ -144,11 +209,14 @@ pub fn run_bytes(repo: Option<&Path>, args: &[&str], stdin: &[u8]) -> Result<Byt
         handle.write_all(stdin)?;
     }
     let output = child.wait_with_output()?;
-    Ok(ByteOutput {
-        stdout: output.stdout,
-        stderr: lossy(&output.stderr),
-        success: output.status.success(),
-    })
+    Ok((
+        ByteOutput {
+            stdout: output.stdout,
+            stderr: lossy(&output.stderr),
+            success: output.status.success(),
+        },
+        output.status.code(),
+    ))
 }
 
 pub struct ByteOutput {

@@ -1,6 +1,7 @@
 pub mod changelog;
 pub mod commit;
 pub mod detail;
+pub mod diag;
 pub mod diff;
 pub mod file;
     pub mod graph;

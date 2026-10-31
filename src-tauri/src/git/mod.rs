@@ -1,6 +1,7 @@
 pub mod activity;
 pub mod blame;
 pub mod branch;
+pub mod call_log;
 pub mod changelog;
 pub mod clone;
 pub mod commit;
