@@ -261,7 +261,13 @@ const shortcutContext: ShortcutContext = {
   switchRepo() { runShell("switchRepo"); },
   gotoTab(index: number) {
     const tab = TAB_SHORTCUTS[index];
-    if (tab) go(TAB_ROUTE[tab.label] ?? "history");
+    if (!tab) return;
+    const name = TAB_ROUTE[tab.label];
+    if (!name) return;
+    // 和顶栏按钮共用同一道闸（NavItem.needsWorktree）：明面上灰掉的页，数字键也不该跳得进去
+    const item = [...NAV_PRIMARY, ...NAV_MORE].find((nav) => nav.name === name);
+    if (item?.needsWorktree && !commitTabEnabled.value) return;
+    go(name);
   },
   openSettings,
   toggleGitLog() {
@@ -331,17 +337,41 @@ onMounted(() => {
   void syncMaxState();
   // 窗口最大化/还原时同步按钮图标
   appWindow.onResized(() => void syncMaxState());
-  usePrefs().load();
-  void repos.load();
+  void restoreLastRepo();
   void startupUpdateCheck();
   initTheme();
 });
+
+/**
+ * 启动时回到上次打开的那个仓库，省掉"每次开机先点一遍侧栏"。
+ *
+ * 必须等偏好和列表两头都落地：列表没回来就不知道那个 id 还在不在（仓库可能被移除过），
+ * 偏好没回来就只能凭空猜一个——而凭空猜会开出一个用户这一轮根本没点过的仓库。
+ */
+async function restoreLastRepo() {
+  const prefs = usePrefs();
+  await Promise.all([prefs.load(), repos.load()]);
+  const last = prefs.prefs?.lastRepoId;
+  if (last === null || last === undefined) return;
+  if (repos.currentId === null && repos.repos.some((repo) => repo.id === last)) {
+    void repos.select(last);
+  }
+}
 
 // prefs 异步加载完成后，把存储的 theme 同步到 themeMode
 const prefsStore = usePrefs();
 watch(
   () => prefsStore.prefs?.theme,
   (stored) => { if (stored) themeMode.value = stored; },
+);
+
+// 记下这次打开的是哪个仓库，下次启动直接回到它（见 restoreLastRepo）。
+// **故意不带 immediate**：setup 这一趟 currentId 还是 null，立刻写一次就等于把上次记的那份抹掉。
+watch(
+  () => repos.currentId,
+  (id) => {
+    void prefsStore.patch(() => ({ lastRepoId: id }));
+  },
 );
 onBeforeUnmount(() => window.removeEventListener("keydown", onKeyDown));
 
