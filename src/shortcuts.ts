@@ -18,7 +18,7 @@ export interface ShortcutContext {
   submit(): void;
   /** Ctrl+Shift+P：聚焦仓库切换框 */
   switchRepo(): void;
-  /** 数字键 1..5：直达主区页签 */
+  /** 数字键 1..9：直达主区页签（含收在「更多」里的） */
   gotoTab(index: number): void;
   /** Ctrl+,：打开设置页（设置不在页签里，入口是左下角的齿轮） */
   openSettings(): void;
@@ -89,7 +89,9 @@ export const SHORTCUTS: Shortcut[] = [
 ];
 
 /**
- * 页签直达：1..5 与主区页签顺序一致，顺序变了这里要跟着变。
+ * 页签直达：顺序与顶栏导航**完全一致**——1..4 是明面上的四个页签，5..9 是收进
+ * 「更多」下拉的那五个。顶栏挪动归属（App.vue 的 NAV_PRIMARY / NAV_MORE）时这张表要跟着挪，
+ * 否则数字键按出来的页和眼睛顺着顺序找的页对不上。
  *
  * **设置不在这张表里**：它不是页签，是左下角齿轮打开的独立子页面
  * （需求 7.23 的页签清单里有“设置”，但把它放在页签里会让一个一年可能点不到两次的
@@ -99,11 +101,12 @@ export const TAB_SHORTCUTS: { key: string; label: string }[] = [
   { key: "1", label: "历史" },
   { key: "2", label: "文件" },
   { key: "3", label: "提交" },
-  { key: "4", label: "报告" },
-  { key: "5", label: "CHANGELOG" },
-  { key: "6", label: "搜索" },
-  { key: "7", label: "撤销" },
-  { key: "8", label: "子模块" },
+  { key: "4", label: "分支" },
+  { key: "5", label: "报告" },
+  { key: "6", label: "CHANGELOG" },
+  { key: "7", label: "搜索" },
+  { key: "8", label: "撤销" },
+  { key: "9", label: "子模块" },
 ];
 
 /** `Ctrl+Shift+P` → 比较用的形状。小写化，避免写两遍 Shift。 */

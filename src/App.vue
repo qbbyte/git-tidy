@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onErrorCaptured, onBeforeUnmount, onMounted, ref, watch, type ComponentPublicInstance } from "vue";
+import { computed, h, onErrorCaptured, onBeforeUnmount, onMounted, ref, watch, type Component, type ComponentPublicInstance } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import {
   NAlert,
@@ -64,6 +64,7 @@ import SearchIcon from "@vicons/tabler/es/Search";
 import ReflogIcon from "@vicons/tabler/es/ArrowBackUp";
 import SubmoduleIcon from "@vicons/tabler/es/Package";
 import TerminalIcon from "@vicons/tabler/es/Terminal";
+import DotsIcon from "@vicons/tabler/es/Dots";
 const route = useRoute();
 const router = useRouter();
 const repos = useReposStore();
@@ -168,6 +169,52 @@ const activeTab = computed(() => {
   return "history";
 });
 const commitTabEnabled = computed(() => repos.canCommit);
+
+/**
+ * 顶栏导航的唯一定义处，数组顺序就是页签顺序。
+ *
+ * 拆成两组只因为宽度：默认窗口 1280，九个带图标的页签加上右侧动作区正好铺满，
+ * 再窄一点就命中 960 那条兜底（藏掉文字只留图标）——那等于没人看得懂导航。
+ * 所以低频的五个收进「更多」，明面上只留主流程四页。要挪动归属只改这两个数组。
+ */
+interface NavItem {
+  name: string;
+  label: string;
+  icon: Component;
+  /** 只读浏览的仓库点不动：那一页要写工作区 */
+  needsWorktree?: boolean;
+}
+
+const NAV_PRIMARY: NavItem[] = [
+  { name: "history", label: "历史", icon: HistoryIcon },
+  { name: "files", label: "文件", icon: FileIcon },
+  { name: "commit", label: "提交", icon: GitCommitIcon, needsWorktree: true },
+  { name: "branches", label: "分支", icon: BranchNavIcon },
+];
+
+const NAV_MORE: NavItem[] = [
+  { name: "report", label: "报告", icon: ReportIcon },
+  { name: "changelog", label: "CHANGELOG", icon: ChangelogIcon },
+  { name: "grep", label: "搜索", icon: SearchIcon },
+  { name: "reflog", label: "撤销", icon: ReflogIcon },
+  { name: "submodules", label: "子模块", icon: SubmoduleIcon },
+];
+
+const moreOptions = computed<DropdownOption[]>(() =>
+  NAV_MORE.map((item) => ({
+    key: item.name,
+    label: item.label,
+    icon: () => h(NIcon, { component: item.icon, size: 16 }),
+  })),
+);
+
+/**
+ * 当前页落在「更多」里时，那颗按钮顶替成这一页的名字并高亮。
+ * 否则人在搜索页，导航上却没有任何一处写着"搜索"——页签的选中态就断了。
+ */
+const activeInMore = computed(
+  () => NAV_MORE.find((item) => item.name === activeTab.value) ?? null,
+);
 
 /** 设置是整页子页面：它有自己的左栏与返回按钮，应用外壳整体让位 */
 const inSettings = computed(() => route.name === "settings");
@@ -366,87 +413,32 @@ onErrorCaptured((err: unknown, _instance: ComponentPublicInstance | null, info: 
             <!-- 导航页签（带图标）：设置页隐藏，让位给整页设置 -->
             <nav v-if="!inSettings" class="nav" aria-label="主导航">
               <button
+                v-for="item in NAV_PRIMARY"
+                :key="item.name"
                 class="nav-item"
-                :class="{ active: activeTab === 'history' }"
-                :aria-current="activeTab === 'history' ? 'page' : undefined"
-                @click="go('history')"
+                :class="{
+                  active: activeTab === item.name,
+                  disabled: item.needsWorktree && !commitTabEnabled,
+                }"
+                :disabled="item.needsWorktree && !commitTabEnabled"
+                :aria-current="activeTab === item.name ? 'page' : undefined"
+                @click="go(item.name)"
               >
-                <n-icon :component="HistoryIcon" size="16" />
-                <span>历史</span>
+                <n-icon :component="item.icon" size="16" />
+                <span>{{ item.label }}</span>
               </button>
-              <button
-                class="nav-item"
-                :class="{ active: activeTab === 'files' }"
-                :aria-current="activeTab === 'files' ? 'page' : undefined"
-                @click="go('files')"
-              >
-                <n-icon :component="FileIcon" size="16" />
-                <span>文件</span>
-              </button>
-              <button
-                class="nav-item"
-                :class="{ active: activeTab === 'commit', disabled: !commitTabEnabled }"
-                :disabled="!commitTabEnabled"
-                :aria-current="activeTab === 'commit' ? 'page' : undefined"
-                @click="go('commit')"
-              >
-                <n-icon :component="GitCommitIcon" size="16" />
-                <span>提交</span>
-              </button>
-              <button
-                class="nav-item"
-                :class="{ active: activeTab === 'report' }"
-                :aria-current="activeTab === 'report' ? 'page' : undefined"
-                @click="go('report')"
-              >
-                <n-icon :component="ReportIcon" size="16" />
-                <span>报告</span>
-              </button>
-              <button
-                class="nav-item"
-                :class="{ active: activeTab === 'changelog' }"
-                :aria-current="activeTab === 'changelog' ? 'page' : undefined"
-                @click="go('changelog')"
-              >
-                <n-icon :component="ChangelogIcon" size="16" />
-                <span>CHANGELOG</span>
-              </button>
-              <button
-                class="nav-item"
-                :class="{ active: activeTab === 'branches' }"
-                :aria-current="activeTab === 'branches' ? 'page' : undefined"
-                @click="go('branches')"
-              >
-                <n-icon :component="BranchNavIcon" size="16" />
-                <span>分支</span>
-              </button>
-              <button
-                class="nav-item"
-                :class="{ active: activeTab === 'grep' }"
-                :aria-current="activeTab === 'grep' ? 'page' : undefined"
-                @click="go('grep')"
-              >
-                <n-icon :component="SearchIcon" size="16" />
-                <span>搜索</span>
-              </button>
-              <button
-                class="nav-item"
-                :class="{ active: activeTab === 'reflog' }"
-                :aria-current="activeTab === 'reflog' ? 'page' : undefined"
-                @click="go('reflog')"
-              >
-                <n-icon :component="ReflogIcon" size="16" />
-                <span>撤销</span>
-              </button>
-              <button
-                class="nav-item"
-                :class="{ active: activeTab === 'submodules' }"
-                :aria-current="activeTab === 'submodules' ? 'page' : undefined"
-                @click="go('submodules')"
-              >
-                <n-icon :component="SubmoduleIcon" size="16" />
-                <span>子模块</span>
-              </button>
+
+              <n-dropdown trigger="click" :options="moreOptions" @select="go">
+                <button
+                  class="nav-item"
+                  :class="{ active: !!activeInMore }"
+                  :aria-current="activeInMore ? 'page' : undefined"
+                  title="其余页面"
+                >
+                  <n-icon :component="activeInMore ? activeInMore.icon : DotsIcon" size="16" />
+                  <span>{{ activeInMore ? activeInMore.label : "更多" }}</span>
+                </button>
+              </n-dropdown>
             </nav>
 
             <!-- 仓库上下文 -->
