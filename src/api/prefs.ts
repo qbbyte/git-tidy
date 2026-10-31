@@ -38,6 +38,8 @@ export interface Preferences {
   autoUpdate: boolean;
   columns: Columns;
   window: WindowState;
+  /** 上次打开的仓库 id；null = 没记过，或用户主动关掉了。重启后按它自动开回去 */
+  lastRepoId: number | null;
   ai: AiConfig;
 }
 

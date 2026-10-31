@@ -27,6 +27,10 @@ pub struct Preferences {
     /// 提交列表显示哪些列。默认全开——省的是眼睛，不是数据
     pub columns: Columns,
     pub window: WindowState,
+    /// 上次打开的仓库（`repos.id`）。只有这一层记它是合理的：窗口尺寸已经落盘，
+    /// 重启后回到同一个仓库才算"接着上次干活"。仓库被移除后这个 id 自然失效，
+    /// 前端按"列表里有没有"来判断，不在这儿做级联清理。
+    pub last_repo_id: Option<i64>,
     /// AI 生成提交信息的接入配置（§AI）。`api_key` 不落在 preferences.json，
     /// 由单独的 `ai_api_key_get` / `ai_api_key_set` 命令管理，存在独立的 `.ai_key` 文件里。
     pub ai: AiConfig,
@@ -124,6 +128,7 @@ impl Default for Preferences {
             auto_update: true,
             columns: Columns::default(),
             window: WindowState::default(),
+            last_repo_id: None,
             ai: AiConfig::default(),
         }
     }
@@ -312,6 +317,22 @@ mod tests {
         let got = prefs.get();
         assert_eq!(got.pull_strategy, PullStrategy::Merge);
         assert_eq!(got.flow_prefixes.hotfix, "hotfix/", "缺的字段走默认");
+        assert_eq!(
+            got.last_repo_id, None,
+            "老文件没记过上次打开的仓库，就该回到「什么都不开」"
+        );
+    }
+
+    #[test]
+    fn the_last_opened_repo_survives_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = Prefs::load(dir.path());
+        let mut next = first.get();
+        next.last_repo_id = Some(7);
+        first.replace(next).expect("write");
+
+        let second = Prefs::load(dir.path());
+        assert_eq!(second.get().last_repo_id, Some(7));
     }
 
     /// 设置文件坏了不挡启动：应用起得来比设置准确重要
