@@ -35,6 +35,7 @@ import type { DropdownOption } from "naive-ui";
 import {
   SHORTCUTS,
   TAB_SHORTCUTS,
+  isReloadKey,
   isTypingTarget,
   matches,
   type ShortcutContext,
@@ -229,7 +230,8 @@ const TAB_ROUTE: Record<string, string> = {
 function onKeyDown(event: KeyboardEvent) {
   const typing = isTypingTarget(event.target);
   for (const shortcut of SHORTCUTS) {
-    if (typing && !shortcut.keys.some((key) => /^F\d+$/.test(key))) continue;
+    // 打字时不劫持按键，只放行重载键：漏掉一个 Ctrl+R 就是整页重启
+    if (typing && !isReloadKey(event)) continue;
     if (!shortcut.keys.some((key) => matches(event, key))) continue;
     event.preventDefault();
     shortcut.run(shortcutContext);
@@ -263,8 +265,22 @@ async function openUpdatePage() {
 
 function closeError() { repos.error = null; }
 
+/**
+ * 右键那份带「刷新」的菜单是 WebView2 的浏览器菜单，不是应用的。
+ *
+ * Tauri 这一侧没有关它的开关（wry 的 `default_context_menus` 恒为 true，
+ * 且 tauri 2.12 没把这个 setter 透出来），只能在页面这头挡：浏览器一刷新
+ * 等于前端整个重启，当前仓库、面板开合、列宽这些没落盘的状态全丢。
+ * 输入框里放行，否则连复制 / 粘贴 / 拼写检查的系统菜单一起没了。
+ */
+function onContextMenu(event: MouseEvent) {
+  if (isTypingTarget(event.target)) return;
+  event.preventDefault();
+}
+
 onMounted(() => {
   window.addEventListener("keydown", onKeyDown);
+  document.addEventListener("contextmenu", onContextMenu);
   void syncMaxState();
   // 窗口最大化/还原时同步按钮图标
   appWindow.onResized(() => void syncMaxState());
@@ -290,6 +306,7 @@ onMounted(async () => {
 });
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onKeyDown);
+  document.removeEventListener("contextmenu", onContextMenu);
   cancelProgress?.();
 });
 

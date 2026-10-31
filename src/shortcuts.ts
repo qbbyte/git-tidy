@@ -10,7 +10,7 @@
  * `KeyboardEvent` 的字段比较，中间不引入第二套映射表。
  */
 export interface ShortcutContext {
-  /** F5：重读当前页关心的数据 */
+  /** F5 / Ctrl+R：重读当前页关心的数据。浏览器那套整页重载被我们接管了（见 isReloadKey） */
   refresh(): void;
   /** Ctrl+F：聚焦当前页的搜索框 */
   focusSearch(): void;
@@ -40,10 +40,10 @@ export interface Shortcut {
 export const SHORTCUTS: Shortcut[] = [
   {
     id: "refresh",
-    keys: ["F5"],
+    keys: ["F5", "Ctrl+R", "Ctrl+Shift+R"],
     label: "刷新",
     group: "全局",
-    when: "任何页面",
+    when: "任何页面（含输入框内）",
     run: (ctx) => ctx.refresh(),
   },
   {
@@ -137,6 +137,18 @@ export function isTypingTarget(target: EventTarget | null): boolean {
     target.tagName === "TEXTAREA" ||
     target.tagName === "SELECT"
   );
+}
+
+/**
+ * 浏览器自带的"整页重载"键。
+ *
+ * WebView2 收到 F5 / Ctrl+R / Ctrl+Shift+R 会重新加载页面，那等于把前端整个重启：
+ * 当前打开的仓库、面板开合、列宽这些只存在内存里的状态全丢，看起来像"应用被重置成默认"。
+ * 这三键在输入框里也要照拦——所以它同时是"这几个键豁免打字保护"的判据。
+ */
+export function isReloadKey(event: KeyboardEvent): boolean {
+  if (event.key === "F5") return true;
+  return event.ctrlKey && !event.altKey && event.key.toLowerCase() === "r";
 }
 
 /** 说明表用：把一组键渲染成 `Ctrl+Shift+P` 这样的字符串 */
