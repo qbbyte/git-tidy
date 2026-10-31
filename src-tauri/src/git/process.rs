@@ -93,10 +93,17 @@ pub fn run_with_env(
 pub fn run_streaming(
     repo: Option<&Path>,
     args: &[&str],
-    on_line: impl FnMut(&str),
+    mut on_line: impl FnMut(&str),
 ) -> Result<GitOutput, GitError> {
     let call = call_log::begin(repo, args);
-    match stream_inner(repo, args, on_line) {
+    // 每一行先抄进日志那条"进行中"（界面据此实时显示过程），再交给调用方的回调。
+    // 结果先落到变量再 match：闭包借用了 `call`，而 match 的临时值要活到整个 match 结束，
+    // 直接写在 scrutinee 上就动不了 `call` 了（收尾要把它的所有权拿走）。
+    let streamed = stream_inner(repo, args, |line| {
+        call.line(line);
+        on_line(line);
+    });
+    match streamed {
         Ok((out, code)) => {
             call.finish(code, out.success, &out.stderr);
             Ok(out)

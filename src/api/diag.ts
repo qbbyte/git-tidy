@@ -16,15 +16,22 @@ export interface GitCall {
   /** 已脱敏、已截断的参数（不含开头的 `git`） */
   args: string;
   durationMs: number;
-  /** 被信号终止时没有退出码 */
+  /** 被信号终止时没有退出码；`running` 为 true 时同样是 null（还没有退出码） */
   code: number | null;
+  /** 还在跑时为 false——别拿它判失败，先看 `running` */
   success: boolean;
+  /** 还在跑时是已经收到的那部分输出（只有流式调用边收边写） */
   stderr: string;
+  /** 进程还在跑。id 不变、这一路内容一直在变，拉回来要按 id 覆盖同一行 */
+  running: boolean;
 }
 
 /**
- * 增量拉取：只要 id 比 `since` 新的记录，按时间升序。
+ * 增量拉取：id 比 `since` 新的记录，**外加还没跑完的老记录**，按时间升序。
  * 传 `since = 0` 就是取最近一批。日志只在内存里，不带仓库参数。
+ *
+ * `since` 只能停在已经收尾（`running` 为 false）的最大 id 上：进行中的行内容一直在变，
+ * 游标越过它之后就再也收不到它的收尾那一版，界面会停在一条假"进行中"上。
  */
 export function gitCallLog(since = 0, limit = 500) {
   return call<GitCall[]>("git_command_log", { since, limit });

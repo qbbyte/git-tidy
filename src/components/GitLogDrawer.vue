@@ -28,6 +28,7 @@ const follow = ref(true);
 const paused = ref(false);
 const selectedId = ref<number | null>(null);
 const scroller = ref<HTMLElement | null>(null);
+const stderrBox = ref<HTMLElement | null>(null);
 
 const currentPath = computed(() => repos.current?.path ?? null);
 
@@ -66,15 +67,35 @@ async function pull(initial = false) {
   try {
     const batch = await gitCallLog(initial ? 0 : lastId, initial ? KEEP : 300);
     if (!batch.length) return;
-    lastId = batch[batch.length - 1].id;
+    // 游标只越过跑完的那些（见 api/diag.ts 的说明）：进行中的行 id 不再变，越过它就再也拿不到收尾那一版
+    for (const item of batch) {
+      if (!item.running && item.id > lastId) lastId = item.id;
+    }
     const keepFollowing = follow.value;
-    entries.value = [...entries.value, ...batch].slice(-KEEP);
+    entries.value = merge(entries.value, batch);
     if (keepFollowing) await scrollToEnd();
   } catch {
     // 日志读不到不该打扰用户：它只是诊断材料
   } finally {
     pulling = false;
   }
+}
+
+/**
+ * 同 id 就是同一条命令：进行中那一版会被它跑完后的那一版就地顶掉，而不是多出一行。
+ *
+ * 两侧都是 id 升序，所以"这批全是新行"看一眼两端就能判定（绝大多数批次），那时直接追加；
+ * 只有在途的行会重复出现，那种批次才走一次 Map 去重。
+ */
+function merge(current: GitCall[], batch: GitCall[]): GitCall[] {
+  const newest = current.length ? current[current.length - 1].id : 0;
+  // 批次里最小的那个 id 都比屏幕上最新的行了，才敢说"这一批全是新行"
+  let oldest = batch[0].id;
+  for (const item of batch) if (item.id < oldest) oldest = item.id;
+  if (oldest > newest) return [...current, ...batch].slice(-KEEP);
+  const byId = new Map(current.map((item) => [item.id, item] as const));
+  for (const item of batch) byId.set(item.id, item);
+  return [...byId.values()].sort((a, b) => a.id - b.id).slice(-KEEP);
 }
 
 async function scrollToEnd() {
@@ -122,12 +143,30 @@ watch(follow, (on) => {
   if (on) void scrollToEnd();
 });
 
+// 右侧输出跟着在跑的那条往下走：一次 clone 有几百行，停在开头等于没给实时。
+// 判据只用 running 时的文本长度——跑完的那条不再动视口，用户要往上翻自己翻。
+watch(
+  () => (selected.value?.running ? selected.value.stderr.length : 0),
+  () => {
+    const box = stderrBox.value;
+    if (box) box.scrollTop = box.scrollHeight;
+  },
+);
+
+/** 屏幕上还在跑的命令数。按 `visible` 数而不是全量：那一列此刻就在看着 */
+const runningCount = computed(() => {
+  let n = 0;
+  for (const item of visible.value) if (item.running) n += 1;
+  return n;
+});
+
 onMounted(async () => {
   await pull(true);
-  // 抽屉多半是被一次失败顶开的（App 里 watch 了 writes.error）：
-  // 最新一条是失败的就直接把它的命令与输出摊开，省掉"再点一下那一行"
+  // 抽屉多半是被一次失败顶开的（App 里 watch 了 writes.error），那种情形最新一条是跑完的失败行；
+  // 但也可能是用户自己按 Ctrl+` 拉开的，那时最新一条正卡在半路——两种都直接摊开，
+  // 右侧就是它的命令与输出（在跑的那条还能看着它长出来），省掉"再点一下那一行"
   const last = visible.value[visible.value.length - 1];
-  if (last && !last.success) selectedId.value = last.id;
+  if (last && (last.running || !last.success)) selectedId.value = last.id;
   timer = setInterval(() => {
     void pull();
   }, POLL_MS);
@@ -143,6 +182,8 @@ onBeforeUnmount(() => {
     <header class="head">
       <span class="title">Git 命令日志</span>
       <span class="count">{{ visible.length }} / {{ entries.length }} 条</span>
+      <!-- 在跑的命令数：这一列现在会在开跑那一刻就出现，不点进去也得知道有没有正在跑的 -->
+      <span v-if="runningCount" class="live">{{ runningCount }} 条在跑</span>
       <span class="spacer" />
       <label class="toggle" title="只显示工作目录落在当前仓库里的调用">
         <n-switch v-model:value="onlyCurrent" size="small" />
@@ -169,12 +210,17 @@ onBeforeUnmount(() => {
           v-for="row in rows"
           :key="row.id"
           class="row"
-          :class="{ selected: row.id === selectedId, failed: !row.success }"
+          :class="{
+            selected: row.id === selectedId,
+            // 没跑完的不算失败：那一格现在还是占位值
+            failed: !row.running && !row.success,
+            running: row.running,
+          }"
           @click="toggleRow(row)"
         >
           <span class="time">{{ clock(row.atMs) }}</span>
-          <span class="dur">{{ row.durationMs }}ms</span>
-          <span class="code">{{ row.code ?? "—" }}</span>
+          <span class="dur">{{ row.running ? "进行中" : `${row.durationMs}ms` }}</span>
+          <span class="code">{{ row.running ? "▸" : (row.code ?? "—") }}</span>
           <span class="args" :title="row.cwd ? `@ ${row.cwd}` : undefined">{{ row.args }}</span>
         </div>
         <div :style="{ height: `${list.padBottom.value}px` }" />
@@ -187,12 +233,15 @@ onBeforeUnmount(() => {
         <template v-if="selected">
           <div class="detail-head">
             <code class="cmd">git {{ selected.args }}</code>
+            <span v-if="selected.running" class="live">进行中</span>
             <span class="cwd" :title="selected.cwd ?? undefined">
               {{ selected.cwd ?? "（无工作目录）" }}
             </span>
           </div>
-          <pre v-if="selected.stderr" class="stderr">{{ selected.stderr }}</pre>
-          <div v-else class="stderr-empty">（这条命令没有输出）</div>
+          <pre v-if="selected.stderr" ref="stderrBox" class="stderr">{{ selected.stderr }}</pre>
+          <div v-else class="stderr-empty">
+            {{ selected.running ? "（还没有输出，正在等）" : "（这条命令没有输出）" }}
+          </div>
         </template>
         <div v-else class="detail-empty">点一行看完整命令与输出</div>
       </aside>
@@ -229,6 +278,21 @@ onBeforeUnmount(() => {
 .count {
   color: var(--text-3);
   font-variant-numeric: tabular-nums;
+}
+
+/* 头部那枚是灰字计数，详情标题里那枚要像个状态标 */
+.head .live {
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.detail-head .live {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text-2);
+  font-size: 11px;
 }
 
 .spacer {
@@ -325,6 +389,12 @@ onBeforeUnmount(() => {
 
 .row:not(.failed) .code {
   color: var(--ok-text);
+}
+
+/* 还没跑完的行不给绿也不给红：那一格还是占位值，等收尾那一版覆盖上来才有颜色 */
+.row.running,
+.row.running .code {
+  color: var(--text-3);
 }
 
 .args {

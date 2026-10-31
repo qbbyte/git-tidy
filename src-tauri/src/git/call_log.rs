@@ -26,13 +26,16 @@ pub struct Call {
     pub code: Option<i32>,
     pub success: bool,
     pub stderr: String,
+    /// 进程还在跑。为 `true` 时 `duration_ms`/`code`/`success` 都还是占位值，
+    /// `stderr` 是已经收到的那部分（只有流式调用边收边写，普通调用要等进程结束）。
+    pub running: bool,
 }
 
 /// 进程内共享。`Mutex::new(VecDeque::new())` 都是 const，不需要 OnceLock。
 static CALLS: Mutex<VecDeque<Call>> = Mutex::new(VecDeque::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// 一条正在执行的命令。`finish` / `failed` 二选一收尾，无论成败都会落一条。
+/// 一条正在执行的命令。`finish` / `failed` 二选一收尾，无论成败都会留下一条完整的。
 pub struct Pending {
     id: u64,
     at_ms: i64,
@@ -41,30 +44,58 @@ pub struct Pending {
     started: Instant,
 }
 
-/// 在命令真正跑起来之前取一个句柄。`on_line` 这类逐行回调不在日志范围内。
+/// 在命令真正跑起来之前取一个句柄，并**立刻**往日志里落一条"进行中"。
+/// 开跑就落是这一版的关键：诊断要看的是"现在正卡在哪条命令上"，等它跑完才出现就晚了。
 pub fn begin(cwd: Option<&Path>, args: &[&str]) -> Pending {
-    Pending {
+    let pending = Pending {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         at_ms: now_ms(),
         cwd: cwd.map(|path| path.display().to_string()),
         args: clip(&join(args), ARGS_CHARS),
         started: Instant::now(),
-    }
+    };
+    push(Call {
+        id: pending.id,
+        at_ms: pending.at_ms,
+        cwd: pending.cwd.clone(),
+        args: pending.args.clone(),
+        duration_ms: 0,
+        code: None,
+        success: false,
+        stderr: String::new(),
+        running: true,
+    });
+    pending
 }
 
 impl Pending {
-    /// 进程跑完了（不管成功还是非零退出）。
+    /// 进程跑完了（不管成功还是非零退出）。就地改掉 `begin` 那条，不另起一行。
     pub fn finish(self, code: Option<i32>, success: bool, stderr: &str) {
+        let duration_ms = self.started.elapsed().as_millis() as i64;
+        // 先截断再脱敏：clone/fetch 的 stderr 可能有几十万字符，脱敏不该跑在全量上
+        let stderr = redact(&clip(stderr, STDERR_CHARS));
+        let done = update(self.id, |call| {
+            call.duration_ms = duration_ms;
+            call.code = code;
+            call.success = success;
+            call.stderr.clone_from(&stderr);
+            call.running = false;
+        });
+        if done {
+            return;
+        }
+        // 找不到只有一种可能：这一条跑到一半被环形缓冲挤出去了。补一条完整的收尾，
+        // 至少"这事发生过、结果如何"留了痕，不必为了它把缓冲上限调大。
         push(Call {
             id: self.id,
             at_ms: self.at_ms,
             cwd: self.cwd,
             args: self.args,
-            duration_ms: self.started.elapsed().as_millis() as i64,
+            duration_ms,
             code,
             success,
-            // 先截断再脱敏：clone/fetch 的 stderr 可能有几十万字符，脱敏不该跑在全量上
-            stderr: redact(&clip(stderr, STDERR_CHARS)),
+            stderr,
+            running: false,
         });
     }
 
@@ -72,10 +103,35 @@ impl Pending {
     pub fn failed(self, message: &str) {
         self.finish(None, false, message);
     }
+
+    /// 流式调用每收到一行 stderr 就补进那一条"进行中"的记录，抽屉里能看着它长出来。
+    /// 逐行先脱敏再入库：这一份是直接给人看的，不能等收尾时才洗。
+    pub fn line(&self, text: &str) {
+        let Ok(mut calls) = CALLS.lock() else {
+            return;
+        };
+        let Some(call) = calls
+            .iter_mut()
+            .rev()
+            .find(|call| call.id == self.id && call.running)
+        else {
+            return;
+        };
+        // 收满就停：收尾那次会用完整的 stderr（同样截到这么多）覆盖，中间不必越攒越多
+        if call.stderr.chars().count() >= STDERR_CHARS {
+            return;
+        }
+        call.stderr.push_str(&redact(text));
+        call.stderr.push('\n');
+    }
 }
 
-/// 比 `after` 新的记录，按时间升序。`limit` 取最新的一批，
-/// 界面用上一批的最大 id 当游标，不会重复也不会漏（除非一次涌入超过 limit 条）。
+/// 比 `after` 新的记录，加上一条**还没跑完**的老记录，按时间升序。
+///
+/// 游标语义从"纯追加"变成了"新记录 + 在途记录"：进行中的行 id 不再变、内容一直在变，
+/// 只按 `id > after` 过滤的话前端永远收不到它的收尾那一版，界面就停在一条假"进行中"上。
+/// 所以调用方的游标只能越过**已经跑完**的行（`running` 为 false 的最大 id）。
+/// `limit` 取最新的一批，不会漏（除非一次涌入超过 limit 条）。
 pub fn since(after: u64, limit: usize) -> Vec<Call> {
     let Ok(calls) = CALLS.lock() else {
         return Vec::new();
@@ -83,7 +139,7 @@ pub fn since(after: u64, limit: usize) -> Vec<Call> {
     let mut picked: Vec<&Call> = calls
         .iter()
         .rev()
-        .filter(|call| call.id > after)
+        .filter(|call| call.id > after || call.running)
         .take(limit)
         .collect();
     picked.reverse();
@@ -105,6 +161,21 @@ fn push(call: Call) {
         calls.pop_front();
     }
     calls.push_back(call);
+}
+
+/// 按 id 就地改那一条。找到返回 `true`。
+/// 从尾部找：正在跑的那条几乎一定在末尾，翻到尾部的概率远高于头部。
+fn update(id: u64, change: impl FnOnce(&mut Call)) -> bool {
+    let Ok(mut calls) = CALLS.lock() else {
+        return false;
+    };
+    match calls.iter_mut().rev().find(|call| call.id == id) {
+        Some(call) => {
+            change(call);
+            true
+        }
+        None => false,
+    }
 }
 
 fn now_ms() -> i64 {
@@ -263,5 +334,73 @@ mod tests {
     #[test]
     fn a_trailing_prefix_does_not_loop_forever() {
         assert_eq!(redact("Authorization: Bearer "), "Authorization: Bearer ");
+    }
+
+    // 下面四条测的是"进行中"那套契约。别的测试（包括 process.rs 里真跑 git 的那些）
+    // 会和它们并发写同一份全局缓冲，所以一律按自己那条的 id 挑，不断言全局条数。
+
+    /// 命令一开跑就该在日志里出现，哪怕还没有结果——诊断问的正是"现在卡在哪条上"
+    #[test]
+    fn a_running_command_is_already_in_the_log() {
+        let call = begin(None, &["fetch", "origin"]);
+        let mine: Vec<Call> = since(0, LIMIT)
+            .into_iter()
+            .filter(|item| item.id == call.id)
+            .collect();
+        assert_eq!(mine.len(), 1, "开跑落一条就够，收尾时不该另起一行");
+        assert!(mine[0].running);
+        assert_eq!(mine[0].args, "fetch origin", "命令行要立刻可读，不能等跑完");
+        call.finish(Some(0), true, "");
+    }
+
+    #[test]
+    fn finishing_rewrites_that_row_instead_of_appending() {
+        let call = begin(None, &["push", "origin"]);
+        let id = call.id;
+        call.line("error: failed to push some refs");
+        call.finish(Some(1), false, "error: failed to push some refs");
+
+        let mine: Vec<Call> = since(0, LIMIT)
+            .into_iter()
+            .filter(|item| item.id == id)
+            .collect();
+        assert_eq!(mine.len(), 1, "收尾是改那一行，不是再来一行");
+        assert!(!mine[0].running);
+        assert_eq!(mine[0].code, Some(1));
+        assert!(!mine[0].success);
+        assert_eq!(mine[0].stderr, "error: failed to push some refs");
+    }
+
+    /// 界面把游标停在"已收尾的最大 id"，所以还在跑的那条得越过游标再给一次，
+    /// 否则它只会以"进行中"的样子出现一次，之后永远停在假进行中。
+    #[test]
+    fn a_running_row_is_handed_out_again_after_the_cursor() {
+        let running = begin(None, &["clone", "https://example.com/a"]);
+        let running_id = running.id;
+        let later = begin(None, &["status"]);
+        let later_id = later.id;
+        later.finish(Some(0), true, "");
+
+        let back = since(later_id, LIMIT);
+        assert!(
+            back.iter().any(|item| item.id == running_id && item.running),
+            "比游标老、但还在跑的那条必须再出现一次"
+        );
+        running.finish(Some(0), true, "");
+    }
+
+    #[test]
+    fn lines_seen_while_running_show_up_right_away() {
+        let call = begin(None, &["fetch"]);
+        call.line("remote: Bearer abcdefghijkl");
+        let shown = since(0, LIMIT)
+            .into_iter()
+            .find(|item| item.id == call.id)
+            .expect("在途的那一条");
+        assert_eq!(
+            shown.stderr, "remote: Bearer ***\n",
+            "逐行也要先脱敏：这一份是直接给人看的"
+        );
+        call.finish(Some(0), true, "");
     }
 }
