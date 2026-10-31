@@ -268,8 +268,8 @@ function toggleChecked(row: { file: WorkingFile; side: PreviewSide }) {
  *
  * 四条边界：
  * - 输入框里不劫持（`isTypingTarget`），否则写提交信息时按空格会跑去勾文件；
- * - **Space 只在焦点落在 body 上时才算勾选**：焦点在按钮上时那是"按这个按钮"，
- *   抢过来会让「全部暂存」按不动；
+ * - **Space 只在焦点落在 body 上时才算勾选**：焦点在按钮或列头全选框上时那是"按这个控件"，
+ *   抢过来会让整列的一次性全选按不动；
  * - 分段面板开着时 Space 归它，那一栏里勾的是 hunk 而不是整个文件；
  * - **弹层开着时不管**：naive-ui 的弹层自己收方向键与 Esc。历史页那边也没有这道闸，
  *   代价是弹层里按 ↑↓ 会把背后的列表也选走一行——这里沿用同一口径，不另立标准。
@@ -398,20 +398,21 @@ function refreshWorktree() {
     -->
     <section class="list-card">
       <header class="list-head">
-        <span>已暂存（{{ staged.length }}）</span>
         <!--
-          空列不摆操作：一个禁用的「全部取消暂存」除了多一行灰字什么也不给，
-          而这一列本来就只剩一行空态。
+          列头的全选框就是这一列的"全部"：勾它 = 把这列的每一份一次 git add 进去，
+          取消它 = 一次 git reset 全部退回。和每行前面那颗框是同一套语义，
+          只是范围从一行变成整列——行前的框本来就表示"这一半在不在暂存区"。
+          原先这两个入口是「全部暂存」「全部取消暂存」两个文字按钮，占宽且不显眼。
         -->
-        <n-button
-          v-if="staged.length"
-          size="small"
-          quaternary
-          :disabled="busy"
-          @click="unstageAll"
-        >
-          全部取消暂存
-        </n-button>
+        <span class="head-title">
+          <n-checkbox
+            :checked="staged.length > 0"
+            :disabled="busy || !staged.length"
+            title="一次 git reset 把已暂存的全部退回工作区"
+            @update:checked="unstageAll"
+          />
+          已暂存（{{ staged.length }}）
+        </span>
       </header>
       <div ref="stagedList" class="file-list" @scroll="stagedOnScroll">
         <template v-if="staged.length">
@@ -451,19 +452,18 @@ function refreshWorktree() {
 
     <section class="list-card fill" :class="{ 'is-empty': !changed.length }">
       <header class="list-head">
-        <span>变更（{{ changed.length }}）</span>
+        <span class="head-title">
+          <n-checkbox
+            :checked="false"
+            :disabled="busy || !changed.length"
+            title="一次 git add 把这一列全部加进暂存区"
+            @update:checked="stageAll"
+          />
+          变更（{{ changed.length }}）
+        </span>
         <span class="head-ops">
-          <n-button
-            v-if="changed.length"
-            size="small"
-            quaternary
-            :disabled="busy"
-            @click="stageAll"
-          >
-            全部暂存
-          </n-button>
           <!-- 刷新作用于两份清单与整个页面状态，挂在主清单（变更）的头部；
-               走 circle 图标钮：和文字操作按钮并排时不抢位置 -->
+               走 circle 图标钮：全选框就在列头左侧，右边只留图标才不挤 -->
           <n-button
             size="tiny"
             quaternary
@@ -627,6 +627,13 @@ function refreshWorktree() {
   font-size: 12px;
   font-weight: 600;
   color: var(--text-3);
+}
+
+.head-title {
+  display: flex;
+  align-items: center;
+  /* 与行内的「勾选框 → 状态标签」同一间距，列头这颗框才和下面一列框对得上 */
+  gap: 8px;
 }
 
 .head-ops {
