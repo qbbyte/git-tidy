@@ -282,6 +282,8 @@ export const useWriteStore = defineStore("write", () => {
   async function push(remote: string, branch: string, setUpstream: boolean, forceWithLease = false) {
     const id = requireId();
     if (id === null) return null;
+    syncLines.value = [];
+    syncAction.value = "push";
     try {
       const report = await remotePush(id, remote, branch, setUpstream, forceWithLease);
       await repos.refreshRefs();
@@ -289,6 +291,8 @@ export const useWriteStore = defineStore("write", () => {
     } catch (err) {
       error.value = wrapError(err);
       return null;
+    } finally {
+      syncAction.value = null;
     }
   }
 
@@ -296,6 +300,8 @@ export const useWriteStore = defineStore("write", () => {
   async function deleteRemoteBranch(remote: string, branch: string) {
     const id = requireId();
     if (id === null) return null;
+    syncLines.value = [];
+    syncAction.value = "delete_remote_branch";
     try {
       const report = await remoteDeleteBranch(id, remote, branch);
       await repos.refreshRefs();
@@ -303,6 +309,8 @@ export const useWriteStore = defineStore("write", () => {
     } catch (err) {
       error.value = wrapError(err);
       return null;
+    } finally {
+      syncAction.value = null;
     }
   }
 
