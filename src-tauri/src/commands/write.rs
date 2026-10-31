@@ -472,6 +472,7 @@ pub async fn remote_pull(
 /// 但审计仍然必要：万一推错了分支，“我推了什么”必须查得到。
 #[tauri::command]
 pub async fn remote_push(
+    app: AppHandle,
     state: State<'_, Arc<Db>>,
     id: i64,
     remote: String,
@@ -489,7 +490,14 @@ pub async fn remote_push(
             Request::new(id, path.clone(), "push")
                 .affecting(Some(remote.clone()), Some(branch.clone())),
             &mut || {
-                let report = sync::push(&path, &remote, &branch, set_upstream, force_with_lease)?;
+                let report = sync::push(
+                    &path,
+                    &remote,
+                    &branch,
+                    set_upstream,
+                    force_with_lease,
+                    |line| emit(&app, id, "push", line),
+                )?;
                 captured = Some(report);
                 Ok(())
             },
@@ -504,6 +512,7 @@ pub async fn remote_push(
 
 #[tauri::command]
 pub async fn remote_delete_branch(
+    app: AppHandle,
     state: State<'_, Arc<Db>>,
     id: i64,
     remote: String,
@@ -519,7 +528,9 @@ pub async fn remote_delete_branch(
             Request::new(id, path.clone(), "delete_remote_branch")
                 .affecting(Some(format!("{remote}/{branch}")), None),
             &mut || {
-                let report = sync::delete_remote_branch(&path, &remote, &branch)?;
+                let report = sync::delete_remote_branch(&path, &remote, &branch, |line| {
+                    emit(&app, id, "delete_remote_branch", line)
+                })?;
                 captured = Some(report);
                 Ok(())
             },

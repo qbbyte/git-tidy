@@ -81,13 +81,17 @@ where
 ///
 /// **只用 `--force-with-lease`，绝不用裸 `--force`**（§7.12）：对方抢先推过东西时，
 /// 裸 force 会把别人的提交抹掉，lease 会失败并保留现场。
-pub fn push(
+pub fn push<F>(
     repo: &Path,
     remote: &str,
     branch: &str,
     set_upstream: bool,
     force_with_lease: bool,
-) -> Result<SyncReport, GitError> {
+    mut on_line: F,
+) -> Result<SyncReport, GitError>
+where
+    F: FnMut(&str),
+{
     let mut args = vec!["push".to_string()];
     if set_upstream {
         args.push("-u".to_string());
@@ -97,7 +101,7 @@ pub fn push(
     }
     args.push(remote.to_string());
     args.push(branch.to_string());
-    let report = run_streaming(repo, &args, "push", &mut |_| {})?;
+    let report = run_streaming(repo, &args, "push", &mut on_line)?;
     Ok(SyncReport {
         updated: updated_refs(&report.summary, branch),
         ..report
@@ -106,18 +110,22 @@ pub fn push(
 
 /// 删除远程分支。`push <remote> --delete <br>`：这是远程写，确认强度按 §7.12 走，
 /// 界面上要求用户手输分支名。
-pub fn delete_remote_branch(
+pub fn delete_remote_branch<F>(
     repo: &Path,
     remote: &str,
     branch: &str,
-) -> Result<SyncReport, GitError> {
+    mut on_line: F,
+) -> Result<SyncReport, GitError>
+where
+    F: FnMut(&str),
+{
     let args = vec![
         "push".to_string(),
         remote.to_string(),
         "--delete".to_string(),
         branch.to_string(),
     ];
-    run_streaming(repo, &args, "delete_remote_branch", &mut |_| {})
+    run_streaming(repo, &args, "delete_remote_branch", &mut on_line)
 }
 
 /// lease 被拒时给一条能执行的话（§7.12）：对方已经推了新东西。
@@ -283,7 +291,7 @@ mod tests {
         let (_tmp, _bare, work) = pair();
         must(&work, &["checkout", "-q", "-b", "feat/new"]);
 
-        let report = push(&work, "origin", "feat/new", true, false).expect("push");
+        let report = push(&work, "origin", "feat/new", true, false, |_| {}).expect("push");
         assert!(!report.summary.is_empty());
         let listed = must(&work, &["ls-remote", "--heads", "origin"]);
         assert!(listed.contains("refs/heads/feat/new"), "{listed}");
@@ -324,7 +332,7 @@ mod tests {
         must(&work, &["reset", "-q", "--hard", "HEAD~1"]);
         commit(&work, "我改写的\n", "feat: 改写后的版本");
 
-        let err = push(&work, "origin", "shared", false, true).expect_err("lease 该挡住");
+        let err = push(&work, "origin", "shared", false, true, |_| {}).expect_err("lease 该挡住");
         assert!(matches!(err, GitError::Diverged { .. }), "{err:?}");
 
         // 远端那一条必须还在。要查**远端**而不是本地跟踪引用：
@@ -407,7 +415,8 @@ mod tests {
         must(&work, &["branch", "doomed"]);
         must(&work, &["push", "-q", "origin", "doomed"]);
 
-        let report = delete_remote_branch(&work, "origin", "doomed").expect("删远程分支");
+        let report =
+            delete_remote_branch(&work, "origin", "doomed", |_| {}).expect("删远程分支");
         assert_eq!(report.action, "delete_remote_branch");
         let listed = must(&work, &["ls-remote", "--heads", "origin"]);
         assert!(!listed.contains("refs/heads/doomed"), "{listed}");
