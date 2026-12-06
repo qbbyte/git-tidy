@@ -259,8 +259,21 @@ mod tests {
 
     use std::fs;
 
+    /// 测试里的每条 git 都带上 `-c protocol.file.allow=always`。
+    ///
+    /// 三件必须说明的事：
+    /// - **为什么不能写进仓库配置**：`protocol.*` 只认"受保护的配置"（system / global /
+    ///   命令行），仓库里的 `.git/config` 故意不算——否则一个恶意仓库自己就能开 file 传输。
+    ///   之前写在父仓库配置里那条（`git config protocol.file.allow always`）是无效的。
+    /// - **为什么不改 `GIT_CONFIG_GLOBAL`**：那是进程级环境变量，测试是并行跑的，一个用例
+    ///   析构时 `remove_var` 会把正在用它的另一个用例的配置抽走。macOS 那次失败就是这么来的：
+    ///   同一份代码在 Linux/Windows 上碰巧没撞上调度。
+    /// - **为什么 `-c` 能传进子进程**：`git submodule add` 会 fork 出 `git clone`，子进程从
+    ///   `GIT_CONFIG_PARAMETERS` 继承 `-c` 的设置，所以整条调用链都放行。
     fn git_in(dir: &Path, args: &[&str]) {
-        let out = process::run(Some(dir), args).expect("spawn git");
+        let mut full = vec!["-c", "protocol.file.allow=always"];
+        full.extend_from_slice(args);
+        let out = process::run(Some(dir), &full).expect("spawn git");
         assert!(out.success, "git {args:?} 失败：{}", out.stderr);
     }
 
@@ -276,53 +289,14 @@ mod tests {
         dir
     }
 
-    /// 临时把 `protocol.file.allow` 开成 always，让 git 允许用本地目录做子模块源。
-    ///
-    /// 真实仓库的子模块来自 https/ssh，不受此限制；这里只是为了让测试能在本地临时目录间克隆。
-    /// 通过 `GIT_CONFIG_GLOBAL` 注入一个只含这条配置的临时文件，覆盖进程级的全局配置，
-    /// 不碰用户真实 git 配置；guard 析构时清掉环境变量，不影响同进程里的其它测试模块。
-    struct FileTransport {
-        _dir: tempfile::TempDir,
-    }
-    impl FileTransport {
-        fn enable() -> Self {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let cfg = dir.path().join("gitconfig");
-            process::run(
-                None,
-                &[
-                    "config",
-                    "--file",
-                    cfg.to_str().expect("path"),
-                    "protocol.file.allow",
-                    "always",
-                ],
-            )
-            .expect("写入测试用 gitconfig")
-            .expect_success()
-            .expect("写入测试用 gitconfig");
-            std::env::set_var("GIT_CONFIG_GLOBAL", cfg.to_str().expect("path"));
-            Self { _dir: dir }
-        }
-    }
-    impl Drop for FileTransport {
-        fn drop(&mut self) {
-            std::env::remove_var("GIT_CONFIG_GLOBAL");
-        }
-    }
-
     /// 父仓库：先有一个根提交，再 add 一个子模块并提交。
-    fn parent_repo() -> (FileTransport, tempfile::TempDir, tempfile::TempDir) {
-        let _allow = FileTransport::enable();
+    fn parent_repo() -> (tempfile::TempDir, tempfile::TempDir) {
         let remote = make_remote();
         let parent = tempfile::tempdir().expect("tempdir");
         git_in(parent.path(), &["init", "-q", "-b", "main", "."]);
         git_in(parent.path(), &["config", "user.name", "t"]);
         git_in(parent.path(), &["config", "user.email", "t@example.com"]);
         git_in(parent.path(), &["config", "core.autocrlf", "false"]);
-        // 测试用本地目录做"远端"子模块源。新版 git 默认禁止 file:// 传输协议，
-        // 真实仓库的子模块来自 https/ssh 不受影响，这里只是让测试能克隆本地临时目录。
-        git_in(parent.path(), &["config", "protocol.file.allow", "always"]);
         fs::write(parent.path().join("root.txt"), "root\n").expect("write");
         git_in(parent.path(), &["add", "root.txt"]);
         git_in(parent.path(), &["commit", "-q", "-m", "feat: root"]);
@@ -333,12 +307,12 @@ mod tests {
             parent.path(),
             &["commit", "-q", "-m", "feat: add submodule"],
         );
-        (_allow, parent, remote)
+        (parent, remote)
     }
 
     #[test]
     fn lists_declared_submodule_with_initialized_state() {
-        let (_allow, parent, _remote) = parent_repo();
+        let (parent, _remote) = parent_repo();
 
         let entries = list(parent.path()).expect("list");
         assert_eq!(entries.len(), 1, "应该正好有一个子模块");
@@ -353,7 +327,7 @@ mod tests {
 
     #[test]
     fn deinit_then_init_round_trips_state() {
-        let (_allow, parent, _remote) = parent_repo();
+        let (parent, _remote) = parent_repo();
 
         run_action(parent.path(), SubmoduleAction::Deinit, Some("libs/foo")).expect("deinit");
 
@@ -376,7 +350,7 @@ mod tests {
 
     #[test]
     fn sync_is_safe_and_keeps_submodule_count() {
-        let (_allow, parent, _remote) = parent_repo();
+        let (parent, _remote) = parent_repo();
         run_action(parent.path(), SubmoduleAction::Sync, Some("libs/foo")).expect("sync");
         let entries = list(parent.path()).expect("list");
         assert_eq!(entries.len(), 1);
@@ -385,7 +359,7 @@ mod tests {
     #[test]
     fn parse_rejects_unknown_action_and_traversal_path() {
         // 未知 action 在命令层被拒，这里直接验证纯函数层的拒绝
-        let (_allow, parent, _remote) = parent_repo();
+        let (parent, _remote) = parent_repo();
         let bad = run_action(parent.path(), SubmoduleAction::Update, Some("../escape"))
             .expect_err("含 .. 的路径必须被拒");
         assert!(matches!(bad, GitError::InvalidArgument { .. }), "{bad:?}");
