@@ -25,22 +25,44 @@ interface Piece {
   changed: boolean;
 }
 
-type Row =
-  | {
-      type: "hunk";
-      key: string;
-      oldRange: string;
-      newRange: string;
-      header: string;
-    }
-  | {
-      type: "line";
-      key: string;
-      kind: LineKind;
-      oldNo: number | null;
-      newNo: number | null;
-      pieces: Piece[];
-    };
+interface HunkRow {
+  type: "hunk";
+  key: string;
+  oldRange: string;
+  newRange: string;
+  header: string;
+}
+
+interface LineRow {
+  type: "line";
+  key: string;
+  kind: LineKind;
+  oldNo: number | null;
+  newNo: number | null;
+  pieces: Piece[];
+}
+
+/**
+ * 并排模式里的一格：只留这一侧自己的行号和片段。
+ *
+ * 对侧那一格不在这个对象里，由 `PairRow` 的另一半给——一格里塞两侧的行号，
+ * 读的时候还得靠字段名判断是哪一侧，等于把并排又拆回去了。
+ */
+interface Cell {
+  no: number | null;
+  kind: LineKind;
+  pieces: Piece[];
+}
+
+interface PairRow {
+  type: "pair";
+  key: string;
+  /** 这一侧没有对应行就是 null（新增只有右、删除只有左），模板画成空格 */
+  left: Cell | null;
+  right: Cell | null;
+}
+
+type Row = HunkRow | LineRow | PairRow;
 
 /** 模板读的那一版片段：多带一份预计算好的高亮 token */
 interface RenderPiece extends Piece {
@@ -48,28 +70,34 @@ interface RenderPiece extends Piece {
   tokens: Token[] | null;
 }
 
+interface RenderCell {
+  no: number | null;
+  kind: LineKind;
+  pieces: RenderPiece[];
+}
+
 type RenderRow =
-  | {
-      type: "hunk";
-      key: string;
-      oldRange: string;
-      newRange: string;
-      header: string;
-    }
-  | {
-      type: "line";
-      key: string;
-      kind: LineKind;
-      oldNo: number | null;
-      newNo: number | null;
-      pieces: RenderPiece[];
-    };
+  | HunkRow
+  | (Omit<LineRow, "pieces"> & { pieces: RenderPiece[] })
+  | (Omit<PairRow, "left" | "right"> & { left: RenderCell | null; right: RenderCell | null });
+
+/**
+ * 正文怎么摆：单栏统一（左旧右新两个行号）还是两侧并排。
+ *
+ * 默认单栏：底部面板是可以拖高的，压到半屏时并排每栏只剩两百来像素，
+ * 折行折得比改动本身还长。并排是"想看得更清楚"时的选择，不是默认姿势。
+ */
+type ViewMode = "unified" | "split";
+const viewMode = ref<ViewMode>("unified");
 
 const rows = computed<Row[]>(() => {
   const diff = props.diff;
   if (diff === null || diff.render !== "text") return [];
   const out: Row[] = [];
-  diff.hunks.forEach((hunk, index) => collect(out, hunk, index));
+  diff.hunks.forEach((hunk, index) => {
+    if (viewMode.value === "split") collectSplit(out, hunk, index);
+    else collect(out, hunk, index);
+  });
   return out;
 });
 
@@ -128,6 +156,71 @@ function collect(out: Row[], hunk: Hunk, hunkIndex: number) {
   }
 }
 
+/**
+ * 并排模式的行：把上面那一版统一行按位置摆成左右两栏。
+ *
+ * 为什么不另起一套配对：词级高亮（`collect` 里的 `trim`）已经算完了，并排只是把同一批行
+ * 换个摆法——这里再算一次，两栏的底色早晚和单栏不一致。配对规则也跟着单栏走：
+ * 删增数量相等才逐行对位，不等就整行标改，不硬凑成"这一行就是改自那一行"。
+ */
+function collectSplit(out: Row[], hunk: Hunk, hunkIndex: number) {
+  // 单栏那一版只会产出 hunk 与 line；声明窄一点，后面读 `kind` 才不用二次判断
+  const flat: (HunkRow | LineRow)[] = [];
+  collect(flat, hunk, hunkIndex);
+
+  let i = 0;
+  while (i < flat.length) {
+    const row = flat[i];
+    if (row.type === "hunk") {
+      out.push(row);
+      i += 1;
+      continue;
+    }
+    // 上下文行：两侧是同一行内容，各取自己那侧的行号
+    if (row.kind === "context") {
+      out.push({ type: "pair", key: row.key, left: cell(row, "old"), right: cell(row, "new") });
+      i += 1;
+      continue;
+    }
+    // `\ 文件末尾没有换行`：哪一侧都不属于，整行拉通，原位摆着
+    if (row.kind === "meta") {
+      out.push(row);
+      i += 1;
+      continue;
+    }
+    // 一段连续的增删：按位置对齐，多出来的一侧留空，不跟对面的行硬配
+    const dels: LineRow[] = [];
+    const adds: LineRow[] = [];
+    while (i < flat.length) {
+      const cur = flat[i];
+      if (cur.type !== "line" || cur.kind === "context" || cur.kind === "meta") break;
+      if (cur.kind === "delete") dels.push(cur);
+      else adds.push(cur);
+      i += 1;
+    }
+    const count = Math.max(dels.length, adds.length);
+    for (let j = 0; j < count; j += 1) {
+      const left: LineRow | undefined = dels[j];
+      const right: LineRow | undefined = adds[j];
+      out.push({
+        type: "pair",
+        key: (left ?? right)?.key ?? `${hunkIndex}-p${j}`,
+        left: left === undefined ? null : cell(left, "old"),
+        right: right === undefined ? null : cell(right, "new"),
+      });
+    }
+  }
+}
+
+/** 取统一行里的一侧，让并排的模板只认行号和片段 */
+function cell(row: LineRow, side: "old" | "new"): Cell {
+  return {
+    no: side === "old" ? row.oldNo : row.newNo,
+    kind: row.kind,
+    pieces: row.pieces,
+  };
+}
+
 /** 取连续的同向行。`\` 那一句（没有末尾换行）挂在它前面那行后面，不打断这一段 */
 function takeRun(lines: Line[], from: number, kind: LineKind) {
   const picked: Line[] = [];
@@ -144,7 +237,7 @@ function takeRun(lines: Line[], from: number, kind: LineKind) {
   return { picked, start: from, next: i };
 }
 
-function whole(line: Line, key: string): Row {
+function whole(line: Line, key: string): LineRow {
   return {
     type: "line",
     key,
@@ -159,7 +252,7 @@ function whole(line: Line, key: string): Row {
   };
 }
 
-function pieces(line: Line, other: Line | null, key: string): Row {
+function pieces(line: Line, other: Line | null, key: string): LineRow {
   return {
     type: "line",
     key,
@@ -377,11 +470,8 @@ const scrollEl = ref<HTMLElement | null>(null);
 const rowsCount = () => rows.value.length;
 // hunk 比 line 高（上下 3px 内边距 + 上下边框），先给接近的估算，渲染后由 measureRow 量准
 const rowEstimate = (i: number): number => (rows.value[i]?.type === "hunk" ? 24 : 18);
-const { start, end, padTop, padBottom, onScroll, resetScroll, measureRow } = useDynamicVirtualList(
-  scrollEl,
-  rowsCount,
-  rowEstimate,
-);
+const { start, end, padTop, padBottom, onScroll, scrollToIndex, resetScroll, measureRow } =
+  useDynamicVirtualList(scrollEl, rowsCount, rowEstimate);
 
 /**
  * 模板真正读的那一版行：`rows` 的可见窗口切片，每个片段带上算好的高亮 token。
@@ -399,16 +489,53 @@ const { start, end, padTop, padBottom, onScroll, resetScroll, measureRow } = use
 const visibleRows = computed<RenderRow[]>(() => {
   const on = highlightOn.value && langSupported.value;
   const language = lang.value;
-  return rows.value.slice(start.value, end.value).map((row) => {
+  const withTokens = (pieces: Piece[]): RenderPiece[] =>
+    pieces.map((piece) => ({
+      ...piece,
+      tokens: on ? highlightCached(piece.text, language) : null,
+    }));
+  return rows.value.slice(start.value, end.value).map((row): RenderRow => {
     if (row.type === "hunk") return row;
-    return {
-      ...row,
-      pieces: row.pieces.map((piece) => ({
-        ...piece,
-        tokens: on ? highlightCached(piece.text, language) : null,
-      })),
-    };
+    if (row.type === "pair") {
+      return {
+        ...row,
+        left: row.left === null ? null : { ...row.left, pieces: withTokens(row.left.pieces) },
+        right: row.right === null ? null : { ...row.right, pieces: withTokens(row.right.pieces) },
+      };
+    }
+    return { ...row, pieces: withTokens(row.pieces) };
   });
+});
+
+/**
+ * 差异导航：记的是 hunk 行在 `rows` 里的下标，不是第几处。
+ *
+ * 跳过去只能靠 `scrollToIndex`——窗口化之后目标行根本不在 DOM 里，
+ * `scrollIntoView` 找不到它，会跳了个寂寞。
+ */
+const hunkRows = computed(() => {
+  const out: number[] = [];
+  rows.value.forEach((row, index) => {
+    if (row.type === "hunk") out.push(index);
+  });
+  return out;
+});
+
+/** 上/下跳到第几处（-1 = 还没跳过）。到头绕回另一头，跟 IDEA 一样 */
+const cursor = ref(-1);
+
+function jump(step: 1 | -1) {
+  const list = hunkRows.value;
+  if (list.length === 0) return;
+  const n = list.length;
+  cursor.value =
+    cursor.value < 0 || cursor.value >= n ? (step > 0 ? 0 : n - 1) : (cursor.value + step + n) % n;
+  scrollToIndex(list[cursor.value]);
+}
+
+// 换文件、换摆法，hunk 的行下标全变了；接着上一次的编号走，会跳到不相干的地方
+watch([() => props.diff?.path, viewMode], () => {
+  cursor.value = -1;
 });
 </script>
 
@@ -537,17 +664,47 @@ const visibleRows = computed<RenderRow[]>(() => {
       />
 
       <div v-else class="body">
-        <!-- 高亮开关紧贴正文：它在文件标题旁边才有人会去关 -->
-        <div class="hl-bar">
+        <!--
+          工具条紧贴正文：摆法、跳转、高亮都在这里，只有正在看正文的人才去动它们。
+          「忽略空白」不在这条上——它要重新取一次 diff，归调用方（预览栏标题）管。
+        -->
+        <div class="toolbar">
+          <n-radio-group v-model:value="viewMode" size="small">
+            <n-radio-button value="unified">统一</n-radio-button>
+            <n-radio-button value="split">并排</n-radio-button>
+          </n-radio-group>
+          <n-button
+            size="small"
+            quaternary
+            :disabled="hunkRows.length === 0"
+            title="上一处改动"
+            @click="jump(-1)"
+            >↑</n-button
+          >
+          <n-button
+            size="small"
+            quaternary
+            :disabled="hunkRows.length === 0"
+            title="下一处改动"
+            @click="jump(1)"
+            >↓</n-button
+          >
+          <span class="muted">{{ hunkRows.length }} 处改动</span>
+          <span class="spacer"></span>
           <n-button size="small" quaternary :disabled="!langSupported" @click="highlightOn = !highlightOn">
             {{ highlightOn && langSupported ? "语法高亮：开" : "语法高亮：关" }}
           </n-button>
-          <span class="muted">{{ LANG_LABEL[lang] }}</span>
-          <span v-if="!langSupported" class="muted">
-            这个扩展名没有高亮规则（文本与 Markdown 刻意不做：符号一堆，上色只会妨阅读）
-          </span>
+          <span
+            class="muted"
+            :title="
+              langSupported
+                ? ''
+                : '这个扩展名没有高亮规则（文本与 Markdown 刻意不做：符号一堆，上色只会妨阅读）'
+            "
+            >{{ LANG_LABEL[lang] }}</span
+          >
         </div>
-        <!-- 正文单独一个滚动容器：窗口化只裁这里的行，上面的开关行固定不滚 -->
+        <!-- 正文单独一个滚动容器：窗口化只裁这里的行，上面的工具条固定不滚 -->
         <div ref="scrollEl" class="scroll" @scroll="onScroll">
           <div v-if="padTop > 0" class="pad" :style="{ height: padTop + 'px' }"></div>
           <template v-for="(row, i) in visibleRows" :key="row.key">
@@ -559,6 +716,55 @@ const visibleRows = computed<RenderRow[]>(() => {
               <span class="hunk-range">旧 {{ row.oldRange }}　新 {{ row.newRange }}</span>
               <span v-if="row.header" class="hunk-name">{{ row.header }}</span>
             </div>
+
+            <!-- 并排：左右各一格。缺的那一侧留空，不把对面的内容硬拉过来占位 -->
+            <div
+              v-else-if="row.type === 'pair'"
+              class="pair"
+              :ref="(el) => measureRow(el, start + i)"
+            >
+              <div class="cell" :class="row.left ? row.left.kind : 'blank'">
+                <template v-if="row.left">
+                  <span class="no">{{ row.left.no ?? "" }}</span>
+                  <span class="code"
+                    ><span
+                      v-for="(piece, index) in row.left.pieces"
+                      :key="index"
+                      :class="{ mark: piece.changed }"
+                      ><template v-if="piece.tokens"
+                        ><span
+                          v-for="(token, j) in piece.tokens"
+                          :key="j"
+                          :class="`tk-${token.kind}`"
+                          >{{ token.text }}</span
+                        ></template
+                      ><template v-else>{{ piece.text }}</template></span
+                    ></span
+                  >
+                </template>
+              </div>
+              <div class="cell" :class="row.right ? row.right.kind : 'blank'">
+                <template v-if="row.right">
+                  <span class="no">{{ row.right.no ?? "" }}</span>
+                  <span class="code"
+                    ><span
+                      v-for="(piece, index) in row.right.pieces"
+                      :key="index"
+                      :class="{ mark: piece.changed }"
+                      ><template v-if="piece.tokens"
+                        ><span
+                          v-for="(token, j) in piece.tokens"
+                          :key="j"
+                          :class="`tk-${token.kind}`"
+                          >{{ token.text }}</span
+                        ></template
+                      ><template v-else>{{ piece.text }}</template></span
+                    ></span
+                  >
+                </template>
+              </div>
+            </div>
+
             <div
               v-else
               class="line"
@@ -640,15 +846,21 @@ const visibleRows = computed<RenderRow[]>(() => {
 }
 
 /**
- * 语法高亮的开关行。它跟着 diff 正文走而不是页面头部——只有正在看正文的人才会想关它。
+ * 正文上方的工具条：摆法、差异跳转、语法高亮。
+ * 它跟着 diff 正文走而不是页面头部——只有正在看正文的人才会去动它。
  * 高亮缺失的语言（无规则扩展名）直接禁用开关，而不是给一个按了没反应的按钮。
  */
-.hl-bar {
+.toolbar {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 4px 8px;
   border-bottom: 1px solid var(--border);
+}
+
+/* 左半边（摆法 / 跳转 / 处数）与右半边（高亮）分开，窗口窄也不会挤成一团 */
+.spacer {
+  flex: 1;
 }
 
 /**
@@ -731,6 +943,59 @@ const visibleRows = computed<RenderRow[]>(() => {
 .line.meta {
   color: var(--text-3);
   font-style: italic;
+}
+
+/* ---- 并排 ---- */
+
+.pair {
+  display: flex;
+  align-items: stretch;
+  white-space: pre-wrap;
+  word-break: break-all;
+  line-height: 18px;
+}
+
+/**
+ * 一格 = 一行号 + 一段代码。
+ * 高度靠 `align-items: stretch` 撑齐：一侧折了行，另一侧跟着长，
+ * 两栏之间的竖线才不会断成一截一截。
+ */
+.cell {
+  display: flex;
+  align-items: flex-start;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.cell + .cell {
+  border-left: 1px solid var(--border);
+}
+
+.cell.add {
+  background: var(--ok-bg);
+}
+
+.cell.delete {
+  background: var(--error-bg);
+}
+
+/* 对侧没有对应行：斜纹空档，一眼看出"这里本来就没有"，而不是"这行是空的" */
+.cell.blank {
+  background:
+    repeating-linear-gradient(
+      135deg,
+      transparent 0 6px,
+      rgba(128, 128, 128, 0.18) 6px 7px
+    ),
+    var(--surface-sunken);
+}
+
+.cell.add .mark {
+  background: rgba(46, 160, 67, 0.28);
+}
+
+.cell.delete .mark {
+  background: rgba(203, 36, 49, 0.22);
 }
 
 /* 改过的词再深一档：整行已经上了底色，只有这一段才是真动了的 */

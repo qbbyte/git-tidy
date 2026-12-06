@@ -2,11 +2,13 @@ import { commitDiff } from "@/api/diff";
 import {
   buildGroupPrompt,
   buildPrompt,
+  buildRetryPrompt,
   normalizeEndpoint,
   normalizeType,
   parseCommitGroups,
   parseCommitMessage,
   redactKey,
+  reviewCommit,
   validateConfig,
   type AiConfig,
   type GeneratedCommit,
@@ -31,6 +33,12 @@ export type {
  * 那个模型服务。代价是 API Key 过一道 WebView，所以 Key 存在哪、谁能看到它，
  * 在设置页与 README 里都写明了。
  */
+
+/** 会话里的一条消息；只用到 user / assistant 两种角色 */
+export interface ChatMessage {
+  role: "user" | "assistant";
+  content: string;
+}
 
 /**
  * 单条提交信息的空闲超时。流式响应里 **60 秒没有收到任何新数据** 才判定失败：
@@ -58,10 +66,13 @@ const PARAM_REJECTED = new RegExp(
 /**
  * 真正发请求的唯一出口。校验、取 key、超时、错误脱敏都在这里，
  * 单条生成与拆分分组只负责各自的提示词与解析。
+ *
+ * `messages` 给的是整段对话而不是一句 prompt：重试要带上上一轮的回答，
+ * 只发"你刚才写得不对"模型无从对照，只能瞎猜。
  */
 async function chat(
   config: AiConfig,
-  prompt: string,
+  messages: ChatMessage[],
   temperature: number,
   timeoutMs: number,
 ): Promise<string> {
@@ -78,7 +89,7 @@ async function chat(
   const payload = {
     model: config.model.trim(),
     temperature,
-    messages: [{ role: "user", content: prompt }],
+    messages,
     stream: true,
   };
 
@@ -244,21 +255,52 @@ function readEvent(event: string): string | typeof DONE {
   return text;
 }
 
-/** 单条提交信息：带上 diff 与 type 白名单，返回可直接填进表单的一组字段。 */
+/**
+ * 单条提交信息：带上 diff 与 type 白名单，返回可直接填进表单的一组字段。
+ *
+ * `styleSamples` 是这个仓库最近的几条合规 subject，只作为语气与粒度的参照：
+ * 同一个仓库里「修复登录态丢失」和「fix(auth): 修复 token 过期后仍复用旧缓存」是两种
+ * 粒度，规则说不清哪个对，仓库自己的历史说得清。
+ */
 export async function requestCommitMessage(
   config: AiConfig,
   diff: string,
   allowedTypes: string[],
+  styleSamples: string[] = [],
 ): Promise<GeneratedCommit> {
-  const content = await chat(
-    config,
-    buildPrompt(diff, allowedTypes),
-    0.2,
-    REQUEST_TIMEOUT_MS,
-  );
-  const parsed = parseCommitMessage(content);
-  parsed.type = normalizeType(parsed.type, allowedTypes);
-  return parsed;
+  const messages: ChatMessage[] = [
+    { role: "user", content: buildPrompt(diff, allowedTypes, styleSamples) },
+  ];
+  const first = settle(parseCommitMessage(await chat(config, messages, 0.2, REQUEST_TIMEOUT_MS)), allowedTypes);
+
+  const problem = reviewCommit(first);
+  if (problem === null) return first;
+
+  // 只重试一次：连「照着示例写」都做不到的模型，问第三遍也只是多花一次钱。
+  // 重试把上一轮的回答一起带回去——只发「你写得不对」，模型无从对照，只能瞎猜。
+  try {
+    const again = await chat(
+      config,
+      [
+        ...messages,
+        { role: "assistant", content: first.raw },
+        { role: "user", content: buildRetryPrompt(first.raw, problem) },
+      ],
+      0.2,
+      REQUEST_TIMEOUT_MS,
+    );
+    const second = settle(parseCommitMessage(again), allowedTypes);
+    // 重写出来还是不成句，就退回第一版：重试是为了更好，不是为了走个流程
+    return second.type !== null && second.description !== "" ? second : first;
+  } catch {
+    // 重试失败不该把已经拿到的那一条一起扔掉
+    return first;
+  }
+}
+
+/** 解析之后统一把 type 收敛进白名单。首次与重试共用，免得两边规则走岔 */
+function settle(info: GeneratedCommit, allowedTypes: string[]): GeneratedCommit {
+  return { ...info, type: normalizeType(info.type, allowedTypes) };
 }
 
 /**
@@ -274,7 +316,7 @@ export async function requestCommitGroups(
 ): Promise<GeneratedGroups> {
   const content = await chat(
     config,
-    buildGroupPrompt(files, diff, allowedTypes, omitted),
+    [{ role: "user", content: buildGroupPrompt(files, diff, allowedTypes, omitted) }],
     0.1,
     GROUP_TIMEOUT_MS,
   );

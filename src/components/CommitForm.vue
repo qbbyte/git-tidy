@@ -24,6 +24,7 @@ import {
   type Spec,
 } from "@/api/spec";
 import { requestCommitMessage, stagedDiff } from "@/api/ai";
+import { listCommits } from "@/api/commit";
 import { shrinkDiff, type GeneratedCommit, type ShrunkDiff } from "@/lib/ai";
 import { usePrefsStore } from "@/stores/prefs";
 import SplitCommitModal from "@/components/SplitCommitModal.vue";
@@ -258,15 +259,36 @@ const aiEnabled = computed(() => {
 /** 草稿里已经有东西时，弹窗要点破"会覆盖"，别让人以为在追加 */
 const aiWillOverwrite = computed(() => !!description.value.trim() || !!body.value.trim());
 
+/** 风格参照取几条：够模型看出粒度就行，太多会把提示词挤满，也容易诱导它抄现成的 */
+const STYLE_SAMPLES = 12;
+
+/**
+ * 读这个仓库最近的合规提交当风格参照。
+ *
+ * 只取 `commitType !== null` 的：不合规的历史（「update」「临时提交」）正是我们要它别学的，
+ * 混进去等于给模型一个坏榜样。读失败不报错——风格参照是加分项，不该挡住生成本身。
+ */
+async function recentStyle(): Promise<string[]> {
+  try {
+    const page = await listCommits(props.repoId, 0, STYLE_SAMPLES * 2);
+    return page.commits
+      .filter((commit) => commit.commitType !== null)
+      .slice(0, STYLE_SAMPLES)
+      .map((commit) => commit.subject);
+  } catch {
+    return [];
+  }
+}
+
 async function onAiGenerate() {
   const config = aiConfig.value;
   if (!spec.value || !config || !aiEnabled.value) return;
   aiError.value = null;
   aiGenerating.value = true;
   try {
-    const diff = await stagedDiff(props.repoId);
+    const [diff, style] = await Promise.all([stagedDiff(props.repoId), recentStyle()]);
     aiShrink.value = shrinkDiff(diff);
-    aiResult.value = await requestCommitMessage(config, diff, spec.value.types);
+    aiResult.value = await requestCommitMessage(config, diff, spec.value.types, style);
   } catch (err) {
     aiError.value = err instanceof Error ? err.message : String(err);
   } finally {
