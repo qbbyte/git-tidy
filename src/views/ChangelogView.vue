@@ -292,6 +292,23 @@ const canPublish = computed(
   () => canWrite.value && headSha.value !== null && !publishing.value && version.value.trim() !== "",
 );
 
+/**
+ * 按钮为什么是灰的。
+ *
+ * 之前只绑了 `:disabled`，条件不满足时按钮就是一块点不动的色块，点下去毫无反馈，
+ * 用的人只会以为是坏了。把原因写出来，比留一个沉默的禁用态好。
+ */
+const publishBlocked = computed(() => {
+  if (publishing.value) return "";
+  if (!canWrite.value) return "只读仓库不能发布：需要工作区才能建标签";
+  if (headSha.value === null) return "还没有提交可以打标签";
+  if (version.value.trim() === "") return "先填版本号";
+  return "";
+});
+
+/** 发布自己的错误就地显示：页面顶部的错误条在滚到这张卡时看不见 */
+const publishError = ref<string | null>(null);
+
 function confirmPublish() {
   const name = version.value.trim();
   if (!name) return;
@@ -311,15 +328,29 @@ function confirmPublish() {
 async function publish(name: string) {
   publishing.value = true;
   published.value = null;
+  publishError.value = null;
   try {
     const result = await writes.publishTag(remoteName.value, name, tagMessage.value.trim());
     if (result === null) {
-      error.value = writes.error ?? new GitTidyError("publish", "发布失败");
+      const failure = writes.error ?? new GitTidyError("publish", "发布失败");
+      error.value = failure;
+      publishError.value = failure.message;
+      message.error(failure.message);
       return;
     }
     published.value = { tag: result.tag, pushed: result.pushed };
-    if (result.pushed) message.success(`已发布 ${result.tag}`);
-    else error.value = writes.error ?? new GitTidyError("publish", "标签已建好，但推送失败");
+    if (result.pushed) {
+      message.success(`已发布 ${result.tag}`);
+    } else {
+      const failure = writes.error ?? new GitTidyError("publish", "标签已建好，但推送失败");
+      error.value = failure;
+      publishError.value = `标签 ${result.tag} 已建好，但没推上去：${failure.message}`;
+      message.error(`标签已建好，推送失败`);
+    }
+  } catch (err) {
+    // publishTag 自己会兜错，走到这里说明是意料之外的异常；不吞掉，摆出来
+    publishError.value = err instanceof Error ? err.message : String(err);
+    message.error(publishError.value);
   } finally {
     publishing.value = false;
   }
@@ -491,29 +522,35 @@ watch(repoId, load);
           </div>
 
           <span />
-          <n-space align="center" class="publish-actions">
-            <n-button
-              type="primary"
-              :disabled="!canPublish"
-              :loading="publishing"
-              @click="confirmPublish"
-            >
-              发布 {{ version.trim() || "…" }}
-            </n-button>
-            <n-button
-              v-if="published && !published.pushed"
-              :loading="publishing"
-              @click="retryPush"
-            >
-              重试推送 {{ published.tag }}
-            </n-button>
-            <n-button v-if="actionsUrl" quaternary @click="openUrl(actionsUrl)">
-              看 CI 进度
-            </n-button>
-            <n-button v-if="releasesUrl" quaternary @click="openUrl(releasesUrl)">
-              Releases
-            </n-button>
-          </n-space>
+          <div class="publish-foot">
+            <n-alert v-if="publishError" type="error" :bordered="false" class="publish-error">
+              {{ publishError }}
+            </n-alert>
+            <n-space align="center" class="publish-actions">
+              <n-button
+                type="primary"
+                :disabled="!canPublish"
+                :loading="publishing"
+                @click="confirmPublish"
+              >
+                发布 {{ version.trim() || "…" }}
+              </n-button>
+              <n-button
+                v-if="published && !published.pushed"
+                :loading="publishing"
+                @click="retryPush"
+              >
+                重试推送 {{ published.tag }}
+              </n-button>
+              <n-button v-if="actionsUrl" quaternary @click="openUrl(actionsUrl)">
+                看 CI 进度
+              </n-button>
+              <n-button v-if="releasesUrl" quaternary @click="openUrl(releasesUrl)">
+                Releases
+              </n-button>
+              <span v-if="publishBlocked" class="muted">{{ publishBlocked }}</span>
+            </n-space>
+          </div>
         </div>
 
         <n-alert v-if="published?.pushed" type="success" :bordered="false" class="publish-done">
@@ -727,6 +764,19 @@ watch(repoId, load);
 
 .publish-actions {
   margin-top: 2px;
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.publish-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.publish-error {
+  margin: 0;
 }
 
 .publish-done {

@@ -1,5 +1,5 @@
 import { computed, ref, shallowRef, triggerRef } from "vue";
-import { defineStore } from "pinia";
+import { acceptHMRUpdate, defineStore } from "pinia";
 import { GitTidyError } from "@/api/client";
 import {
   fetchGraph,
@@ -180,4 +180,11 @@ export const useCommitStore = defineStore("commits", () => {
 /** 两份筛选条件是不是同一组：JSON 比一遍，顺序也算（Rust 侧按顺序组参数） */
 function sameFilter(a: CommitFilter, b: CommitFilter): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
+}
+
+// dev 下编辑本文件时，让已经建出来的 store 实例换上新 action。
+// 没有这段，改完 store 不刷新窗口就会撞上 "xxx is not a function"：
+// Vite 只替换了模块，Pinia 缓存的还是旧定义产出的那个实例。
+if (import.meta.hot) {
+  import.meta.hot.accept(acceptHMRUpdate(useCommitStore, import.meta.hot));
 }

@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { computed, ref, shallowRef } from "vue";
-import { defineStore } from "pinia";
+import { acceptHMRUpdate, defineStore } from "pinia";
 import { GitTidyError, wrapError } from "@/api/client";
 import {
   abortOperation,
@@ -408,3 +408,10 @@ export const useWriteStore = defineStore("write", () => {
     deleteRemoteBranch,
   };
 });
+
+// dev 下编辑本文件时，让已经建出来的 store 实例换上新 action。
+// 没有这段，改完 store 不刷新窗口就会撞上 "xxx is not a function"：
+// Vite 只替换了模块，Pinia 缓存的还是旧定义产出的那个实例。
+if (import.meta.hot) {
+  import.meta.hot.accept(acceptHMRUpdate(useWriteStore, import.meta.hot));
+}
