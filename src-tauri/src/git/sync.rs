@@ -108,6 +108,41 @@ where
     })
 }
 
+/// 推送一个标签。这是"发布"的最后一步：CI 监听 `v*` 标签，推上去就等于开跑。
+///
+/// 用 `refs/tags/<tag>` 全名而不是裸标签名：裸名可能被 git 解释成同名分支（标签与分支
+/// 同名时分支优先），全名把意图钉死。
+///
+/// **不给 `--force`**：标签是"这个版本长什么样"的承诺，覆盖已发布的标签会让已经下载过
+/// 旧包的人对不上号。远端重名就失败，让人换个版本号——这也是 `refs/tags/` 全名之外
+/// 第二个必须说清的点。
+pub fn push_tag<F>(
+    repo: &Path,
+    remote: &str,
+    tag: &str,
+    mut on_line: F,
+) -> Result<SyncReport, GitError>
+where
+    F: FnMut(&str),
+{
+    let args = vec![
+        "push".to_string(),
+        remote.to_string(),
+        format!("refs/tags/{tag}"),
+    ];
+    let outcome = run_streaming(repo, &args, "tag_push", &mut on_line);
+    if let Err(GitError::GitFailed { stderr }) = &outcome {
+        if stderr.contains("already exists") || stderr.contains("[rejected]") {
+            return Err(GitError::GitFailed {
+                stderr: format!(
+                    "远端已经有标签 {tag}，没有被覆盖（标签是已发布版本的承诺，不替人改写）。换一个版本号再发。\n{stderr}"
+                ),
+            });
+        }
+    }
+    outcome
+}
+
 /// 删除远程分支。`push <remote> --delete <br>`：这是远程写，确认强度按 §7.12 走，
 /// 界面上要求用户手输分支名。
 pub fn delete_remote_branch<F>(
@@ -283,6 +318,43 @@ mod tests {
         assert!(
             must(&work, &["rev-parse", "origin/main"]) != must(&work, &["rev-parse", "HEAD"]),
             "fetch 之后远程引用要指到别人的提交上"
+        );
+    }
+
+    /// 发布：附注标签推上去要出现在远端的 refs/tags 里；同名标签第二次推必须被拒，
+    /// 而且**远端那个标签还在原来那个提交上**——这正是"不给 --force"的意义。
+    #[test]
+    fn a_tag_pushes_once_and_is_never_overwritten() {
+        let (_tmp, _bare, work) = pair();
+        must(&work, &["tag", "-a", "v1.0.0", "-m", "发布 v1.0.0"]);
+        let first = must(&work, &["rev-parse", "HEAD"]);
+
+        let report = push_tag(&work, "origin", "v1.0.0", |_| {}).expect("首次推送");
+        assert!(!report.summary.is_empty());
+        let listed = must(&work, &["ls-remote", "--tags", "origin"]);
+        assert!(
+            listed.contains("refs/tags/v1.0.0"),
+            "标签要出现在远端：{listed}"
+        );
+
+        // 同一版本再发一次：本地把标签挪到新提交也不行，远端不覆盖
+        commit(&work, "2\n", "fix: 又改了一行");
+        must(&work, &["tag", "-f", "-a", "v1.0.0", "-m", "发布 v1.0.0"]);
+        let err = push_tag(&work, "origin", "v1.0.0", |_| {}).expect_err("重名必须失败");
+        let message = format!("{err:?}");
+        assert!(
+            message.contains("v1.0.0"),
+            "错误里要带上是哪个标签：{message}"
+        );
+
+        // 附注标签在远端有两条记录：标签对象本身，和解引用后的 `^{}` 提交。
+        // 这里列全部再筛，不用 `ls-remote <pattern>`：按精确引用名过滤时 git 不给 `^{}` 那行
+        let remote_tags = must(&work, &["ls-remote", "--tags", "origin"]);
+        assert!(
+            remote_tags
+                .lines()
+                .any(|line| line.ends_with("refs/tags/v1.0.0^{}") && line.starts_with(&first)),
+            "远端标签不能被动过：期望解引用到 {first}，实际 {remote_tags}"
         );
     }
 

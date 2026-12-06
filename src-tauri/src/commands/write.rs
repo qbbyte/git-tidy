@@ -510,6 +510,42 @@ pub async fn remote_push(
     Ok(report)
 }
 
+/// 推送标签（发布）。远程写，与 `remote_push` 同一条路径：过 `write_guard`、留审计。
+///
+/// 本地 HEAD 不动，回滚对它没有意义，但"我什么时候发了哪个版本"必须查得到——
+/// 这条记录是把变更日志和远端标签对起来的唯一线索。
+#[tauri::command]
+pub async fn remote_push_tag(
+    app: AppHandle,
+    state: State<'_, Arc<Db>>,
+    id: i64,
+    remote: String,
+    tag: String,
+) -> Result<SyncReport, GitError> {
+    // 标签名和分支名同一套字符约束：它会被拼进参数位，带 `-` 开头的会被 git 当成选项
+    check_remote_token(&remote, &tag)?;
+    let db = state.inner().clone();
+    let path = worktree(&db, id).await?;
+    tauri::async_runtime::spawn_blocking(move || -> Result<SyncReport, GitError> {
+        let mut captured: Option<SyncReport> = None;
+        guard::run(
+            &db,
+            Request::new(id, path.clone(), "tag_push")
+                .affecting(Some(format!("{remote}/tags/{tag}")), None),
+            &mut || {
+                let report = sync::push_tag(&path, &remote, &tag, |line| {
+                    emit(&app, id, "tag_push", line)
+                })?;
+                captured = Some(report);
+                Ok(())
+            },
+        )?;
+        Ok(captured.expect("body 跑过就一定有结果"))
+    })
+    .await
+    .map_err(GitError::internal)?
+}
+
 #[tauri::command]
 pub async fn remote_delete_branch(
     app: AppHandle,

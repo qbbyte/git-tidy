@@ -119,6 +119,7 @@ pub fn run() {
             commands::write::remote_fetch,
             commands::write::remote_pull,
             commands::write::remote_push,
+            commands::write::remote_push_tag,
             commands::write::remote_delete_branch,
             commands::write::file_partial_support,
             commands::write::files_stage_hunks,
