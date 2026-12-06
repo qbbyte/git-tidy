@@ -319,7 +319,8 @@ pub fn undo_last(
         .as_deref()
         .and_then(|detail| detail.strip_prefix("index-tree:"))
     {
-        crate::git::process::run(Some(&path), &["reset", "--soft", head_before])?.expect_success()?;
+        crate::git::process::run(Some(&path), &["reset", "--soft", head_before])?
+            .expect_success()?;
         crate::git::process::run(Some(&path), &["read-tree", tree])?.expect_success()?;
         let _ = backup::drop(&path, &entry.backup_ref);
         let conn = lock(&db.conn);
@@ -442,9 +443,8 @@ fn rollback_batch(
             crate::git::process::run(Some(path), &["reset", "--soft", sha])?.expect_success()?;
         }
         None => {
-            let branch = current_branch(path)?.ok_or_else(|| {
-                GitError::Internal("空仓库的批量提交回滚时找不到当前分支".into())
-            })?;
+            let branch = current_branch(path)?
+                .ok_or_else(|| GitError::Internal("空仓库的批量提交回滚时找不到当前分支".into()))?;
             // 执行体可能一条提交都没建成；`update-ref -d` 对不存在的 ref 是空操作
             crate::git::process::run(
                 Some(path),
@@ -820,7 +820,11 @@ mod tests {
                     stderr: "第二组故意失败".into(),
                 })
             };
-            run(&db, request(&dir, "commit_split").in_commit_batch_scope(), &mut body)
+            run(
+                &db,
+                request(&dir, "commit_split").in_commit_batch_scope(),
+                &mut body,
+            )
         };
 
         let err = result.expect_err("第二组失败，整批必须失败");
@@ -844,7 +848,9 @@ mod tests {
             std::fs::read_to_string(dir.path().join("b.txt")).expect("read"),
             "已暂存\n"
         );
-        let entry = journal::last(&lock(&db.conn), 1).expect("last").expect("有一条");
+        let entry = journal::last(&lock(&db.conn), 1)
+            .expect("last")
+            .expect("有一条");
         assert_eq!(entry.status, journal::Status::RolledBack);
     }
 
@@ -875,7 +881,9 @@ mod tests {
             .expect("批量提交")
         };
 
-        let entry = journal::last(&lock(&db.conn), 1).expect("last").expect("有一条");
+        let entry = journal::last(&lock(&db.conn), 1)
+            .expect("last")
+            .expect("有一条");
         assert_eq!(entry.status, journal::Status::Ok);
         let expected_detail = format!("index-tree:{index_before}");
         assert_eq!(
@@ -936,7 +944,11 @@ mod tests {
                     stderr: "第二组故意失败".into(),
                 })
             };
-            run(&db, request(&dir, "commit_split").in_commit_batch_scope(), &mut body)
+            run(
+                &db,
+                request(&dir, "commit_split").in_commit_batch_scope(),
+                &mut body,
+            )
         };
 
         assert!(result.is_err());
@@ -949,14 +961,19 @@ mod tests {
         assert!(
             files.iter().all(|file| file.untracked),
             "索引要清空，文件回到未跟踪：{:?}",
-            files.iter().map(|file| file.path.clone()).collect::<Vec<_>>()
+            files
+                .iter()
+                .map(|file| file.path.clone())
+                .collect::<Vec<_>>()
         );
         assert_eq!(
             std::fs::read_to_string(dir.path().join("a.txt")).expect("read"),
             "第一版\n",
             "工作区不能被回滚动到"
         );
-        let entry = journal::last(&lock(&db.conn), 1).expect("last").expect("有一条");
+        let entry = journal::last(&lock(&db.conn), 1)
+            .expect("last")
+            .expect("有一条");
         assert_eq!(entry.status, journal::Status::RolledBack);
     }
 }

@@ -405,9 +405,10 @@ fn write_patch(repo: &Path, patch: &str) -> Result<String, GitError> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.subsec_nanos())
         .unwrap_or_default();
-    let path = repo
-        .join(std::path::Path::new(dir.trim()))
-        .join(format!("git-tidy-patch-{}-{unique}-{seq}", std::process::id()));
+    let path = repo.join(std::path::Path::new(dir.trim())).join(format!(
+        "git-tidy-patch-{}-{unique}-{seq}",
+        std::process::id()
+    ));
     std::fs::write(&path, patch)
         .map_err(|err| GitError::Internal(format!("写补丁临时文件失败：{err}")))?;
     Ok(path.to_string_lossy().into_owned())

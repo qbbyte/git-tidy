@@ -672,9 +672,10 @@ mod tests {
                     .iter()
                     .any(|segment| segment.from == row.lane && segment.to == row.lane);
                 let bends_below = straight
-                    && rows[below].segments.iter().any(|segment| {
-                        segment.from == row.lane && segment.to == rows[below].lane
-                    });
+                    && rows[below]
+                        .segments
+                        .iter()
+                        .any(|segment| segment.from == row.lane && segment.to == rows[below].lane);
                 let Some(edge) = edge else {
                     assert!(
                         bends_below,

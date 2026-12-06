@@ -89,7 +89,9 @@ pub fn list(repo: &Path) -> Result<Vec<SubmoduleEntry>, GitError> {
                 path: d.path.clone(),
                 url: d.url,
                 branch: d.branch,
-                state: info.map(|i| i.state).unwrap_or(SubmoduleState::Uninitialized),
+                state: info
+                    .map(|i| i.state)
+                    .unwrap_or(SubmoduleState::Uninitialized),
                 current_commit: info.and_then(|i| i.commit.clone()),
                 describe: info.and_then(|i| i.describe.clone()),
             }
@@ -118,7 +120,11 @@ pub fn list(repo: &Path) -> Result<Vec<SubmoduleEntry>, GitError> {
 ///
 /// path 做了基本清洗：不允许空串或含 `..` 的写法逃出仓库根（git 按相对仓库根解析，
 /// 这里只拦明显越界的输入，真正的路径校验交给 git 本身）。
-pub fn run_action(repo: &Path, action: SubmoduleAction, path: Option<&str>) -> Result<(), GitError> {
+pub fn run_action(
+    repo: &Path,
+    action: SubmoduleAction,
+    path: Option<&str>,
+) -> Result<(), GitError> {
     if let Some(p) = path {
         if p.trim().is_empty() {
             return Err(GitError::InvalidArgument {
@@ -321,13 +327,12 @@ mod tests {
         git_in(parent.path(), &["add", "root.txt"]);
         git_in(parent.path(), &["commit", "-q", "-m", "feat: root"]);
 
-        let url = remote
-            .path()
-            .to_str()
-            .expect("path")
-            .replace('\\', "/");
+        let url = remote.path().to_str().expect("path").replace('\\', "/");
         git_in(parent.path(), &["submodule", "add", &url, "libs/foo"]);
-        git_in(parent.path(), &["commit", "-q", "-m", "feat: add submodule"]);
+        git_in(
+            parent.path(),
+            &["commit", "-q", "-m", "feat: add submodule"],
+        );
         (_allow, parent, remote)
     }
 
@@ -350,14 +355,16 @@ mod tests {
     fn deinit_then_init_round_trips_state() {
         let (_allow, parent, _remote) = parent_repo();
 
-        run_action(parent.path(), SubmoduleAction::Deinit, Some("libs/foo"))
-            .expect("deinit");
+        run_action(parent.path(), SubmoduleAction::Deinit, Some("libs/foo")).expect("deinit");
 
         let deinit = list(parent.path()).expect("list");
-        assert_eq!(deinit[0].state, SubmoduleState::Uninitialized, "deinit 后应为未初始化");
+        assert_eq!(
+            deinit[0].state,
+            SubmoduleState::Uninitialized,
+            "deinit 后应为未初始化"
+        );
 
-        run_action(parent.path(), SubmoduleAction::Init, Some("libs/foo"))
-            .expect("init");
+        run_action(parent.path(), SubmoduleAction::Init, Some("libs/foo")).expect("init");
 
         let reinit = list(parent.path()).expect("list");
         assert_eq!(
@@ -387,9 +394,15 @@ mod tests {
     #[test]
     fn action_parse_round_trips_known_variants() {
         assert_eq!(SubmoduleAction::parse("init"), Some(SubmoduleAction::Init));
-        assert_eq!(SubmoduleAction::parse("update"), Some(SubmoduleAction::Update));
+        assert_eq!(
+            SubmoduleAction::parse("update"),
+            Some(SubmoduleAction::Update)
+        );
         assert_eq!(SubmoduleAction::parse("sync"), Some(SubmoduleAction::Sync));
-        assert_eq!(SubmoduleAction::parse("deinit"), Some(SubmoduleAction::Deinit));
+        assert_eq!(
+            SubmoduleAction::parse("deinit"),
+            Some(SubmoduleAction::Deinit)
+        );
         assert_eq!(SubmoduleAction::parse("bogus"), None);
     }
 

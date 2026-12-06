@@ -372,13 +372,14 @@ mod tests {
     #[test]
     fn token_shape_blocks_dash_prefix_and_keeps_legitimate_names() {
         for bad in ["", "   ", "-f", "-\tsneaky", "with space", "tab\tinside"] {
-            assert!(
-                check_token_shape(bad).is_err(),
-                "形状校验该拒：{bad:?}"
-            );
+            assert!(check_token_shape(bad).is_err(), "形状校验该拒：{bad:?}");
         }
         for ok in ["main", "feat/x", "origin", "upstream/mirror", "v1.2.3"] {
-            assert_eq!(check_token_shape(ok).unwrap(), ok, "合法名字原样通过：{ok:?}");
+            assert_eq!(
+                check_token_shape(ok).unwrap(),
+                ok,
+                "合法名字原样通过：{ok:?}"
+            );
         }
         // 首尾空白会被 trim 掉：这是约定，调用方拿到的是去掉空白后的名字
         assert_eq!(check_token_shape("  main  ").unwrap(), "main");

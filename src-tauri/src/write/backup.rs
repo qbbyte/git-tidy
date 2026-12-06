@@ -199,8 +199,11 @@ mod tests {
     #[test]
     fn two_backups_in_the_same_second_get_different_names() {
         let names: Vec<String> = (0..50).map(|_| stamp()).collect();
-        let unique: std::collections::HashSet<&str> =
-            names.iter().map(String::as_str).collect();
-        assert_eq!(unique.len(), names.len(), "同一秒内的 stamp 必须全部不同：{names:?}");
+        let unique: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(
+            unique.len(),
+            names.len(),
+            "同一秒内的 stamp 必须全部不同：{names:?}"
+        );
     }
 }

@@ -228,10 +228,7 @@ impl Preferences {
         let mut fixed = self.clone();
         fixed.window.width = fixed.window.width.max(MIN_WINDOW_WIDTH);
         fixed.window.height = fixed.window.height.max(MIN_WINDOW_HEIGHT);
-        fixed.ai.diff_budget = fixed
-            .ai
-            .diff_budget
-            .clamp(MIN_DIFF_BUDGET, MAX_DIFF_BUDGET);
+        fixed.ai.diff_budget = fixed.ai.diff_budget.clamp(MIN_DIFF_BUDGET, MAX_DIFF_BUDGET);
         fixed.ssh.key_path = fixed.ssh.key_path.trim().to_string();
         // 主机名只去空白，不在这里补默认值：补了会让"写出去的值"和"传进来的值"不等；
         // 空串本身就表示"按 github.com 处理"，由 `host_or_default` 解释
@@ -503,7 +500,10 @@ mod tests {
             (ThemeMode::Dark, "dark"),
             (ThemeMode::Sepia, "sepia"),
         ] {
-            assert_eq!(serde_json::to_string(&variant).expect("encode"), format!("\"{name}\""));
+            assert_eq!(
+                serde_json::to_string(&variant).expect("encode"),
+                format!("\"{name}\"")
+            );
             assert_eq!(
                 serde_json::from_str::<ThemeMode>(&format!("\"{name}\"")).expect("decode"),
                 variant

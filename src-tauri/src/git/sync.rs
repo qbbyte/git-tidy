@@ -415,8 +415,7 @@ mod tests {
         must(&work, &["branch", "doomed"]);
         must(&work, &["push", "-q", "origin", "doomed"]);
 
-        let report =
-            delete_remote_branch(&work, "origin", "doomed", |_| {}).expect("删远程分支");
+        let report = delete_remote_branch(&work, "origin", "doomed", |_| {}).expect("删远程分支");
         assert_eq!(report.action, "delete_remote_branch");
         let listed = must(&work, &["ls-remote", "--heads", "origin"]);
         assert!(!listed.contains("refs/heads/doomed"), "{listed}");

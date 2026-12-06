@@ -101,9 +101,7 @@ pub fn search(
                 truncated: false,
             });
         }
-        return Err(GitError::GitFailed {
-            stderr: out.stderr,
-        });
+        return Err(GitError::GitFailed { stderr: out.stderr });
     }
 
     parse(&out.stdout)
@@ -137,16 +135,12 @@ fn parse(raw: &str) -> Result<GrepResult, GitError> {
             });
         }
         let path = fields[0];
-        let line_no: u32 = fields[1]
-            .parse()
-            .map_err(|_| GitError::ParseFailure {
-                snippet: process::snippet(record),
-            })?;
-        let col_no: u32 = fields[2]
-            .parse()
-            .map_err(|_| GitError::ParseFailure {
-                snippet: process::snippet(record),
-            })?;
+        let line_no: u32 = fields[1].parse().map_err(|_| GitError::ParseFailure {
+            snippet: process::snippet(record),
+        })?;
+        let col_no: u32 = fields[2].parse().map_err(|_| GitError::ParseFailure {
+            snippet: process::snippet(record),
+        })?;
         // 第 4 段起都是文本；正常只有一段，合并以防万一
         let text = fields[3..].join("\u{0}");
 
@@ -200,11 +194,11 @@ mod tests {
     #[test]
     fn finds_a_match_in_the_worktree() {
         let dir = repo();
-        write(&dir.path(), "a.rs", "fn main() {}\nhello_world();\n");
-        commit(&dir.path(), "feat: a");
+        write(dir.path(), "a.rs", "fn main() {}\nhello_world();\n");
+        commit(dir.path(), "feat: a");
 
         let result = search(
-            &dir.path(),
+            dir.path(),
             "hello",
             false,
             false,
@@ -223,11 +217,11 @@ mod tests {
     #[test]
     fn no_match_is_an_empty_result_not_an_error() {
         let dir = repo();
-        write(&dir.path(), "a.rs", "nothing here\n");
-        commit(&dir.path(), "feat: a");
+        write(dir.path(), "a.rs", "nothing here\n");
+        commit(dir.path(), "feat: a");
 
         let result = search(
-            &dir.path(),
+            dir.path(),
             "definitely_not_present_xyz",
             false,
             false,
@@ -243,12 +237,12 @@ mod tests {
     #[test]
     fn fixed_string_matches_literally() {
         let dir = repo();
-        write(&dir.path(), "a.rs", "a + b == c\n");
-        commit(&dir.path(), "feat: a");
+        write(dir.path(), "a.rs", "a + b == c\n");
+        commit(dir.path(), "feat: a");
 
         // "-" 在默认 regex 里是区间符，单独出现会让 git grep 报错；-F 下按字面量匹配
         let with_fixed = search(
-            &dir.path(),
+            dir.path(),
             "a + b",
             false,
             true,
@@ -263,13 +257,13 @@ mod tests {
     #[test]
     fn searches_a_specific_revision() {
         let dir = repo();
-        write(&dir.path(), "a.rs", "version_one\n");
-        commit(&dir.path(), "feat: v1");
-        write(&dir.path(), "a.rs", "version_two\n");
-        commit(&dir.path(), "feat: v2");
+        write(dir.path(), "a.rs", "version_one\n");
+        commit(dir.path(), "feat: v1");
+        write(dir.path(), "a.rs", "version_two\n");
+        commit(dir.path(), "feat: v2");
 
         let at_v1 = search(
-            &dir.path(),
+            dir.path(),
             "version_one",
             false,
             false,
@@ -281,7 +275,7 @@ mod tests {
         assert!(!at_v1.files.is_empty(), "旧版本里应有 version_one");
 
         let missing_in_v1 = search(
-            &dir.path(),
+            dir.path(),
             "version_two",
             false,
             false,
@@ -290,21 +284,18 @@ mod tests {
             None,
         )
         .expect("search");
-        assert!(
-            missing_in_v1.files.is_empty(),
-            "旧版本里不应有 version_two"
-        );
+        assert!(missing_in_v1.files.is_empty(), "旧版本里不应有 version_two");
     }
 
     #[test]
     fn path_filter_limits_which_files_are_searched() {
         let dir = repo();
-        write(&dir.path(), "a.rs", "target_token\n");
-        write(&dir.path(), "b.txt", "target_token\n");
-        commit(&dir.path(), "feat: a");
+        write(dir.path(), "a.rs", "target_token\n");
+        write(dir.path(), "b.txt", "target_token\n");
+        commit(dir.path(), "feat: a");
 
         let only_rs = search(
-            &dir.path(),
+            dir.path(),
             "target_token",
             false,
             false,

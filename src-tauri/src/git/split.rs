@@ -368,10 +368,7 @@ fn validate(
     }
     if !duplicate.is_empty() {
         return Err(GitError::BadSplit {
-            detail: format!(
-                "这些文件被分到了不止一组：{}",
-                list_names(&duplicate)
-            ),
+            detail: format!("这些文件被分到了不止一组：{}", list_names(&duplicate)),
         });
     }
 
@@ -402,8 +399,7 @@ fn validate(
                 .collect();
             args.extend(specs.iter().map(String::as_str));
             let out = process::run(Some(repo), &args)?.expect_success()?;
-            let changed: HashSet<&str> =
-                out.split('\0').filter(|name| !name.is_empty()).collect();
+            let changed: HashSet<&str> = out.split('\0').filter(|name| !name.is_empty()).collect();
             if let Some(file) = staged
                 .iter()
                 .find(|file| !changed.contains(file.path.as_str()))
@@ -455,10 +451,7 @@ static INDEX_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn temp_index(git_dir: &Path) -> PathBuf {
     let seq = INDEX_SEQ.fetch_add(1, Ordering::Relaxed);
-    git_dir.join(format!(
-        "git-tidy-split-index-{}-{seq}",
-        std::process::id()
-    ))
+    git_dir.join(format!("git-tidy-split-index-{}-{seq}", std::process::id()))
 }
 
 fn brief(err: GitError) -> String {
@@ -525,7 +518,9 @@ mod tests {
     }
 
     fn head_count(dir: &Path) -> usize {
-        git(dir, &["rev-list", "--count", "HEAD"]).parse().expect("count")
+        git(dir, &["rev-list", "--count", "HEAD"])
+            .parse()
+            .expect("count")
     }
 
     #[test]
@@ -568,9 +563,15 @@ mod tests {
         assert_eq!(head_count(dir.path()), 3);
 
         // 第一组只能改 a，第二组只能改 b
-        let first = git(dir.path(), &["show", "--pretty=format:", "--name-only", "HEAD~1"]);
+        let first = git(
+            dir.path(),
+            &["show", "--pretty=format:", "--name-only", "HEAD~1"],
+        );
         assert_eq!(first, "a.txt");
-        let second = git(dir.path(), &["show", "--pretty=format:", "--name-only", "HEAD"]);
+        let second = git(
+            dir.path(),
+            &["show", "--pretty=format:", "--name-only", "HEAD"],
+        );
         assert_eq!(second, "b.txt");
         assert!(
             status::list(dir.path()).expect("status").is_empty(),
@@ -596,7 +597,10 @@ mod tests {
         )
         .expect("拆分提交");
 
-        let first = git(dir.path(), &["show", "--pretty=format:", "--name-only", "HEAD~1"]);
+        let first = git(
+            dir.path(),
+            &["show", "--pretty=format:", "--name-only", "HEAD~1"],
+        );
         assert_eq!(first, "a.txt", "第一组不该带上已暂存的 b.txt");
     }
 
@@ -608,8 +612,14 @@ mod tests {
         let before = head_count(dir.path());
 
         let cases = [
-            vec![group("feat: 假路径", &["nope.txt"]), group("fix: 补上", &["a.txt", "b.txt"])],
-            vec![group("feat: 重复", &["a.txt"]), group("fix: 也拿 a", &["a.txt", "b.txt"])],
+            vec![
+                group("feat: 假路径", &["nope.txt"]),
+                group("fix: 补上", &["a.txt", "b.txt"]),
+            ],
+            vec![
+                group("feat: 重复", &["a.txt"]),
+                group("fix: 也拿 a", &["a.txt", "b.txt"]),
+            ],
             vec![group("feat: 漏一个", &["a.txt"])],
         ];
         for groups in cases {
@@ -626,12 +636,8 @@ mod tests {
         fs::write(dir.path().join("a.txt"), "改\n").expect("write");
         let before = head_count(dir.path());
 
-        let err = commit_groups(
-            dir.path(),
-            &Spec::default(),
-            &[group("wip", &["a.txt"])],
-        )
-        .expect_err("不合规的组不能提交");
+        let err = commit_groups(dir.path(), &Spec::default(), &[group("wip", &["a.txt"])])
+            .expect_err("不合规的组不能提交");
         assert!(
             matches!(err, GitError::GroupNotConformant { index: 0, .. }),
             "{err:?}"
@@ -659,7 +665,10 @@ mod tests {
         .expect("提交重命名");
 
         let tree = git(dir.path(), &["ls-tree", "--name-only", "HEAD"]);
-        assert!(!tree.lines().any(|name| name == "a.txt"), "旧路径要消失：{tree}");
+        assert!(
+            !tree.lines().any(|name| name == "a.txt"),
+            "旧路径要消失：{tree}"
+        );
         assert!(tree.lines().any(|name| name == "renamed.txt"), "{tree}");
         let renamed = process::run(
             Some(dir.path()),
@@ -699,7 +708,10 @@ mod tests {
             first.lines().any(|line| line.starts_with('R')),
             "第一条要是改名：{first}"
         );
-        let second = git(dir.path(), &["show", "--pretty=format:", "--name-status", "HEAD"]);
+        let second = git(
+            dir.path(),
+            &["show", "--pretty=format:", "--name-status", "HEAD"],
+        );
         assert!(
             second
                 .lines()

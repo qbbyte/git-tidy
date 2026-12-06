@@ -257,7 +257,7 @@ fn redact_secrets(text: &str) -> String {
         out.push_str(&rest[..token_start]);
         let tail = &rest[token_start..];
         let end = tail
-            .find(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n' | '"' | '\'' | ',' | '}'))
+            .find([' ', '\t', '\r', '\n', '"', '\'', ',', '}'])
             .unwrap_or(tail.len());
         // 太短的"token"是正文而不是凭据（`-m "basic setup"` 里的 setup）。
         // 原样留下并从它后面接着找，避免把提交信息改得面目全非。
@@ -383,7 +383,8 @@ mod tests {
 
         let back = since(later_id, LIMIT);
         assert!(
-            back.iter().any(|item| item.id == running_id && item.running),
+            back.iter()
+                .any(|item| item.id == running_id && item.running),
             "比游标老、但还在跑的那条必须再出现一次"
         );
         running.finish(Some(0), true, "");

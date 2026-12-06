@@ -116,9 +116,7 @@ fn migrate(conn: &Connection) -> Result<(), GitError> {
     if version < 2 {
         batch.push_str(SCHEMA_V2);
     }
-    batch.push_str(&format!(
-        "PRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"
-    ));
+    batch.push_str(&format!("PRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"));
     conn.execute_batch(&batch).map_err(sqlite_failure)?;
     Ok(())
 }
@@ -208,7 +206,8 @@ mod tests {
             conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")
                 .expect("pragmas");
             conn.execute_batch(SCHEMA_V1).expect("v1");
-            conn.pragma_update(None, "user_version", 1i64).expect("v1 version");
+            conn.pragma_update(None, "user_version", 1i64)
+                .expect("v1 version");
             // 模拟升级崩在写 user_version 之前：write_op 已经建出来了
             conn.execute_batch(SCHEMA_V2).expect("v2 tables");
             // 故意不更新 user_version，保持 1

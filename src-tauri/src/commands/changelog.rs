@@ -324,9 +324,7 @@ fn is_git_internal_path(path: &std::path::Path) -> bool {
         Ok(canonical) => canonical,
         Err(_) => normalize_lexically(path),
     };
-    resolved
-        .components()
-        .any(|comp| comp.as_os_str() == ".git")
+    resolved.components().any(|comp| comp.as_os_str() == ".git")
 }
 
 /// 纯词法折叠 `.` 与 `..`：`canonicalize` 在文件还不存在时（新建路径）会失败，
@@ -527,7 +525,12 @@ mod tests {
     fn a_nonexistent_path_with_dotdot_into_git_is_caught_lexically() {
         let dir = repo();
         // 不存在的路径，但词法上落在 .git 子树里
-        let target = dir.path().join("subdir").join("..").join(".git").join("config");
+        let target = dir
+            .path()
+            .join("subdir")
+            .join("..")
+            .join(".git")
+            .join("config");
         assert!(
             is_git_internal_path(&target),
             "canonicalize 失败时词法折叠也要识别出 .git 子树"

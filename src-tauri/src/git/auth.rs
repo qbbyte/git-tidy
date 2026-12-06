@@ -105,7 +105,9 @@ pub fn probe(ssh: &SshConfig, host: &str) -> Probe {
         Err(err) => {
             return Probe {
                 ok: false,
-                message: format!("起不来 ssh 进程：{err}。系统里要能直接跑 ssh（Windows 自带的 OpenSSH 客户端就够）"),
+                message: format!(
+                "起不来 ssh 进程：{err}。系统里要能直接跑 ssh（Windows 自带的 OpenSSH 客户端就够）"
+            ),
                 duration_ms: started.elapsed().as_millis() as i64,
                 code: None,
             }
@@ -114,7 +116,8 @@ pub fn probe(ssh: &SshConfig, host: &str) -> Probe {
     let duration_ms = started.elapsed().as_millis() as i64;
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     // GitHub / Gitee 认证成功时退出码是 1，只认 "successfully authenticated" 这句话
-    let ok = output.status.success() || stderr.to_lowercase().contains("successfully authenticated");
+    let ok =
+        output.status.success() || stderr.to_lowercase().contains("successfully authenticated");
     Probe {
         ok,
         message: if stderr.is_empty() {
@@ -247,9 +250,8 @@ fn write_atomic(path: &Path, body: &str) -> Result<(), GitError> {
     let temp = path.with_extension("git-tidy.tmp");
     std::fs::write(&temp, body)
         .map_err(|err| GitError::Internal(format!("无法写入 {}：{err}", temp.display())))?;
-    std::fs::rename(&temp, path).map_err(|err| {
-        GitError::Internal(format!("无法保存 {}：{err}", path.display()))
-    })
+    std::fs::rename(&temp, path)
+        .map_err(|err| GitError::Internal(format!("无法保存 {}：{err}", path.display())))
 }
 
 #[cfg(test)]
@@ -281,9 +283,15 @@ mod tests {
     #[test]
     fn a_key_path_becomes_a_guarded_command() {
         let cmd = command_for(&key("C:\\Users\\qb a\\.ssh\\id_ed25519")).expect("要有命令");
-        assert!(cmd.contains("\"C:\\Users\\qb a\\.ssh\\id_ed25519\""), "路径要带引号：{cmd}");
+        assert!(
+            cmd.contains("\"C:\\Users\\qb a\\.ssh\\id_ed25519\""),
+            "路径要带引号：{cmd}"
+        );
         assert!(cmd.contains("IdentitiesOnly=yes"), "只认这一把钥匙：{cmd}");
-        assert!(cmd.contains("StrictHostKeyChecking=accept-new"), "首次连接要能过：{cmd}");
+        assert!(
+            cmd.contains("StrictHostKeyChecking=accept-new"),
+            "首次连接要能过：{cmd}"
+        );
         assert!(cmd.contains("BatchMode=yes"), "不能挂在交互提示上：{cmd}");
     }
 
@@ -307,14 +315,21 @@ mod tests {
         let mine = "Host *
     ServerAliveInterval 30\n";
         let once = upsert_block(mine, "github.com", "C:\\Users\\qb\\.ssh\\id_ed25519");
-        assert!(once.starts_with(BLOCK_BEGIN), "必须排在最前面才一定生效：{once}");
+        assert!(
+            once.starts_with(BLOCK_BEGIN),
+            "必须排在最前面才一定生效：{once}"
+        );
         assert!(once.ends_with(mine), "别人的配置原样留在后面：{once}");
         assert_eq!(once.matches(BLOCK_BEGIN).count(), 1);
         assert!(once.contains("IdentityFile \"C:\\Users\\qb\\.ssh\\id_ed25519\""));
 
         // 换钥匙：同名块被替换而不是追加第二份
         let twice = upsert_block(&once, "github.com", "C:\\Users\\qb\\.ssh\\work_key");
-        assert_eq!(twice.matches(BLOCK_BEGIN).count(), 1, "不能攒出第二块：{twice}");
+        assert_eq!(
+            twice.matches(BLOCK_BEGIN).count(),
+            1,
+            "不能攒出第二块：{twice}"
+        );
         assert!(!twice.contains("id_ed25519"), "旧钥匙要消失：{twice}");
         assert!(twice.contains("work_key"));
         assert!(twice.ends_with(mine));
@@ -327,21 +342,32 @@ mod tests {
         let with = upsert_block(mine, "github.com", "/home/qb/.ssh/id_ed25519");
         assert_eq!(strip_block(&with), mine, "撤销之后要还原成原样");
         // 反复开关不会攒空行
-        let churn = upsert_block(&strip_block(&with), "github.com", "/home/qb/.ssh/id_ed25519");
+        let churn = upsert_block(
+            &strip_block(&with),
+            "github.com",
+            "/home/qb/.ssh/id_ed25519",
+        );
         assert_eq!(churn, with);
     }
 
     #[test]
     fn a_block_written_into_an_empty_file_leaves_nothing_behind() {
         let only = upsert_block("", "gitee.com", "/home/qb/.ssh/gitee");
-        assert!(only.starts_with(BLOCK_BEGIN), "空文件直接就是块本身：{only}");
+        assert!(
+            only.starts_with(BLOCK_BEGIN),
+            "空文件直接就是块本身：{only}"
+        );
         assert_eq!(strip_block(&only), "");
     }
 
     #[test]
     fn a_half_written_block_is_left_alone() {
         let broken = format!("{BLOCK_BEGIN}\nHost github.com\n");
-        assert_eq!(strip_block(&broken), broken, "标记不全就不是我们写的，不能猜着删");
+        assert_eq!(
+            strip_block(&broken),
+            broken,
+            "标记不全就不是我们写的，不能猜着删"
+        );
         assert_eq!(strip_block("Host *\n"), "Host *\n");
     }
 
@@ -369,7 +395,10 @@ mod tests {
         };
         assert!(sync_to(&path, &on).expect("sync"));
         let written = std::fs::read_to_string(&path).expect("read");
-        assert!(written.starts_with(BLOCK_BEGIN), "受管块要在最前：{written}");
+        assert!(
+            written.starts_with(BLOCK_BEGIN),
+            "受管块要在最前：{written}"
+        );
         assert!(written.contains("Host github.com"));
         assert!(written.contains("id_ed25519"));
         assert!(written.ends_with(mine), "别人的配置要原样保留：{written}");
@@ -390,7 +419,9 @@ mod tests {
             host: "gitee.com".into(),
         };
         assert!(sync_to(&path, &on).expect("sync"));
-        assert!(std::fs::read_to_string(&path).expect("read").contains("Host gitee.com"));
+        assert!(std::fs::read_to_string(&path)
+            .expect("read")
+            .contains("Host gitee.com"));
 
         // 切回"跟随系统"：同步开关还开着也得把块撤掉，否则本机还在用那把钥匙
         let system = SshConfig {
@@ -404,8 +435,14 @@ mod tests {
     #[test]
     fn a_pasted_remote_url_is_normalized_to_a_host() {
         use crate::store::prefs::normalize_host;
-        assert_eq!(normalize_host("git@github.com:qbbyte/git-tidy.git"), "github.com");
-        assert_eq!(normalize_host("ssh://git@github.com/qbbyte/git-tidy.git"), "github.com");
+        assert_eq!(
+            normalize_host("git@github.com:qbbyte/git-tidy.git"),
+            "github.com"
+        );
+        assert_eq!(
+            normalize_host("ssh://git@github.com/qbbyte/git-tidy.git"),
+            "github.com"
+        );
         assert_eq!(normalize_host("https://gitee.com/x/y.git"), "gitee.com");
         assert_eq!(normalize_host("  "), "github.com");
     }

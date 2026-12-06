@@ -49,9 +49,7 @@ pub fn list(repo: &Path, rev: Option<&str>, limit: usize) -> Result<Vec<ReflogEn
         {
             return Ok(Vec::new());
         }
-        return Err(GitError::GitFailed {
-            stderr: out.stderr,
-        });
+        return Err(GitError::GitFailed { stderr: out.stderr });
     }
 
     parse(&out.stdout)

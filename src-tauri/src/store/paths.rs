@@ -182,9 +182,7 @@ fn absolute(path: PathBuf) -> Result<PathBuf, GitError> {
     }
     std::env::current_dir()
         .map(|cwd| cwd.join(&path))
-        .map_err(|err| {
-            GitError::Internal(format!("无法解析数据目录 {}：{err}", path.display()))
-        })
+        .map_err(|err| GitError::Internal(format!("无法解析数据目录 {}：{err}", path.display())))
 }
 
 #[cfg(test)]
@@ -284,8 +282,8 @@ mod tests {
         let exe = app.join("git-tidy.exe");
         let (config, data) = defaults(tmp.path());
 
-        let got = Storage::resolve_with(&[], None, Some(exe.as_path()), config, data)
-            .expect("resolve");
+        let got =
+            Storage::resolve_with(&[], None, Some(exe.as_path()), config, data).expect("resolve");
 
         assert_eq!(got.source, StorageSource::Portable);
         assert_eq!(got.data_dir, app.join(DATA_SUBDIR));
@@ -340,9 +338,14 @@ mod tests {
         write_config(&config, &chosen).expect("write config");
         let from_env = tmp.path().join("from-env");
 
-        let got =
-            Storage::resolve_with(&[], Some(from_env.clone().into_os_string()), None, config, data)
-                .expect("resolve");
+        let got = Storage::resolve_with(
+            &[],
+            Some(from_env.clone().into_os_string()),
+            None,
+            config,
+            data,
+        )
+        .expect("resolve");
 
         assert_eq!(got.source, StorageSource::Env);
         assert_eq!(got.data_dir, from_env);
@@ -373,8 +376,7 @@ mod tests {
         std::fs::create_dir_all(&config).expect("config dir");
         std::fs::write(config_file(&config), "{ 这不是 JSON").expect("write");
 
-        let got =
-            Storage::resolve_with(&[], None, None, config, data.clone()).expect("resolve");
+        let got = Storage::resolve_with(&[], None, None, config, data.clone()).expect("resolve");
 
         // 坏设置不该让应用起不来：认不出就当没指定
         assert_eq!(got.source, StorageSource::Default);
@@ -391,8 +393,7 @@ mod tests {
         // 清一个已经不存在的文件也不该报错
         clear_config(&config).expect("clear again");
 
-        let got = Storage::resolve_with(&[], None, None, config, data.clone())
-            .expect("resolve");
+        let got = Storage::resolve_with(&[], None, None, config, data.clone()).expect("resolve");
 
         assert_eq!(got.source, StorageSource::Default);
         assert_eq!(got.data_dir, data);

@@ -11,6 +11,10 @@ use crate::store::repos;
 ///
 /// 只接受注册仓库的 id（§7.1）。纯读操作，不经过 write_guard：它不改任何仓库状态。
 /// 参数在命令层先校验，空 pattern / 未知 scope / 缺 rev 都直接拒，不会落到 git 那边。
+///
+/// 参数是扁平的，因为 IPC 那边就是这么传的：前端一次 `invoke` 交一个普通对象，
+/// 收成一个结构体会连带改掉前端的调用形状，收益只是让这个 lint 闭嘴。
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn grep_search(
     state: State<'_, Arc<Db>>,
