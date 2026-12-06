@@ -6,11 +6,15 @@ import {
   aiApiKeyGet,
   aiApiKeySet,
   PULL_STRATEGY_LABEL,
+  sshProbe,
+  sshConfigPath,
   storageClearDataDir,
   storageInfo,
   storageSetDataDir,
   type AiConfig,
   type PullStrategy,
+  type SshAuth,
+  type SshProbe,
   type StorageInfo,
   type StorageSource,
   type ThemeMode,
@@ -189,6 +193,66 @@ function setPrefix(key: "feature" | "hotfix" | "release", value: string) {
 
 function setAutoUpdate(value: boolean) {
   prefsStore.patch(() => ({ autoUpdate: value }));
+}
+
+const sshOptions = [
+  { label: "跟随系统（ssh-agent / ~/.ssh/config）", value: "system" as SshAuth },
+  { label: "指定私钥文件", value: "key" as SshAuth },
+];
+
+function setSshAuth(value: SshAuth) {
+  prefsStore.patch((current) => ({ ssh: { ...current.ssh, auth: value } }));
+}
+
+function setSshKeyPath(value: string) {
+  prefsStore.patch((current) => ({ ssh: { ...current.ssh, keyPath: value } }));
+}
+
+/** 选私钥文件。对话框给的是路径字符串（多选/取消时是数组或 null），这里只要单个文件 */
+async function pickKeyFile() {
+  const picked = await open({ multiple: false, directory: false, title: "选择 SSH 私钥" });
+  if (typeof picked === "string") setSshKeyPath(picked);
+}
+
+const sshConfigFile = ref("");
+const sshConfigError = ref<string | null>(null);
+
+async function loadSshConfigPath() {
+  try {
+    sshConfigFile.value = await sshConfigPath();
+  } catch (err) {
+    sshConfigError.value = wrapError(err).message;
+  }
+}
+
+function setSshSync(value: boolean) {
+  prefsStore.patch((current) => ({ ssh: { ...current.ssh, syncSystem: value } }));
+}
+
+function setSshHost(value: string) {
+  prefsStore.patch((current) => ({ ssh: { ...current.ssh, host: value } }));
+}
+
+const probeHost = ref("github.com");const probeResult = ref<SshProbe | null>(null);
+const probeError = ref<string | null>(null);
+const probeBusy = ref(false);
+
+/**
+ * 探测用的是**已保存**的配置，所以先把写盘队列等完再连——否则刚改完就点，
+ * 探的还是上一把钥匙，结论会反着给。
+ */
+async function runSshProbe() {
+  probeBusy.value = true;
+  probeError.value = null;
+  probeResult.value = null;
+  try {
+    await prefsStore.patch(() => ({}));
+    probeResult.value = await sshProbe(probeHost.value.trim() || "github.com");
+  } catch (err) {
+    probeError.value = wrapError(err).message;
+  } finally {
+    probeBusy.value = false;
+  }
 }
 
 /** 快捷键说明表按分组归拢，顺序跟数组里的一致 */
@@ -420,6 +484,7 @@ onMounted(async () => {
   }
   void ensureReleasesPage();
   void loadStorage();
+  void loadSshConfigPath();
 });
 
 onBeforeUnmount(() => {
@@ -502,6 +567,118 @@ onBeforeUnmount(() => {
                     @update:value="setPull"
                   />
                 </div>
+              </div>
+            </section>
+
+            <section class="card">
+              <div class="card-title">远程认证</div>
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">认证方式</div>
+                  <div class="row-desc">
+                    跟随系统时不动任何环境，git 照常用 ssh-agent 里已加载的钥匙、或 HTTPS 的凭据管理器。
+                    指定私钥只影响本应用起的 git 进程，不改仓库配置。
+                  </div>
+                </div>
+                <div class="row-control">
+                  <n-select
+                    :value="prefs?.ssh?.auth ?? 'system'"
+                    :options="sshOptions"
+                    size="small"
+                    style="width: 280px"
+                    :disabled="!prefs"
+                    @update:value="setSshAuth"
+                  />
+                </div>
+              </div>
+              <div v-if="(prefs?.ssh?.auth ?? 'system') === 'key'" class="row">
+                <div class="row-text">
+                  <div class="row-label">私钥文件</div>
+                  <div class="row-desc">
+                    只记住这个路径，不复制私钥。带口令的私钥请先 <code>ssh-add</code> 到 ssh-agent——
+                    应用是 GUI 进程，没有终端可以让你输口令。
+                  </div>
+                </div>
+                <div class="row-control ssh-key">
+                  <n-input
+                    :value="prefs?.ssh?.keyPath ?? ''"
+                    size="small"
+                    placeholder="C:\Users\you\.ssh\id_ed25519"
+                    @update:value="setSshKeyPath"
+                  />
+                  <n-button size="small" quaternary @click="pickKeyFile">选择…</n-button>
+                </div>
+              </div>
+              <div v-if="(prefs?.ssh?.auth ?? 'system') === 'key'" class="row">
+                <div class="row-text">
+                  <div class="row-label">同时写入本机 ~/.ssh/config</div>
+                  <div class="row-desc">
+                    打开之后终端、IDE、其它 git 客户端访问这个主机也用这把钥匙——只影响这一台主机，
+                    不会波及 gitee、公司 GitLab 等用别的钥匙的远端。关掉会整块撤掉。
+                  </div>
+                </div>
+                <div class="row-control">
+                  <n-switch
+                    :value="prefs?.ssh?.syncSystem ?? false"
+                    size="small"
+                    :disabled="!prefs"
+                    @update:value="setSshSync"
+                  />
+                </div>
+              </div>
+              <div v-if="(prefs?.ssh?.auth ?? 'system') === 'key' && (prefs?.ssh?.syncSystem ?? false)" class="row">
+                <div class="row-text">
+                  <div class="row-label">主机</div>
+                  <div class="row-desc">
+                    写进配置的 <code>Host</code> 段。可以粘 `git@github.com:org/repo.git` 这种整串，会自动取主机名。
+                  </div>
+                </div>
+                <div class="row-control">
+                  <n-input
+                    :value="prefs?.ssh?.host ?? 'github.com'"
+                    size="small"
+                    style="width: 220px"
+                    placeholder="github.com"
+                    @update:value="setSshHost"
+                  />
+                </div>
+              </div>
+              <div v-if="(prefs?.ssh?.auth ?? 'system') === 'key' && (prefs?.ssh?.syncSystem ?? false)" class="card-note">
+                会写进 <code class="path-inline">{{ sshConfigFile || '~/.ssh/config' }}</code>，内容包在
+                <code># >>> git-tidy managed >>></code> 与
+                <code># &lt;&lt;&lt; git-tidy managed &lt;&lt;&lt;</code> 之间；你自己手写的其它 Host 段一个字节都不会动。
+                <span v-if="sshConfigError" class="warn">读不到路径：{{ sshConfigError }}</span>
+              </div>
+
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">测试连接</div>
+                  <div class="row-desc">
+                    用当前已保存的配置只做一次认证，不碰任何仓库。先「保存即生效」——改完立刻按这个为准。
+                  </div>
+                </div>
+                <div class="row-control ssh-key">
+                  <n-input
+                    v-model:value="probeHost"
+                    size="small"
+                    placeholder="github.com"
+                    style="width: 150px"
+                  />
+                  <n-button size="small" :loading="probeBusy" @click="runSshProbe">测试</n-button>
+                </div>
+              </div>
+              <n-alert
+                v-if="probeResult"
+                :type="probeResult.ok ? 'success' : 'error'"
+                :title="probeResult.ok ? `连接成功（${probeResult.durationMs} ms）` : '连接失败'"
+                class="probe-alert"
+              >
+                <pre class="probe-msg">{{ probeResult.message }}</pre>
+              </n-alert>
+              <n-alert v-else-if="probeError" type="error" :title="probeError" class="probe-alert" />
+              <div class="card-note">
+                github.com 的 443 端口在部分网络下不通，而 22 端口可能仍然可用——遇到
+                <code>Failed to connect to github.com port 443</code> 时，把远端换成 SSH 地址就能绕开。
               </div>
             </section>
 
@@ -1097,6 +1274,40 @@ onBeforeUnmount(() => {
   font-size: 12px;
   line-height: 1.6;
   color: var(--text-3);
+}
+
+/* 私钥路径 + 选择按钮：输入框吃掉剩余宽度，按钮不缩 */
+.ssh-key {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  width: 380px;
+}
+
+.ssh-key :deep(.n-input) {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.probe-alert {
+  margin: 4px 0 10px;
+}
+
+/* 写进用户文件里的路径：等宽、可以整段折行 */
+.path-inline {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  word-break: break-all;
+}
+
+/* ssh 的原话要能整段读：换行保留，但长行折开，不横向滚动 */
+.probe-msg {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .card-note.warn {

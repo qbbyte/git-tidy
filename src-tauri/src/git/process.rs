@@ -276,6 +276,11 @@ fn build(
     if let Some(repo) = repo {
         cmd.current_dir(repo);
     }
+    // 设置页选了私钥时，这一次调用走那把钥匙；没选就完全交给系统（`~/.ssh/config`、
+    // ssh-agent 照旧）。放在这里是因为这是所有 git 进程唯一的装配点
+    if let Some(ssh) = crate::git::auth::current() {
+        cmd.env("GIT_SSH_COMMAND", ssh);
+    }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 

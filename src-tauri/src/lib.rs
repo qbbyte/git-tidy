@@ -27,7 +27,14 @@ pub fn run() {
             app.manage(Arc::new(db));
             // 个人偏好（§6.7 第二层）在存储根的 preferences.json。
             // 读坏了就用默认值，不报错——一份坏设置不该让应用起不来
-            app.manage(Arc::new(store::prefs::Prefs::load(&storage.config_dir)));
+            let prefs = store::prefs::Prefs::load(&storage.config_dir);
+            // 远程认证方式在启动时就落到位：此刻起每一次 git 调用都按设置走，
+            // 而不是等用户进一次设置页才生效
+            git::auth::apply(&prefs.get().ssh);
+            // 本机 ssh 配置也对齐一次：上次是直接改文件改回来的话，这里能把受管块
+            // 校正到跟设置一致。写不进去不该拦着启动，设置页里会再报
+            let _ = git::auth::sync_system(&prefs.get().ssh);
+            app.manage(Arc::new(prefs));
             app.manage(storage);
             // 提交图的泳道分配结果（§6.3）。纯内存、以 HEAD 的 sha 为键，
             // 提交/amend/reset 之后键自己就变了，丢了只是慢一次，不会画错
@@ -87,6 +94,8 @@ pub fn run() {
             commands::prefs::storage_clear_data_dir,
             commands::prefs::ai_api_key_get,
             commands::prefs::ai_api_key_set,
+            commands::auth::ssh_probe,
+            commands::auth::ssh_config_path,
             commands::shell::shell_open_terminal,
             // M5 §7.24：检查更新（只查不装）
             commands::update::update_compare,

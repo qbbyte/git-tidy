@@ -25,6 +25,19 @@ export interface WindowState {
   height: number;
 }
 
+/** 远程认证：跟随系统（ssh-agent / ~/.ssh/config / 凭据管理器），或指定私钥文件 */
+export type SshAuth = "system" | "key";
+
+export interface SshConfig {
+  auth: SshAuth;
+  /** 私钥绝对路径。只记住位置，不复制私钥本身 */
+  keyPath: string;
+  /** 是否把同样的配置同时写进本机 `~/.ssh/config`（受管块），让终端等其它工具也生效 */
+  syncSystem: boolean;
+  /** 受管块对应的主机名，空串按 github.com 处理 */
+  host: string;
+}
+
 /**
  * AI 接入配置的类型定义只有一份，在 `lib/ai.ts`（那里还管校验与解析）。
  * apiKey 明文存在本地 preferences.json，属本地桌面应用的取舍（详见 Rust 侧注释）。
@@ -41,6 +54,7 @@ export interface Preferences {
   /** 上次打开的仓库 id；null = 没记过，或用户主动关掉了。重启后按它自动开回去 */
   lastRepoId: number | null;
   ai: AiConfig;
+  ssh: SshConfig;
 }
 
 export function prefsGet() {
@@ -94,6 +108,27 @@ export function aiApiKeyGet() {
 
 export function aiApiKeySet(key: string) {
   return call<void>("ai_api_key_set", { key });
+}
+
+/** 一次 SSH 认证探测的结果 */
+export interface SshProbe {
+  ok: boolean;
+  message: string;
+  durationMs: number;
+  code: number | null;
+}
+
+/**
+ * 用**当前已保存**的认证配置连一次远端，只做认证、不碰仓库。
+ * 设置页拿它回答"填完了能不能用"，所以调用前要先把改动存下去。
+ */
+export function sshProbe(host: string) {
+  return call<SshProbe>("ssh_probe", { host });
+}
+
+/** 本机 ssh 配置文件的位置（`~/.ssh/config`）。写的是用户自己的文件，界面上要摆出来 */
+export function sshConfigPath() {
+  return call<string>("ssh_config_path", {});
 }
 
 export function openTerminal(repoId: number) {

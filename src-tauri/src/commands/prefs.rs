@@ -24,18 +24,27 @@ pub async fn prefs_update(
     next: Preferences,
 ) -> Result<Preferences, GitError> {
     let prefs = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || prefs.replace(next))
+    let saved = tauri::async_runtime::spawn_blocking(move || prefs.replace(next))
         .await
-        .map_err(GitError::internal)?
+        .map_err(GitError::internal)??;
+    // 认证方式改了就立刻生效：下一次 fetch/push 用的是新钥匙，不用重启
+    crate::git::auth::apply(&saved.ssh);
+    // 勾了"同时写入本机"就同步一份到 ~/.ssh/config；取消勾选/切回系统则把那块撤掉
+    crate::git::auth::sync_system(&saved.ssh)?;
+    Ok(saved)
 }
 
 /// 恢复默认。同样走一次覆盖，好让内存与磁盘保持一致。
 #[tauri::command]
 pub async fn prefs_reset(state: State<'_, Arc<Prefs>>) -> Result<Preferences, GitError> {
     let prefs = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || prefs.replace(Preferences::default()))
+    let saved = tauri::async_runtime::spawn_blocking(move || prefs.replace(Preferences::default()))
         .await
-        .map_err(GitError::internal)?
+        .map_err(GitError::internal)??;
+    // 恢复默认也包括认证方式回到"跟随系统"
+    crate::git::auth::apply(&saved.ssh);
+    crate::git::auth::sync_system(&saved.ssh)?;
+    Ok(saved)
 }
 
 /// 设置文件的位置。设置页要把它显示出来：用户得知道自己在改哪个文件。

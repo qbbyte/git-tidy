@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod auth;
 pub mod blame;
 pub mod branch;
 pub mod call_log;

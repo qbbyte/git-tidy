@@ -34,6 +34,68 @@ pub struct Preferences {
     /// AI 生成提交信息的接入配置（§AI）。`api_key` 不落在 preferences.json，
     /// 由单独的 `ai_api_key_get` / `ai_api_key_set` 命令管理，存在独立的 `.ai_key` 文件里。
     pub ai: AiConfig,
+    /// 远程认证：走系统那套（ssh-agent / 凭据管理器），还是指定一个私钥文件。
+    pub ssh: SshConfig,
+}
+
+/// 远程认证方式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshAuth {
+    /// 用系统已经配好的那套：`ssh` 读 `~/.ssh/config`、`ssh-agent` 里已加载的键、
+    /// HTTPS 的凭据管理器，全都照旧。默认值，行为与老版本完全一致。
+    #[default]
+    System,
+    /// 指定私钥。只对这一层生效：所有 git 调用带上 `GIT_SSH_COMMAND`。
+    Key,
+}
+
+/// SSH 认证配置。
+///
+/// 为什么存**路径**而不是把私钥内容复制进来：私钥是用户的东西，可能被 ssh-agent、
+/// 被 `~/.ssh/config` 的 `IdentityFile`、被别的工具同时用着；复制一份就多一份要维护的
+/// 副本，还多一份泄漏面。这里只记住"用哪个文件"，文件本身留在原地。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SshConfig {
+    pub auth: SshAuth,
+    /// 私钥绝对路径。`auth == Key` 时才有意义；空串等同于没配。
+    pub key_path: String,
+    /// 要不要把同样的配置同时写进本机 `~/.ssh/config`（受管块）。
+    ///
+    /// 默认关：写机器级配置是"替用户做了个决定"，得他自己点头。打开之后只影响
+    /// `host` 这一个主机——不是 `git config --global core.sshCommand`，那条会把
+    /// 所有仓库、所有远端（gitee、公司 GitLab）一起顶掉。
+    pub sync_system: bool,
+    /// 受管块对应的主机名。空串按 github.com 处理。
+    pub host: String,
+}
+
+impl SshConfig {
+    /// 主机名归一：设置里可能被填成 `git@github.com` 或 `ssh://github.com/x`。
+    pub fn host_or_default(&self) -> String {
+        normalize_host(&self.host)
+    }
+}
+
+/// 把用户填的各种写法收成一个裸主机名；空串给默认值。
+pub fn normalize_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "github.com".to_string();
+    }
+    let host = trimmed
+        .trim_start_matches("ssh://")
+        .trim_start_matches("https://")
+        .trim_start_matches("git@")
+        .split(['/', ':'])
+        .next()
+        .unwrap_or(trimmed);
+    if host.is_empty() {
+        "github.com".to_string()
+    } else {
+        host.to_string()
+    }
 }
 
 /// AI 接入配置。`endpoint` 是 OpenAI 兼容的 `/chat/completions` 基址
@@ -154,6 +216,7 @@ impl Default for Preferences {
             window: WindowState::default(),
             last_repo_id: None,
             ai: AiConfig::default(),
+            ssh: SshConfig::default(),
         }
     }
 }
@@ -169,6 +232,10 @@ impl Preferences {
             .ai
             .diff_budget
             .clamp(MIN_DIFF_BUDGET, MAX_DIFF_BUDGET);
+        fixed.ssh.key_path = fixed.ssh.key_path.trim().to_string();
+        // 主机名只去空白，不在这里补默认值：补了会让"写出去的值"和"传进来的值"不等；
+        // 空串本身就表示"按 github.com 处理"，由 `host_or_default` 解释
+        fixed.ssh.host = fixed.ssh.host.trim().to_string();
         fixed
     }
 }
