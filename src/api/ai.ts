@@ -1,5 +1,6 @@
 import { commitDiff } from "@/api/diff";
 import {
+  budgetOf,
   buildGroupPrompt,
   buildPrompt,
   buildRetryPrompt,
@@ -269,7 +270,10 @@ export async function requestCommitMessage(
   styleSamples: string[] = [],
 ): Promise<GeneratedCommit> {
   const messages: ChatMessage[] = [
-    { role: "user", content: buildPrompt(diff, allowedTypes, styleSamples) },
+    {
+      role: "user",
+      content: buildPrompt(diff, allowedTypes, styleSamples, budgetOf(config)),
+    },
   ];
   const first = settle(parseCommitMessage(await chat(config, messages, 0.2, REQUEST_TIMEOUT_MS)), allowedTypes);
 

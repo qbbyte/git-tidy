@@ -25,7 +25,7 @@ import {
 } from "@/api/spec";
 import { requestCommitMessage, stagedDiff } from "@/api/ai";
 import { listCommits } from "@/api/commit";
-import { shrinkDiff, type GeneratedCommit, type ShrunkDiff } from "@/lib/ai";
+import { budgetOf, shrinkDiff, type GeneratedCommit, type ShrunkDiff } from "@/lib/ai";
 import { usePrefsStore } from "@/stores/prefs";
 import SplitCommitModal from "@/components/SplitCommitModal.vue";
 
@@ -243,7 +243,7 @@ const aiShrinkHint = computed(() => {
   const result = aiShrink.value;
   if (!result?.truncated) return "";
   const parts: string[] = [];
-  if (result.clippedFiles > 0) parts.push(`${result.clippedFiles} 个文件的正文只保留了开头`);
+  if (result.clippedFiles > 0) parts.push(`${result.clippedFiles} 个文件的长正文按 hunk 截短了`);
   if (result.foldedFiles > 0) parts.push(`${result.foldedFiles} 个锁文件 / 生成物只保留了增删统计`);
   if (result.skippedFiles > 0) parts.push(`${result.skippedFiles} 个文件的 diff 整个没纳入`);
   return `暂存区 diff 超过预算，已按文件分配额度：${parts.join("，") || "正文已按额度截短"}。每个文件都保留了文件头与增删统计，描述可能漏掉被折叠的细节。`;
@@ -287,7 +287,8 @@ async function onAiGenerate() {
   aiGenerating.value = true;
   try {
     const [diff, style] = await Promise.all([stagedDiff(props.repoId), recentStyle()]);
-    aiShrink.value = shrinkDiff(diff);
+    // 提示词里实际用的预算要和设置里那一档一致，否则"已压缩"的提示会对不上真实发送的内容
+    aiShrink.value = shrinkDiff(diff, budgetOf(config));
     aiResult.value = await requestCommitMessage(config, diff, spec.value.types, style);
   } catch (err) {
     aiError.value = err instanceof Error ? err.message : String(err);

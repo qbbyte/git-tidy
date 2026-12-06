@@ -11,6 +11,27 @@ export interface AiConfig {
   endpoint: string;
   apiKey: string;
   model: string;
+  /** 送进提示词的 diff 字符预算。0 或缺失按 `MAX_DIFF_CHARS` 算（老配置文件没有这一项） */
+  diffBudget: number;
+}
+
+/** 预算下限：再小就只剩文件头和统计，模型只能凭文件名猜 */
+export const MIN_DIFF_BUDGET = 2_000;
+
+/** 预算上限：再大既烧钱又容易撞上 60 秒空闲超时 */
+export const MAX_DIFF_BUDGET = 120_000;
+
+/**
+ * 实际要用的预算。
+ *
+ * 前后端都夹一次不是重复：Rust 侧夹的是**落盘的**值，这里夹的是**这一份**值——
+ * 老配置文件没有 `diffBudget`（读到 undefined）、手改过的文件、以及别处传来的对象
+ * 都得在这条路上能跑，不能指望调用方先规范化。
+ */
+export function budgetOf(config: Pick<AiConfig, "diffBudget">): number {
+  const value = Math.round(config.diffBudget ?? 0);
+  if (!Number.isFinite(value) || value <= 0) return MAX_DIFF_CHARS;
+  return Math.min(MAX_DIFF_BUDGET, Math.max(MIN_DIFF_BUDGET, value));
 }
 
 /** 一次生成的结果。字段与提交表单一一对应，填回时不需要再翻译。 */
@@ -246,16 +267,198 @@ function countChanges(body: string) {
   return { added, deleted, hunks };
 }
 
-/** 挂在每个文件头后面的一行说明：即使正文一个字都没给，模型也知道这个文件改了多少 */
+/**
+ * 挂在每个文件头后面的一行说明：即使正文一个字都没给，模型也知道这个文件改了多少。
+ *
+ * `keys` 是被截断时从**完整正文**里抽出来的结构行（函数/接口/路由/注释）。它比正文切片
+ * 值钱得多：两百行改动里，模型真正需要的是「改了哪几个方法」，而不是 import 段的前 80 字。
+ */
 function summaryLine(
   stat: { added: number; deleted: number; hunks: number },
   folded: boolean,
   clipped: boolean,
+  keys: string[] = [],
 ): string {
   const scale = `+${stat.added} −${stat.deleted}`;
-  if (folded) return `（锁文件 / 生成物，${stat.hunks} 个 hunk 的正文已折叠：${scale}）`;
-  if (clipped) return `（${stat.hunks} 个 hunk，${scale}；以下只保留了开头部分）`;
-  return `（${stat.hunks} 个 hunk，${scale}）`;
+  const base = folded
+    ? `（锁文件 / 生成物，${stat.hunks} 个 hunk 的正文已折叠：${scale}）`
+    : clipped
+      ? `（${stat.hunks} 个 hunk，${scale}；正文只给了每处改动附近几行）`
+      : `（${stat.hunks} 个 hunk，${scale}）`;
+  return keys.length > 0 ? `${base}\n关键行：${keys.join("；")}` : base;
+}
+
+/** 关键行最多留几条：再多就退化成把正文抄一遍，还挤掉真正的正文额度 */
+const KEY_MAX = 4;
+
+/** 单独一行最长多少字符，超了截断——这一行是"认得出是哪个函数"，不是代码本身 */
+const KEY_LINE_MAX = 60;
+
+/** 一条新增行像不像"结构声明"：认得出来的才值得进关键行 */
+const KEY_PATTERNS = [
+  /^\s*(export\s+)?(default\s+)?(async\s+)?(function|class|interface|type|enum|struct|impl|fn|def)\b/,
+  /^\s*(export\s+)?(const|let|var)\s+[A-Za-z_$][\w$]*\s*[=:]/,
+  /^\s*(public|private|protected|internal|static)\s+[\w<>[\], .]+\s+\w+\s*\(/,
+  /^\s*<[A-Za-z][\w.-]*(\s|\/?>)/,
+  /^\s*(defineProps|defineEmits|defineModel)\b/,
+  /^\s*(app|router|api)\.(get|post|put|delete|patch|use|push)\b/,
+  /^\s*(path|name|component)\s*[:=]/,
+  /^\s*@[A-Za-z]\w*/, // 装饰器 / Java 注解
+];
+
+/** 带中文的注释行：写 diff 的人往往把"为什么这么改"留在注释里 */
+function isChineseComment(text: string): boolean {
+  return /^\s*(\/\/|\/\*|\*|#|--|<!--)\s*\S*[\u4e00-\u9fa5]/.test(text);
+}
+
+function isKeyLine(text: string): boolean {
+  return KEY_PATTERNS.some((pattern) => pattern.test(text)) || isChineseComment(text);
+}
+
+/**
+ * 从一个文件的完整正文里抽「关键行」。
+ *
+ * 优先新增行（改动意图基本都在新增里）；一条都抽不到时退回删除行——纯删除的提交
+ * （删接口、删路由）同样要能看出删了什么。
+ */
+function keyLinesOf(body: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const lines = body.split("\n");
+
+  const collect = (prefix: string) => {
+    for (const raw of lines) {
+      if (out.length >= KEY_MAX) return;
+      if (!raw.startsWith(prefix)) continue;
+      const text = raw.slice(1).trim();
+      // `+++` / `---` 是文件头，`@@` 是定位，都不是内容
+      if (text === "" || text.startsWith("+++") || text.startsWith("---")) continue;
+      if (!isKeyLine(text)) continue;
+      const short = text.length > KEY_LINE_MAX ? `${text.slice(0, KEY_LINE_MAX)}…` : text;
+      if (seen.has(short)) continue;
+      seen.add(short);
+      out.push(short);
+    }
+  };
+
+  collect("+");
+  if (out.length === 0) collect("-");
+  return out;
+}
+
+/** 一个文件里最多摆几个 hunk：再多就只留头尾，中间的按数量说明 */
+const MAX_HUNKS = 8;
+
+/** 正文按 hunk 切开。没有 `@@` 的（二进制、纯差异说明）整段当一个 hunk */
+function splitHunks(body: string): string[] {
+  const parts = body.split(/^(?=@@)/m).filter((part) => part.trim() !== "");
+  if (parts.length > 0) return parts;
+  return body.trim() === "" ? [] : [body];
+}
+
+/** 一行是不是改动（`+++` / `---` 是文件头，`@@` 是定位，都不算） */
+function isChangeLine(line: string): boolean {
+  if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("@@")) return false;
+  return line.startsWith("+") || line.startsWith("-");
+}
+
+/** 从第 from 行起按字符额度取行，返回取到的行与停在哪一行 */
+function takeLines(
+  lines: string[],
+  from: number,
+  quota: number,
+): { taken: string[]; next: number } {
+  const taken: string[] = [];
+  let used = 0;
+  let index = from;
+  while (index < lines.length) {
+    const cost = lines[index].length + (taken.length > 0 ? 1 : 0);
+    if (used + cost > quota) break;
+    taken.push(lines[index]);
+    used += cost;
+    index += 1;
+  }
+  return { taken, next: index };
+}
+
+/**
+ * 截一个 hunk。默认从头取；**如果取出来的全是没改动的上下文，就从第一处改动前一行重取**。
+ *
+ * 这条兜底不是锦上添花：git 的 hunk 前面是定位用的上下文，一个 40 行的 hunk 里
+ * 前十几行可能一行没改，截出来的"开头"全是没动的代码——模型看完只会说
+ * 「调整了分页查询」这种谁都能说的话。
+ *
+ * 不管怎么取，返回的一定不超过额度：跳过的行两头都标出来，绝不在"挪了窗口"之后
+ * 把整个 hunk 原样吐回去（那等于当场把预算撑爆）。
+ */
+function clipHunk(hunk: string, quota: number): string {
+  const lines = hunk.split("\n");
+  // `@@` 那一行是这个 hunk 的坐标，永远留着：丢了它，模型看到的就是一段没有来处的代码
+  const header = lines[0]?.startsWith("@@") ? lines[0] : null;
+
+  const head = takeLines(lines, 0, quota);
+  let from = 0;
+  if (!head.taken.some(isChangeLine)) {
+    const first = lines.findIndex((line, index) => index > 0 && isChangeLine(line));
+    if (first > 0) from = Math.max(header ? 1 : 0, first - 3);
+  }
+
+  if (from === 0) {
+    if (head.next >= lines.length) return hunk;
+    return [...head.taken, `…（下面省略 ${lines.length - head.next} 行）`].join("\n");
+  }
+
+  // 平移过窗口：`@@` 头 + 「上面省略 N 行」也要吃额度，先扣掉
+  const budget = Math.max(0, quota - (header ? header.length + 1 : 0) - 14);
+  const { taken, next } = takeLines(lines, from, budget);
+  if (taken.length === 0) return header ?? "";
+  const above = from - (header ? 1 : 0);
+  return [
+    ...(header ? [header] : []),
+    ...(above > 0 ? [`…（上面省略 ${above} 行）`] : []),
+    ...taken,
+    ...(next < lines.length ? [`…（下面省略 ${lines.length - next} 行）`] : []),
+  ].join("\n");
+}
+
+/**
+ * 额度不够时按 hunk 分配，而不是从整个文件的正文上切一刀。
+ *
+ * 只留开头的问题很实在：改动往往集中在某个方法里，而它可能落在截断线之后——
+ * 于是一个改了两百行的文件，模型只看到文件顶部的 import，写出来就是「修改了 xxx」。
+ * 按 hunk 分，每一处改动都露头，看到的是「改了几处、每处长什么样」。
+ */
+function clipBody(body: string, grant: number): string {
+  const hunks = splitHunks(body);
+  if (hunks.length <= 1) return body.slice(0, grant);
+
+  let picked = hunks;
+  if (hunks.length > MAX_HUNKS) {
+    const half = MAX_HUNKS / 2;
+    picked = [
+      ...hunks.slice(0, half),
+      `…（中间省略 ${hunks.length - MAX_HUNKS} 个 hunk）`,
+      ...hunks.slice(hunks.length - half),
+    ];
+  }
+
+  // 每个 hunk 后面可能要多加一行省略标记，先把这笔固定开销从额度里扣掉。
+  // 按 `…（此处省略 1234 行）` 估：估宽不估窄，窄了就会在组装时触发兜底截断
+  const room = Math.max(0, grant - picked.length * 20);
+  const grants = fairShare(
+    picked.map((hunk) => hunk.length),
+    room,
+  );
+
+  return picked
+    .map((hunk, index) => {
+      const quota = grants[index];
+      if (quota <= 0) return "";
+      if (quota >= hunk.length) return hunk;
+      return clipHunk(hunk, quota);
+    })
+    .filter((part) => part !== "")
+    .join("\n");
 }
 
 /**
@@ -295,7 +498,10 @@ function fairShare(demand: number[], room: number): number[] {
  * 1. 没超预算就原样返回（大多数提交走这条，提示词里不会有任何额外说明）；
  * 2. 超了：锁文件 / 生成物先折叠成"文件名 + 增删统计"；
  * 3. 剩下的额度按文件均分，饿的让给没吃饱的（`fairShare`）；
- * 4. 仍有文件放不下就连头部一起丢，并计入 `skippedFiles`。
+ * 4. 文件内部再按 hunk 分一次，让这一处处的改动都露头，而不是只看见文件开头；
+ * 5. 正文被截断的文件，从完整正文里抽几条「关键行」（函数/接口/路由/中文注释）附在统计后面——
+ *    模型据此知道改了哪几个方法，这是切片给不了的；
+ * 6. 仍有文件放不下就连头部一起丢，并计入 `skippedFiles`。
  *
  * 任何一步动了内容，`truncated` 都为 true——界面据此提示用户，不静默。
  */
@@ -335,11 +541,17 @@ export function shrinkDiff(diff: string, budget: number = MAX_DIFF_CHARS): Shrun
 
   for (let index = 0; index < chunks.length; index++) {
     const chunk = chunks[index];
-    const clipped = grants[index] < chunk.body.length;
+    // 关键行从**完整正文**里读，不受额度影响；但它的长度要从这文件自己的额度里扣，
+    // 不从别人的碗里拿——否则一个文件的关键行会挤掉另一个文件的正文
+    const keys =
+      !chunk.noise && grants[index] < chunk.body.length ? keyLinesOf(chunk.body) : [];
+    const reserve = keys.length === 0 ? 0 : keys.join("；").length + 5;
+    const grant = Math.max(0, grants[index] - reserve);
+    const clipped = grant < chunk.body.length;
     let piece = [
       chunk.head,
-      summaryLine(stats[index], chunk.noise, clipped),
-      grants[index] > 0 ? chunk.body.slice(0, grants[index]) : "",
+      summaryLine(stats[index], chunk.noise, clipped, keys),
+      grant > 0 ? clipBody(chunk.body, grant) : "",
     ]
       .filter((value) => value !== "")
       .join("\n");
@@ -429,10 +641,11 @@ export function buildPrompt(
   diff: string,
   allowedTypes: string[],
   styleSamples: string[] = [],
+  budget: number = MAX_DIFF_CHARS,
 ): string {
   const allowed =
     allowedTypes.length > 0 ? allowedTypes.join("、") : "（本仓库未限制，按惯例选）";
-  const { text, truncated } = shrinkDiff(diff);
+  const { text, truncated } = shrinkDiff(diff, budget);
   const manifest = buildManifest(diff);
   return [
     "你是一个 Git 提交信息助手。根据本次改动写一条 Conventional Commits 风格的提交信息。",
@@ -473,7 +686,7 @@ export function buildPrompt(
     ...(truncated
       ? [
           "",
-          "注意：diff 过长已被截断。已按文件分配额度——每个文件都保留了文件头与「（N 个 hunk，+A −D）」统计，正文只保留了开头；锁文件与生成物只给统计、正文折叠。概览里的文件名与统计是完整的，正文只是细节。请据此判断改动范围，只描述你确实看到的内容，勿臆造。",
+          "注意：diff 过长已被截断。处理方式是——每个文件都保留文件头与「（N 个 hunk，+A −D）」统计；正文按 hunk 分配额度，每处改动周围都留了几行，被跳过的行标了省略数量；被截断的文件后面还附了「关键行」，那是从完整正文里抽出的函数 / 接口 / 路由 / 注释，用来说明这个文件到底改了什么。锁文件与生成物只给统计。请以文件清单、统计和关键行为准判断范围，正文只是细节，不要臆造你没看到的内容。",
         ]
       : []),
     "",

@@ -41,13 +41,37 @@ pub struct Preferences {
 ///
 /// `api_key` 用 `#[serde(skip_serializing)]`：旧版 preferences.json 里如果带了明文 key，
 /// 反序列化时能读到（做迁移），但之后写盘不会再落出去。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AiConfig {
     pub endpoint: String,
     #[serde(skip_serializing)]
     pub api_key: String,
     pub model: String,
+    /// 送进提示词的 diff 字符预算（`git/diff` 那一侧的压缩闸门）。
+    ///
+    /// 为什么可调：同一个 12000，对 128k 上下文的模型是浪费，对本地 8k 的小模型又不够。
+    /// 值由前端按模型档位给出建议，这里只负责兜住下限与上限——写进文件的值必须能跑，
+    /// 不能让一个手滑的 5 把提示词榨成一句"以下是 diff"。
+    pub diff_budget: u32,
+}
+
+/// 默认预算，与前端 `lib/ai.ts` 的 `MAX_DIFF_CHARS` 对齐。
+pub const DEFAULT_DIFF_BUDGET: u32 = 12_000;
+/// 再小就看不到任何一处改动：只剩文件头与统计，模型只能凭文件名猜
+pub const MIN_DIFF_BUDGET: u32 = 2_000;
+/// 再大既烧钱又容易撞上超时，而且多数模型的有效注意力也吃不下
+pub const MAX_DIFF_BUDGET: u32 = 120_000;
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            api_key: String::new(),
+            model: String::new(),
+            diff_budget: DEFAULT_DIFF_BUDGET,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +165,10 @@ impl Preferences {
         let mut fixed = self.clone();
         fixed.window.width = fixed.window.width.max(MIN_WINDOW_WIDTH);
         fixed.window.height = fixed.window.height.max(MIN_WINDOW_HEIGHT);
+        fixed.ai.diff_budget = fixed
+            .ai
+            .diff_budget
+            .clamp(MIN_DIFF_BUDGET, MAX_DIFF_BUDGET);
         fixed
     }
 }
@@ -290,6 +318,7 @@ mod tests {
             endpoint: "https://api.example.com/v1".into(),
             api_key: String::new(),
             model: "gpt-4o-mini".into(),
+            diff_budget: 24_000,
         };
         first.replace(next).expect("write");
         // api_key 通过独立 .ai_key 文件持久化（不再写入 preferences.json）
@@ -302,6 +331,22 @@ mod tests {
         // 真正的 key 存在 .ai_key 文件里
         assert_eq!(second.get_api_key().expect("read key"), "sk-test");
         assert_eq!(second.get().ai.model, "gpt-4o-mini");
+        assert_eq!(second.get().ai.diff_budget, 24_000);
+    }
+
+    /// 预算被手写成一个离谱的值时按上下限夹住：写进去的值必须能跑
+    #[test]
+    fn an_absurd_budget_is_clamped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = Prefs::load(dir.path());
+        let mut next = first.get();
+        next.ai.diff_budget = 5;
+        first.replace(next.clone()).expect("write");
+        assert_eq!(first.get().ai.diff_budget, MIN_DIFF_BUDGET);
+
+        next.ai.diff_budget = u32::MAX;
+        first.replace(next).expect("write");
+        assert_eq!(first.get().ai.diff_budget, MAX_DIFF_BUDGET);
     }
 
     /// 旧版本写的文件没有新字段：补默认值，而不是整份丢掉
@@ -320,6 +365,10 @@ mod tests {
         assert_eq!(
             got.last_repo_id, None,
             "老文件没记过上次打开的仓库，就该回到「什么都不开」"
+        );
+        assert_eq!(
+            got.ai.diff_budget, DEFAULT_DIFF_BUDGET,
+            "老文件没有 diffBudget，按默认预算补"
         );
     }
 

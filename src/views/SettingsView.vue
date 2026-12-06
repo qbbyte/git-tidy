@@ -16,7 +16,7 @@ import {
   type ThemeMode,
 } from "@/api/prefs";
 import { wrapError } from "@/api/client";
-import { validateConfig } from "@/lib/ai";
+import { MAX_DIFF_CHARS, validateConfig } from "@/lib/ai";
 import { usePrefsStore } from "@/stores/prefs";
 import { checkForUpdate, updateEndpoint, type CheckResult } from "@/api/update";
 import { THEME_LABELS } from "@/composables/useTheme";
@@ -243,12 +243,17 @@ async function ensureReleasesPage() {
  * AI 三栏先写本地草稿、再防抖落盘：既是明文长串，也是每敲一个字就往磁盘写一次的入口。
  * 失焦立刻落盘；离开这一页时（`onBeforeUnmount`）把还没到点的那次补上。
  */
-const aiDraft = ref<AiConfig>({ endpoint: "", apiKey: "", model: "" });
+const aiDraft = ref<AiConfig>({ endpoint: "", apiKey: "", model: "", diffBudget: MAX_DIFF_CHARS });
 const AI_SAVE_DELAY_MS = 400;
 let aiTimer: ReturnType<typeof setTimeout> | undefined;
 
 function sameAi(a: AiConfig, b: AiConfig): boolean {
-  return a.endpoint === b.endpoint && a.apiKey === b.apiKey && a.model === b.model;
+  return (
+    a.endpoint === b.endpoint &&
+    a.apiKey === b.apiKey &&
+    a.model === b.model &&
+    a.diffBudget === b.diffBudget
+  );
 }
 
 watch(
@@ -261,6 +266,7 @@ watch(
       endpoint: value.endpoint,
       apiKey: aiDraft.value.apiKey,
       model: value.model,
+      diffBudget: value.diffBudget,
     };
   },
   { immediate: true },
@@ -275,9 +281,14 @@ function saveAi() {
     aiTimer = undefined;
   }
   if (!prefs.value) return;
-  // endpoint + model 走通用偏好；api_key 单独存到 .ai_key 文件
+  // endpoint + model + 预算走通用偏好；api_key 单独存到 .ai_key 文件
   prefsStore.patch(() => ({
-    ai: { endpoint: aiDraft.value.endpoint, apiKey: "", model: aiDraft.value.model },
+    ai: {
+      endpoint: aiDraft.value.endpoint,
+      apiKey: "",
+      model: aiDraft.value.model,
+      diffBudget: aiDraft.value.diffBudget,
+    },
   }));
   aiKeyError.value = null;
   // 草稿填齐不等于磁盘上写成功了：写失败必须出声，否则要到提交页发请求才暴露
@@ -289,6 +300,27 @@ function saveAi() {
 
 function setAi(field: keyof AiConfig, value: string) {
   aiDraft.value = { ...aiDraft.value, [field]: value };
+  if (aiTimer !== undefined) clearTimeout(aiTimer);
+  aiTimer = setTimeout(saveAi, AI_SAVE_DELAY_MS);
+}
+
+/**
+ * diff 预算档位。
+ *
+ * 按"模型的上下文长度"分档，而不是让用户自己填数字：没人愿意为了调一个提示词
+ * 先去做 token 换算。数字仍然写在标签上，是因为它直接决定"一次能看到多少行改动"，
+ * 这个量级用户是能感知的。
+ */
+const BUDGET_OPTIONS = [
+  { label: "8000 · 8k 上下文的本地小模型", value: 8_000 },
+  { label: "12000 · 默认，通用", value: 12_000 },
+  { label: "24000 · 16k ~ 32k 上下文", value: 24_000 },
+  { label: "40000 · 32k 以上", value: 40_000 },
+  { label: "80000 · 128k 上下文", value: 80_000 },
+];
+
+function setAiBudget(value: number) {
+  aiDraft.value = { ...aiDraft.value, diffBudget: value };
   if (aiTimer !== undefined) clearTimeout(aiTimer);
   aiTimer = setTimeout(saveAi, AI_SAVE_DELAY_MS);
 }
@@ -697,6 +729,24 @@ onBeforeUnmount(() => {
                     :disabled="!prefs"
                     @update:value="(value: string) => setAi('model', value)"
                     @blur="saveAi"
+                  />
+                </div>
+              </div>
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">diff 预算</div>
+                  <div class="row-desc">
+                    一次最多把多少字符的改动发给模型。超出时按文件、按 hunk 压缩，并给被截断的
+                    文件附上「关键行」，不会整份丢掉。上下文越长可以给得越大。
+                  </div>
+                </div>
+                <div class="row-control wide">
+                  <n-select
+                    size="small"
+                    :value="aiDraft.diffBudget"
+                    :options="BUDGET_OPTIONS"
+                    :disabled="!prefs"
+                    @update:value="setAiBudget"
                   />
                 </div>
               </div>
