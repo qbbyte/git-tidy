@@ -3,6 +3,7 @@ import {
   budgetOf,
   buildGroupPrompt,
   buildPrompt,
+  buildReleaseNotesPrompt,
   buildRetryPrompt,
   normalizeEndpoint,
   normalizeType,
@@ -15,6 +16,7 @@ import {
   type GeneratedCommit,
   type GeneratedGroups,
   type GroupPromptFile,
+  type ReleaseNotesInput,
 } from "@/lib/ai";
 import { aiApiKeyGet } from "@/api/prefs";
 
@@ -24,6 +26,7 @@ export type {
   GeneratedGroup,
   GeneratedGroups,
   GroupPromptFile,
+  ReleaseNotesInput,
 } from "@/lib/ai";
 
 /**
@@ -340,8 +343,38 @@ export async function requestCommitGroups(
 }
 
 /**
- * 取待生成用的暂存区 diff。
+ * 让模型把结构化变更清单写成一份发布说明（用作附注标签的正文 / Release 说明）。
  *
+ * 输入是**已经分好组、已经过滤掉不合规提交**的清单，不是整份 changelog 的 Markdown：
+ * 再让模型去解析一遍 Markdown 只会多一次出错的机会。返回纯文本，界面直接填进
+ * 「标签说明」输入框，用户可以再改——生成的结果是草稿，不是最终稿。
+ */
+export async function requestReleaseNotes(
+  config: AiConfig,
+  input: ReleaseNotesInput,
+): Promise<string> {
+  const content = await chat(
+    config,
+    [{ role: "user", content: buildReleaseNotesPrompt(input) }],
+    0.3,
+    REQUEST_TIMEOUT_MS,
+  );
+  const text = stripFence(content).trim();
+  if (!text) {
+    throw new Error("AI 没有返回内容，请重试或换一个模型");
+  }
+  return text;
+}
+
+/** 模型爱把整段包进 ```markdown 围栏里；填进标签说明时那三个反引号是噪音 */
+function stripFence(text: string): string {
+  const trimmed = text.trim();
+  const fenced = /^```[a-zA-Z]*\n([\s\S]*?)\n```$/.exec(trimmed);
+  return fenced ? fenced[1] : trimmed;
+}
+
+/**
+ * 取待生成用的暂存区 diff。 *
  * 只取已暂存内容（`--cached`），与提交按钮要落盘的范围完全一致：模型不该根据还没
  * `git add` 的草稿编造提交说明。空暂存区在这里就报错，不去问模型。
  */

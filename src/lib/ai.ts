@@ -971,3 +971,63 @@ export function normalizeType(type: string | null, allowed: string[]): string | 
   const byPrefix = allowed.find((value) => value.startsWith(lower) || lower.startsWith(value));
   return byPrefix ?? null;
 }
+
+// ---------------------------------------------------------------- 发布说明（标签说明）
+
+/** 写发布说明要的输入：结构化清单，不是整份 changelog 的 Markdown */
+export interface ReleaseNotesInput {
+  version: string;
+  from: string | null;
+  breaking: { description: string; scope: string | null }[];
+  sections: {
+    heading: string;
+    entries: { description: string; scope: string | null }[];
+  }[];
+}
+
+/**
+ * 发布说明的提示词。
+ *
+ * 三条约束是这类生成最容易跑偏的地方，所以写死在要求里：
+ * 1. **不许编**——模型的常识会替它补上"性能提升 30%"这种不存在的结论，而发布说明是要
+ *    对着代码负责的文本；
+ * 2. **不写版本号与一级标题**——版本号由界面那一个输入框决定，标题由调用方（标签 / Release）
+ *    提供，模型再写一遍就是重复；
+ * 3. **破坏性变更单独成节**——升级的人只关心这一节，混在新增里等于没写。
+ */
+export function buildReleaseNotesPrompt(input: ReleaseNotesInput): string {
+  const lines: string[] = [];
+  lines.push("你在为一个 Git 仓库写这个版本的发布说明（Release Notes）。");
+  lines.push("");
+  lines.push(`版本：${input.version || "（未定）"}`);
+  lines.push(`起始点：${input.from ?? "（第一次发布）"}`);
+  lines.push("");
+  if (input.breaking.length > 0) {
+    lines.push("【破坏性变更】");
+    for (const item of input.breaking) {
+      lines.push(`- ${item.scope ? `${item.scope}: ` : ""}${item.description}`);
+    }
+    lines.push("");
+  }
+  for (const section of input.sections) {
+    if (section.entries.length === 0) continue;
+    lines.push(`【${section.heading}】`);
+    for (const entry of section.entries) {
+      lines.push(`- ${entry.scope ? `${entry.scope}: ` : ""}${entry.description}`);
+    }
+    lines.push("");
+  }
+  lines.push("要求：");
+  lines.push("1. 只写上面清单里出现过的改动。不要添加清单里没有的功能，不要推测影响面，不要编造数据。");
+  lines.push(
+    "2. 输出 Markdown：先用一到两句话说明这个版本主要做了什么（不超过 80 字，不要用列表）；" +
+      "然后按清单里的分组，每组一个 `### 分组名`，条目用 `- ` 起头、一条一行。",
+  );
+  lines.push(
+    "3. 有【破坏性变更】时，最后加一节 `### 升级注意`，逐条写清升级的人要做什么；看不出要做什么就只陈述改了什么。",
+  );
+  lines.push("4. 不要输出 `# ` 一级标题，不要重复版本号，不要写「本次发布包含」「敬请期待」这类空话。");
+  lines.push("5. 不要加 emoji，不要写「由 AI 生成」之类的说明文字。");
+  lines.push("6. 全部用中文，措辞粒度与清单里的描述保持一致。");
+  return lines.join("\n");
+}

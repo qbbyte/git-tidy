@@ -206,6 +206,16 @@ export function remoteDeleteBranch(repoId: number, remote: string, branch: strin
   return call<SyncReport>("remote_delete_branch", { id: repoId, remote, branch });
 }
 
+/**
+ * 推送一个标签——"发布"的最后一步，CI 监听到 `v*` 就开跑。
+ *
+ * 没有 force 参数，也不会有：标签是已发布版本的承诺，远端重名时 git 会拒绝，
+ * 界面只能换个版本号再发。
+ */
+export function remotePushTag(repoId: number, remote: string, tag: string) {
+  return call<SyncReport>("remote_push_tag", { id: repoId, remote, tag });
+}
+
 // ---------------------------------------------------------------- 冲突解决器（§7.13）
 
 /** 一边的正文。某一栏不存在（一方删了文件）时是 null */

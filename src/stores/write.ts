@@ -16,6 +16,7 @@ import {
   remoteFetch,
   remotePull,
   remotePush,
+  remotePushTag,
   resetTo,
   revertCommit,
   tagCreate,
@@ -296,6 +297,50 @@ export const useWriteStore = defineStore("write", () => {
     }
   }
 
+  /**
+   * 发布：先建附注标签，再把它推到远端。
+   *
+   * 两步分开、但收在一个方法里，是因为"标建好了没推上去"是个真实存在且必须能解释的
+   * 中间态：下一步只要重试推送，标签不必重建。所以推送失败时返回 `{ tag, pushed: false }`
+   * 而不是一句 null，界面才有东西可说。
+   */
+  async function publishTag(remote: string, name: string, message: string) {
+    const id = requireId();
+    if (id === null) return null;
+    const created = await createTag(name, message);
+    if (created === null) return null;
+    syncLines.value = [];
+    syncAction.value = "tag_push";
+    try {
+      const report = await remotePushTag(id, remote, name);
+      await repos.refreshRefs();
+      return { tag: name, pushed: true, report };
+    } catch (err) {
+      error.value = wrapError(err);
+      return { tag: name, pushed: false, report: null };
+    } finally {
+      syncAction.value = null;
+    }
+  }
+
+  /** 标签建好了但推送失败时的补救：只推标签，不再建一次 */
+  async function pushTag(remote: string, name: string) {
+    const id = requireId();
+    if (id === null) return null;
+    syncLines.value = [];
+    syncAction.value = "tag_push";
+    try {
+      const report = await remotePushTag(id, remote, name);
+      await repos.refreshRefs();
+      return report;
+    } catch (err) {
+      error.value = wrapError(err);
+      return null;
+    } finally {
+      syncAction.value = null;
+    }
+  }
+
   /** 删远程分支。属于远程写，确认强度按 §7.12：界面要求手输分支名 */
   async function deleteRemoteBranch(remote: string, branch: string) {
     const id = requireId();
@@ -350,6 +395,8 @@ export const useWriteStore = defineStore("write", () => {
     setUpstream,
     createTag,
     deleteTag,
+    publishTag,
+    pushTag,
     pick,
     revert,
     reset,
