@@ -55,6 +55,26 @@ export const tokens = {
    */
   outgoing: "#8b5cf6",
 
+  /**
+   * 分支图泳道色，八支一轮。
+   *
+   * 与上面那支紫**必须错开色相**：`--outgoing` 占用品红偏紫一带，这里第 5 支取的是
+   * 偏靛的 #7b5cb8，2.5px 线并排时仍分得清。
+   *
+   * 取值整体比「鲜艳的纯色」压深一档（明度落在 45~60）：泳道线是高密度长线，
+   * 用 #3b82f6 那种饱和度过高，一屏十几条分支会把右侧正文压下去；
+   * 压深之后在白底 / #f5f5f7 / 选中底 #e5f0ff 三种底上都能站住（≥3:1），
+   * 同时与文件类型记号那一族的高饱和区分开。
+   */
+  branch1: "#2f6fb5",
+  branch2: "#3f9457",
+  branch3: "#b4801f",
+  branch4: "#c0504d",
+  branch5: "#7b5cb8",
+  branch6: "#2b8a8a",
+  branch7: "#c26a2a",
+  branch8: "#a8508f",
+
   // ---- 状态色。四个，各有一个底色 + 一个文字色
   warnBg: "#fff4e5",
   warnText: "#8a5a00",
@@ -161,6 +181,16 @@ export const darkTokens: Partial<Record<TokenName, string>> = {
 
   outgoing: "#a78bfa",
 
+  // 暗底上整体提亮一档：亮色那套在 #1a1a1e 上偏闷，绿与蓝会糊成一团
+  branch1: "#5b9dd9",
+  branch2: "#62b378",
+  branch3: "#d9a441",
+  branch4: "#e0716c",
+  branch5: "#a58ad8",
+  branch6: "#4db3b3",
+  branch7: "#d98a4a",
+  branch8: "#d17fae",
+
   warnBg: "#3d2e1a",
   warnText: "#fbbf24",
   errorBg: "#3d1e1e",
@@ -236,6 +266,16 @@ export const sepiaTokens: Partial<Record<TokenName, string>> = {
   accentPressed: "#0a4184",
 
   outgoing: "#6b3fd0",
+
+  // 纸色底吃掉约半档对比度，八支整体压深、色相不动（与 file* 一族同一处理方式）
+  branch1: "#2c5f99",
+  branch2: "#3d7a45",
+  branch3: "#94701c",
+  branch4: "#a8463f",
+  branch5: "#6a4f9e",
+  branch6: "#2a7676",
+  branch7: "#a45a25",
+  branch8: "#8f4677",
 
   warnBg: "#f4e2b8",
   warnText: "#6f4600",

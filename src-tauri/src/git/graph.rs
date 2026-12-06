@@ -126,6 +126,12 @@ fn parse(raw: &str) -> Result<Vec<Node>, GitError> {
 /// 规则与 git 自己的 `--graph` 一致：第一父继承本列（主线直下去），其余父提交各要一条
 /// 新泳道，从 commit 点弯出去；一条泳道的最后一个提交画完，这条泳道就空出来给后面的分叉复用。
 ///
+/// 主线（HEAD 沿第一父走下来那条链）**恒占 0 列**，其余支线一律排在它右边、能靠多近靠多近。
+/// 这条不能只靠"谁先排上队谁占列"：合并点右边那条支线会先把父提交登记在它那一列，主线走到
+/// 那个父时若按"有人等着就弯过去"办，主线就被拽到右边、下一个提交又拽回来，整张图横跳
+/// （见 `the_main_line_never_leaves_the_leftmost_lane`）。所以主线行的第一父永远继承本列，
+/// 支线的弧线在父提交那一行收口。
+///
 /// 每个父都至少留下一段从本行圆点出发的连线，一个都不能漏。最容易漏的是"父提交已经在别的列
 /// 排着队"（菱形的下半段、交叉合并都走这条）：这时只把线弯进那一列，绝不再开一列——
 /// 开了就会出现同一个 commit 占两列，而跳过不画的话子提交看着就像根提交。
@@ -165,8 +171,9 @@ pub fn plan(entries: &[Node]) -> Vec<Row> {
             if index == lane || lanes[index].is_none() {
                 continue;
             }
-            // 不变量：同一时刻不会有两列在等同一个 commit（分配父指针时先查过 lane_awaiting）。
-            // 万一被破坏，那条线在本行汇入 commit 收尾，而不是永远直着往下走。
+            // 不变量在这里放宽了：主线不再"谁先排上队就弯过去"，所以同一时刻可能有两列
+            // 都在等这个 commit（一条是主线直下的那列，一条是把父提交登记在右边的支线）。
+            // 到这一行一起收口，画成一条弯进主列的弧线。
             let converges = lanes[index].as_deref() == Some(node.sha.as_str());
             segments.push(Segment {
                 from: index,
@@ -183,7 +190,20 @@ pub fn plan(entries: &[Node]) -> Vec<Row> {
 
         for (index, parent) in node.parents.iter().enumerate() {
             let (target, queued) = match lane_awaiting(&lanes, parent) {
-                // 已经有列在等它：这段线弯进那一列，本行不给它开新列
+                // 第一父：主线行绝不挪窝。
+                //
+                // 原来的规则是"有人已经在等它，就弯过去"，主线行也照办——于是合并点右边那条
+                // 支线先登记的父提交，会把主线从 0 列拽到 2 列，下一行又拽回来，整张图横跳。
+                // 主线沿第一父走下来的那条链必须一直占 0 列，所以主线行的第一父一律继承本列；
+                // 别的列也在等这个父时先不管，等父提交那一行由汇聚循环把它们弯过来。
+                Some(waiting) if on_main_line && index == 0 => {
+                    let _ = waiting;
+                    (lane, false)
+                }
+                // 支线只在"左边有列在等它"时才弯过去：往左靠是汇入主线，往右跳是横穿别的线。
+                Some(waiting) if waiting < lane => (waiting, true),
+                // 已有列在等它、但那列在本行右边：本列照直走，等父提交那行再收口
+                Some(_) if index == 0 => (lane, false),
                 Some(waiting) => (waiting, true),
                 // 第一父继承本列，其余父各要一条（八爪鱼合并就是这里多几条弧线）
                 None => (
@@ -475,10 +495,11 @@ mod tests {
         assert_eq!(width(&rows), 2);
         assert_eq!(
             lanes_of(&rows[2]),
-            vec![(0, 1), (1, 1)],
-            "第一父已经在第二列排着队：本列的线弯过去接它，第二列照常往下走"
+            vec![(0, 0), (1, 1)],
+            "主线在左直下，第二列那条线先直着走，到合并点那一行才弯进主列"
         );
-        assert!(lanes_of(&rows[3]).is_empty());
+        assert_eq!(rows[3].lane, 0, "共同祖先画在主列，主线不许被支线拽到右边");
+        assert!(lanes_of(&rows[3]).contains(&(1, 0)), "支线在合并点收口");
         // 主线绕进支线那一列，颜色跟着主线走，不能被那列原来的支色带走
         assert_eq!(rows[3].color, rows[0].color, "共同祖先仍属主线，颜色不变");
         assert_dots_are_reached_from_above(&rows);
@@ -508,6 +529,33 @@ mod tests {
         assert_dots_are_reached_from_above(&rows);
         assert_every_parent_is_drawn_from_its_child(&rows, &walk);
         assert_colors_follow_branches(&rows, &walk);
+    }
+
+    /// 主线恒在最左。合并点右边那条支线先登记了父提交时，老规则会把主线拽到它那一列，
+    /// 下一条提交又拽回来——整张图在 0 / 2 / 1 之间横跳，看着像三条不同的分支。
+    #[test]
+    fn the_main_line_never_leaves_the_leftmost_lane() {
+        // m5 并进 b1，m4 并进 f2；b1 和 f2 两条支线的父提交都落在主线往下要走的 m2 / m1 上
+        let walk = entries(&[
+            ("m5", &["m4", "b1"]),
+            ("m4", &["m3", "f2"]),
+            ("b1", &["m2"]),
+            ("m3", &["m2"]),
+            ("f2", &["f1"]),
+            ("f1", &["m1"]),
+            ("m2", &["m1"]),
+            ("m1", &["m0"]),
+            ("m0", &[]),
+        ]);
+        let rows = plan(&walk);
+        let chain = main_line(&walk);
+
+        for row in rows.iter().filter(|row| chain.contains(row.sha.as_str())) {
+            assert_eq!(row.lane, 0, "主线 {} 跑到了第 {} 列", row.sha, row.lane);
+        }
+        assert_eq!(width(&rows), 3, "两条支线各占一列，主线自己一列");
+        assert_dots_are_reached_from_above(&rows);
+        assert_every_parent_is_drawn_from_its_child(&rows, &walk);
     }
 
     #[test]
@@ -616,11 +664,24 @@ mod tests {
                     .segments
                     .iter()
                     .find(|segment| segment.from == row.lane && segment.to == rows[below].lane);
+                // 支线可以一路直下，到父提交那一行才弯进主列（主线在左直下、弧线在合并点
+                // 收口，IDEA 就是这么画的）。这时本行只有一段"同列直下"，收口的那一段挂在
+                // 父提交那一行上。两种画法都算接上了，别的画法就是断线。
+                let straight = rows[index]
+                    .segments
+                    .iter()
+                    .any(|segment| segment.from == row.lane && segment.to == row.lane);
+                let bends_below = straight
+                    && rows[below].segments.iter().any(|segment| {
+                        segment.from == row.lane && segment.to == rows[below].lane
+                    });
                 let Some(edge) = edge else {
-                    panic!(
+                    assert!(
+                        bends_below,
                         "{} 到 {parent}（泳道 {}）之间没画线：{:?}",
                         row.sha, rows[below].lane, rows[index].segments
                     );
+                    continue;
                 };
                 // 接口处不许换色：父提交紧挨在下一行时，那段线的颜色必须等于它圆点的颜色。
                 // 颜色一换，两根线在同一个位置上错开，看着还是断的（这是断口的第二种画法）。

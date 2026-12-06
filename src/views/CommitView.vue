@@ -49,6 +49,8 @@ const panel = usePaneDivider({
   max: COMMIT_LAYOUT.panelMax,
   unit: "ratio",
   axis: "y",
+  // 底部面板：高度是从容器底边量过来的
+  anchor: "end",
   // 纵向不走"补集下限"那套：min/max 两端已经同时保住面板与上部清单的可用高度
   containerMinWidth: 0,
 });

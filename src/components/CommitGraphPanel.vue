@@ -35,33 +35,69 @@ const props = defineProps<{
   offsetTop?: number | null;
   /** 滚动容器的可视高度（像素）。null = 不做窗口裁剪。 */
   viewportHeight?: number | null;
+  /**
+   * 行内展开时插在**某一行下面**的额外高度。
+   *
+   * 列表那边把展开面板当普通块级元素插在行之间，于是那一行之后的所有行都整体下移；
+   * 图这边是绝对坐标（`index * ROW_H`），不补这个缺口就会与列表错位一整块。
+   * 只支持一处：一次只展开一行（见 `useInlineDetail`）。
+   */
+  extra?: { index: number; height: number } | null;
 }>();
 
 const ROW_H = COMMIT_ROW_HEIGHT;
-const LANE_W = 14;
-const DOT_R = 4.5;
-const MERGE_R = 3.5;
-const STROKE_W = 2;
-const PAD_LEFT = 6;
+
+/**
+ * 第 i 行顶部相对图形起点的 y。
+ *
+ * 展开面板插在 `extra.index` 这一行的下面，所以只有**它之后**的行才被顶下去；
+ * 这一行自己仍在原位，只是它的出边要拉长到面板底部，线才不会断。
+ */
+function rowTop(i: number): number {
+  const extra = props.extra;
+  const shift = extra && i > extra.index ? extra.height : 0;
+  return i * ROW_H + shift;
+}
+
+/** 这一行的底边：展开行要把面板那一段也算进来，竖线才能穿过空白连到下一行 */
+function rowBottom(i: number): number {
+  const extra = props.extra;
+  const gap = extra && i === extra.index ? extra.height : 0;
+  return rowTop(i) + ROW_H + gap;
+}
+
+/** y 坐标落在第几行（会被展开面板撑开的那一段按"下一行"算） */
+function indexAt(y: number): number {
+  const extra = props.extra;
+  if (!extra) return Math.floor(y / ROW_H);
+  const panelTop = (extra.index + 1) * ROW_H;
+  if (y < panelTop) return Math.floor(y / ROW_H);
+  if (y < panelTop + extra.height) return extra.index + 1;
+  return extra.index + 1 + Math.floor((y - panelTop - extra.height) / ROW_H);
+}
+/**
+ * 一列泳道的宽。22 是量出来的折中：曲线横向要挪一列（22px）才有足够的斜率，
+ * 14 时近似的 S 形在 36px 行高里几乎就是一根竖线，分叉看不出"往右拐"；
+ * 再宽（IDEA 约 28）则图列吃掉正文宽度，而这里没有独立的引用列可让。
+ */
+const LANE_W = 22;
+const DOT_R = 5;
+const MERGE_R = 5;
+const STROKE_W = 2.5;
+const PAD_LEFT = 8;
 /** 可见窗口上下各多画的缓冲行数：曲线进出窗口边缘需要延伸，否则边缘行会断头 */
 const BUFFER_ROWS = 4;
 
 /** 未推送提交的线条色——从 CSS 变量取，与全局主题一致 */
 const OUTGOING_COLOR = "var(--outgoing)";
 
-const BRANCH_COLORS = [
-  "#3b82f6", // 蓝——主线（HEAD 沿第一父的那条链）
-  "#22c55e", // 绿
-  "#eab308", // 黄
-  "#ef4444", // 红
-  "#8b5cf6", // 紫
-  "#06b6d4", // 青
-  "#f97316", // 橙
-  "#ec4899", // 粉
-];
-
+/**
+ * 泳道色不写死在组件里，取 `tokens.ts` 的 `--branch-1..8`：
+ * 亮色 / 暗色 / 羊皮纸三档各自一套，切主题时线色跟着变。
+ * 号段仍由 Rust 的 `plan` 单调分配，这里只负责取模映射到八支。
+ */
 function branchColor(c: number) {
-  return BRANCH_COLORS[c % BRANCH_COLORS.length];
+  return `var(--branch-${(c % 8) + 1})`;
 }
 
 /** 未推送的行整行用 outgoing 色；其余按分支色号取 */
@@ -95,8 +131,9 @@ const visibleRange = computed<{ start: number; end: number }>(() => {
   // 必须先减掉这一段再除行高：不减的话窗口整体偏掉约一行，图元也会比列表行高一截。
   const from = top - (props.offsetTop ?? 0);
   // 缓冲行吸收曲线进出窗口边缘的延伸段，否则滚动到边缘的行会出现半截断线。
-  const start = Math.max(0, Math.floor(from / ROW_H) - BUFFER_ROWS);
-  const lastVisible = Math.floor((from + vp) / ROW_H);
+  // 行号不能直接 floor(y / ROW_H)：展开面板把中间那一段顶开了，要走 indexAt 反查。
+  const start = Math.max(0, indexAt(from) - BUFFER_ROWS);
+  const lastVisible = indexAt(from + vp);
   const end = Math.min(total, lastVisible + 1 + BUFFER_ROWS);
   return { start, end };
 });
@@ -111,9 +148,15 @@ function centerX(lane: number) {
   return lane * LANE_W + LANE_W / 2 + PAD_LEFT;
 }
 
+/**
+ * 分叉 / 合入的过渡曲线。
+ *
+ * 控制点取 dy 的 0.35 而不是 0.5（对称 S 形）：0.5 会让曲线在两端各有一小段
+ * 贴住竖直方向，36px 行高下看起来"先墩一下再拐"，0.35 更接近斜切，走向更利落。
+ */
 function bezier(fx: number, fy: number, tx: number, ty: number) {
   const dy = ty - fy;
-  return `M ${fx} ${fy} C ${fx} ${fy + dy * 0.5}, ${tx} ${ty - dy * 0.5}, ${tx} ${ty}`;
+  return `M ${fx} ${fy} C ${fx} ${fy + dy * 0.35}, ${tx} ${ty - dy * 0.35}, ${tx} ${ty}`;
 }
 
 interface RenderPath { d: string; color: string; key: string }
@@ -125,9 +168,9 @@ const renderPaths = computed<RenderPath[]>(() => {
     const commit = props.commits[ri];
     const row = rowAt(ri);
     if (commit === undefined || row === undefined) continue;
-    const yT = ri * ROW_H;
+    const yT = rowTop(ri);
     const yM = yT + ROW_H / 2;
-    const yB = yT + ROW_H;
+    const yB = rowBottom(ri);
 
     if (row.incoming && !row.segments.some((s) => s.to === row.lane)) {
       const x = centerX(row.lane);
@@ -145,9 +188,9 @@ const renderPaths = computed<RenderPath[]>(() => {
           d: `M ${fx} ${yM} C ${fx} ${yM + gap}, ${tx} ${endY - gap * 0.75}, ${tx} ${endY}`,
           color: col, key: `${row.sha}-d-${seg.from}-${seg.to}`,
         });
-        // 截断端帽：小横杠表示"到此为止"
+        // 截断端帽：小横杠表示"到此为止"（2.5px 线宽下 ±3 在 1.25 缩放下几乎不可见）
         result.push({
-          d: `M ${tx - 3} ${endY} L ${tx + 3} ${endY}`,
+          d: `M ${tx - 4} ${endY} L ${tx + 4} ${endY}`,
           color: col, key: `${row.sha}-dc-${seg.from}-${seg.to}`,
         });
         continue;
@@ -177,7 +220,7 @@ const renderDots = computed<RenderDot[]>(() => {
     if (commit === undefined || row === undefined) continue;
     result.push({
       cx: centerX(row.lane),
-      cy: ri * ROW_H + ROW_H / 2,
+      cy: rowTop(ri) + ROW_H / 2,
       r: commit.merge ? MERGE_R : DOT_R,
       color: dotColor(row.color, commit.unpushed),
       key: `${row.sha}-dot`,
@@ -188,7 +231,15 @@ const renderDots = computed<RenderDot[]>(() => {
   return result;
 });
 
-const svgHeight = computed(() => props.commits.length * ROW_H);
+/**
+ * 选中的那个点（至多一个）。光环单独画一支而不是在 `v-for` 里加 `v-if`：
+ * 一个圆决定要不要画，不值得给窗口里每一行都多渲染一个节点。
+ */
+const selectedDot = computed(() => renderDots.value.find((d) => d.selected));
+
+const svgHeight = computed(
+  () => props.commits.length * ROW_H + (props.extra?.height ?? 0),
+);
 defineExpose({ graphWidth });
 </script>
 
@@ -209,15 +260,27 @@ defineExpose({ graphWidth });
       fill="none"
       stroke-linecap="round"
     />
+    <!-- 选中态的光环：不再用白描边（浅色主题白点白边等于没有选中），
+         改用一支与点同色的半透明外环，三档主题下都成立 -->
+    <circle
+      v-if="selectedDot"
+      :cx="selectedDot.cx"
+      :cy="selectedDot.cy"
+      :r="selectedDot.r + 4.5"
+      fill="none"
+      :stroke="selectedDot.color"
+      :stroke-width="2"
+      opacity="0.35"
+    />
     <circle
       v-for="dot in renderDots"
       :key="dot.key"
       :cx="dot.cx"
       :cy="dot.cy"
-      :r="dot.selected ? dot.r + 2 : dot.r"
+      :r="dot.r"
       :fill="dot.isMerge ? 'var(--surface-app)' : dot.color"
-      :stroke="dot.isMerge ? dot.color : (dot.selected ? '#fff' : 'none')"
-      :stroke-width="dot.isMerge ? 2 : (dot.selected ? 2 : 0)"
+      :stroke="dot.isMerge ? dot.color : 'none'"
+      :stroke-width="dot.isMerge ? 2 : 0"
     />
   </svg>
 </template>

@@ -1,18 +1,27 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { NButton, NDatePicker, NInput, NPopover, NSelect, NSpace, NTag } from "naive-ui";
+import { NButton, NDatePicker, NIcon, NInput, NPopover, NSelect } from "naive-ui";
+import CloseIcon from "@vicons/tabler/es/X";
+import SearchIcon from "@vicons/tabler/es/Search";
+import PlusIcon from "@vicons/tabler/es/Plus";
 import { filterIsEmpty, type CommitFilter } from "@/api/commit";
 import type { Ref } from "@/api/refs";
 
 /**
- * 历史页的筛选条（§7.7）。
+ * 历史页的筛选条（§7.7）——chip 式。
  *
- * 两类控件：git 认识的条件（rev 范围 / 作者 / 时间 / 关键词）走 Rust 侧映射成 `log` 参数；
- * git 不认识的（type / 是否合规）由 Rust 侧在解析层判，所以**列表与图要按同一个可见集合算**，
- * 换条件时两边一起重来。
+ * 排布对齐 IDEA 的日志工具条：左边一个搜索框，右边是**已生效**的条件，一个条件一枚
+ * chip、点叉即刻撤掉；再往右是「添加条件」与「清空」。
  *
- * 这一条只改**输入草稿**，不回写 store——回写就意味着每敲一个字符重取一次历史。
- * 真正生效靠「筛选」按钮（或在关键词框里回车），「清空」一键回到无筛选。
+ * 为什么从「一排输入框 + 一个筛选按钮」改成这个：
+ * - 八个控件平铺时有一半是空着的（作者、路径、日期大部分时候不用），却一直占着宽度，
+ *   真正的搜索框被挤到 190px；
+ * - 条件生效之后原来看不出"到底筛了什么"——那时靠下面一行灰字回显，和输入框长得
+ *   像两回事。现在条件就是 chip，撤哪一个、剩几个一目了然；
+ * - 撤条件不该还要再点一次「筛选」。chip 上的叉是直接生效的。
+ *
+ * 草稿与生效分开：搜索框和「添加条件」里的输入仍然只改草稿，回车或点「筛选」才下发，
+ * 不然每敲一个字符就要重取一次历史。
  */
 const props = defineProps<{
   filter: CommitFilter;
@@ -25,8 +34,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{ apply: [CommitFilter]; clear: [] }>();
 
-/** Ctrl+F 要聚焦的就是这个关键词框（需求 7.23）。只在脚本里拿到 ref 是不够的：
- *  外壳在App.vue，按不到组件内部的元素，所以把聚焦动作本身抛出去。 */
+/** Ctrl+F 要聚焦的就是这个搜索框（需求 7.23）。外壳在 App.vue，按不到组件内部元素，
+ *  所以把聚焦动作本身抛出去 */
 const keywordInput = ref<InstanceType<typeof NInput> | null>(null);
 defineExpose({
   focusSearch() {
@@ -45,9 +54,8 @@ const conformant = ref<"any" | "yes" | "no">(
   props.filter.conformant === undefined ? "any" : props.filter.conformant ? "yes" : "no",
 );
 
-/** store 里的条件被别处改掉（例如点了「清空」）时，草稿要跟上，不然会显示旧值。
- * store 总是整体替换 filter（commits.ts 的 applyFilter/clearFilter），浅 watch 就够；
- * deep: true 会把 filter 的每个字段都遍历一遍，纯属浪费。 */
+/** store 里的条件被别处改掉（例如点了 chip 的叉）时，草稿要跟上，不然会显示旧值。
+ *  store 总是整体替换 filter（commits.ts 的 applyFilter/clearFilter），浅 watch 就够 */
 watch(
   () => props.filter,
   (next) => {
@@ -77,13 +85,6 @@ const conformantOptions = [
   { label: "只看合规", value: "yes" },
   { label: "只看不合规", value: "no" },
 ];
-
-const dirty = computed(
-  () => JSON.stringify(collect()) !== JSON.stringify(normalizeProps(props.filter)),
-);
-
-/** 筛选条的"回显"那一条要不要显示：条件不空才显示 */
-const filtering = computed(() => !filterIsEmpty(props.filter));
 
 /** 组一份条件出来。空值一律不传，Rust 侧 `Filter` 的 default 才是那个语义 */
 function collect(): CommitFilter {
@@ -115,22 +116,60 @@ function normalizeProps(filter: CommitFilter): CommitFilter {
   return next;
 }
 
+const dirty = computed(
+  () => JSON.stringify(collect()) !== JSON.stringify(normalizeProps(props.filter)),
+);
+
+const filtering = computed(() => !filterIsEmpty(props.filter));
+
+/** 生效条件数：0 时「清空」不出现，免得一排按钮里挂一个永远点不动的 */
+const activeCount = computed(() =>
+  (props.filter.rev ? 1 : 0) +
+  (props.filter.authors?.length ? 1 : 0) +
+  (props.filter.grep?.length ? 1 : 0) +
+  (props.filter.path ? 1 : 0) +
+  (props.filter.since ? 1 : 0) +
+  (props.filter.until ? 1 : 0) +
+  (props.filter.types?.length ? 1 : 0) +
+  (props.filter.conformant === undefined ? 0 : 1),
+);
+
+type Chip = { key: ChipKey; label: string; title: string };
+type ChipKey = "rev" | "authors" | "path" | "since" | "until" | "types" | "conformant";
+
 /**
- * 「更多条件」里有值的项数。
+ * chip 只反映**已生效**的条件，不反映草稿。
  *
- * 收进弹层就等于藏起来了：条件生效了但主行上看不见，用户会以为筛选没生效。
- * 所以主行上那个按钮带一个计数，弹层里改动时它跟着变。
+ * 这是这一版的关键取舍：如果 chip 跟着草稿走，用户改完没点应用时会看见一排
+ * 和列表内容对不上的标签，比不显示更糟。草稿状态的唯一提示是「筛选」按钮变亮。
  */
-const secondaryCount = computed(() => {
-  const set: boolean[] = [
-    path.value.trim() !== "",
-    since.value !== null,
-    until.value !== null,
-    pickedTypes.value.length > 0,
-    conformant.value !== "any",
-  ];
-  return set.filter(Boolean).length;
+const chips = computed<Chip[]>(() => {
+  const f = props.filter;
+  const out: Chip[] = [];
+  if (f.rev) out.push({ key: "rev", label: `分支 ${f.rev}`, title: "分支 / rev 范围" });
+  if (f.authors?.length) {
+    out.push({ key: "authors", label: `作者 ${f.authors.join("、")}`, title: "作者" });
+  }
+  if (f.path) out.push({ key: "path", label: `路径 ${f.path}`, title: "路径" });
+  if (f.since) out.push({ key: "since", label: `自 ${f.since}`, title: "起始日期" });
+  if (f.until) out.push({ key: "until", label: `至 ${f.until}`, title: "截止日期" });
+  if (f.types?.length) {
+    out.push({ key: "types", label: `type ${f.types.join("、")}`, title: "提交类型" });
+  }
+  if (f.conformant === true) {
+    out.push({ key: "conformant", label: "只看合规", title: "合规性" });
+  } else if (f.conformant === false) {
+    out.push({ key: "conformant", label: "只看不合规", title: "合规性" });
+  }
+  return out;
 });
+
+/** 撤掉一个条件，立即生效——撤条件不该还要再点一次「筛选」 */
+function removeChip(key: ChipKey) {
+  const next = normalizeProps(props.filter);
+  delete next[key];
+  emit("apply", next);
+}
 
 function apply() {
   emit("apply", collect());
@@ -147,52 +186,89 @@ function clear() {
   conformant.value = "any";
   emit("clear");
 }
+
+/** 弹层里的「重置」只回填草稿，不下发：草稿和已生效的是两件事 */
+function resetDraft() {
+  rev.value = props.filter.rev ?? null;
+  author.value = props.filter.authors?.[0] ?? "";
+  keyword.value = props.filter.grep?.[0] ?? "";
+  path.value = props.filter.path ?? "";
+  since.value = props.filter.since ? Date.parse(props.filter.since) : null;
+  until.value = props.filter.until ? Date.parse(props.filter.until) : null;
+  pickedTypes.value = props.filter.types ?? [];
+  conformant.value = props.filter.conformant === undefined ? "any" : props.filter.conformant ? "yes" : "no";
+}
 </script>
 
 <template>
   <div class="bar" role="search" aria-label="提交历史筛选">
-    <n-space align="center" size="small" :wrap="false">
-      <n-select
-        v-model:value="rev"
-        :options="revOptions"
-        filterable
-        tag
-        clearable
-        size="small"
-        placeholder="分支 / rev 范围"
-        class="rev"
-      />
-      <n-input
-        v-model:value="author"
-        size="small"
-        clearable
-        placeholder="作者"
-        class="narrow"
-        @keyup.enter="apply"
-      />
+    <div class="row">
       <n-input
         ref="keywordInput"
         v-model:value="keyword"
         size="small"
         clearable
-        placeholder="关键词（标题/正文）"
-        class="keyword"
+        placeholder="搜索标题 / 正文 / 提交号"
+        class="search"
         @keyup.enter="apply"
-      />
+      >
+        <template #prefix>
+          <n-icon :component="SearchIcon" size="15" class="search-icon" />
+        </template>
+      </n-input>
+
+      <!-- 生效条件：一枚一个，点叉直接撤 -->
+      <div v-if="chips.length" class="chips">
+        <span v-for="chip in chips" :key="chip.key" class="chip">
+          <span class="chip-label">{{ chip.label }}</span>
+          <button
+            class="chip-x"
+            :title="`清除「${chip.title}」条件`"
+            :aria-label="`清除${chip.title}条件`"
+            @click="removeChip(chip.key)"
+          >
+            <n-icon :component="CloseIcon" size="12" />
+          </button>
+        </span>
+      </div>
+
+      <span class="spacer" />
 
       <!--
-        路径 / 日期 / type / 合规性 收进这一层。
-        原来八个控件平铺在 `:wrap=false` 的一行里，而内容区扣除侧栅后只有约 950px——
-        `:wrap=false` 意味着它不换行而是溢出，于是输入框被挤到只剩几十像素。
-        主行留分支、作者、关键词这三个最常用的，剩下的放这里，按钮上带生效项数。
+        路径 / 日期 / type / 合规性 收进这一层：它们大部分时候不用，平铺会把搜索框
+        挤到几十像素（内容区扣除侧栅只有约 950px）。按钮上带生效项数。
       -->
-      <n-popover trigger="click" placement="bottom-start" :show-arrow="false">
+      <n-popover trigger="click" placement="bottom-end" :show-arrow="false">
         <template #trigger>
-          <n-button size="small" :type="secondaryCount ? 'primary' : 'default'" quaternary>
-            更多条件<template v-if="secondaryCount"> · {{ secondaryCount }}</template>
+          <n-button
+            size="small"
+            quaternary
+            class="add"
+            :type="dirty ? 'primary' : 'default'"
+            title="添加筛选条件"
+          >
+            <template #icon>
+              <n-icon :component="PlusIcon" size="15" />
+            </template>
           </n-button>
         </template>
         <div class="more">
+          <div class="more-row">
+            <span class="more-key">分支 / rev 范围</span>
+            <n-select
+              v-model:value="rev"
+              :options="revOptions"
+              filterable
+              tag
+              clearable
+              size="small"
+              placeholder="例如 main、HEAD~5"
+            />
+          </div>
+          <div class="more-row">
+            <span class="more-key">作者</span>
+            <n-input v-model:value="author" size="small" clearable placeholder="作者名或邮箱片段" />
+          </div>
           <label class="more-row">
             <span class="more-key">路径</span>
             <n-input
@@ -205,10 +281,10 @@ function clear() {
           </label>
           <div class="more-row">
             <span class="more-key">日期</span>
-            <n-space :wrap="false" size="small">
+            <div class="more-dates">
               <n-date-picker v-model:value="since" size="small" type="date" placeholder="起始" clearable />
               <n-date-picker v-model:value="until" size="small" type="date" placeholder="截止" clearable />
-            </n-space>
+            </div>
           </div>
           <label class="more-row">
             <span class="more-key">type</span>
@@ -223,54 +299,117 @@ function clear() {
           </label>
           <label class="more-row">
             <span class="more-key">合规性</span>
-            <n-select
-              v-model:value="conformant"
-              :options="conformantOptions"
-              size="small"
-            />
+            <n-select v-model:value="conformant" :options="conformantOptions" size="small" />
           </label>
+          <div class="more-foot">
+            <n-button size="small" quaternary @click="resetDraft">重置</n-button>
+            <n-button size="small" type="primary" :disabled="!dirty" @click="apply">应用</n-button>
+          </div>
         </div>
       </n-popover>
 
-      <n-button size="small" type="primary" :loading="busy" :disabled="!dirty" @click="apply">
+      <n-button
+        v-if="dirty"
+        size="small"
+        type="primary"
+        :loading="busy"
+        class="apply"
+        @click="apply"
+      >
         筛选
       </n-button>
-      <n-button size="small" quaternary :disabled="!dirty" @click="clear">清空</n-button>
-    </n-space>
-    <!-- 有筛选时把条件原样列出来：图上那些截断端点就是这么来的，得让人看得见原因 -->
-    <div v-if="filtering" class="echo">
-      <n-tag size="small" :bordered="false" type="info">筛选中</n-tag>
-      <span v-if="filter.rev">rev：{{ filter.rev }}</span>
-      <span v-if="filter.authors?.length">作者：{{ filter.authors.join("、") }}</span>
-      <span v-if="filter.grep?.length">关键词：{{ filter.grep.join("、") }}</span>
-      <span v-if="filter.path">路径：{{ filter.path }}</span>
-      <span v-if="filter.since">自 {{ filter.since }}</span>
-      <span v-if="filter.until">至 {{ filter.until }}</span>
-      <span v-if="filter.types?.length">type：{{ filter.types.join("、") }}</span>
-      <span v-if="filter.conformant === true">只看合规</span>
-      <span v-if="filter.conformant === false">只看不合规</span>
+      <n-button v-if="filtering" size="small" quaternary @click="clear">
+        清空<template v-if="activeCount"> · {{ activeCount }}</template>
+      </n-button>
     </div>
   </div>
 </template>
 
 <style scoped>
 .bar {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
   flex: none;
 }
 
-.rev {
-  width: 190px;
+.row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
-.narrow {
-  width: 130px;
+.search {
+  flex: none;
+  width: 300px;
+  max-width: 40%;
 }
 
-.keyword {
-  width: 190px;
+.search-icon {
+  color: var(--text-3);
+}
+
+/* 条件与搜索框同一行；太窄时换行而不是把搜索框挤没 */
+.chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.spacer {
+  flex: 1;
+  min-width: 8px;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 260px;
+  height: 22px;
+  padding: 0 4px 0 8px;
+  border-radius: 11px;
+  background: var(--badge-branch-bg);
+  color: var(--badge-branch-text);
+  font-size: 11.5px;
+}
+
+.chip-label {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* 叉号：22px 高的 chip 里给 18px 的点击区，比贴在文字上的小 × 好按 */
+.chip-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  opacity: 0.65;
+  cursor: pointer;
+  transition: background 120ms ease, opacity 120ms ease;
+}
+
+.chip-x:hover {
+  opacity: 1;
+  background: color-mix(in srgb, currentColor 16%, transparent);
+}
+
+.add {
+  flex: none;
+  padding: 0 8px;
+}
+
+.apply {
+  flex: none;
 }
 
 /* 弹层里的表单按标签在上、控件在下的竖排，比一堆等宽控件挤在一起好认 */
@@ -293,12 +432,21 @@ function clear() {
   color: var(--text-3);
 }
 
-.echo {
+.more-dates {
   display: flex;
-  align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
-  font-size: 11px;
-  opacity: 0.75;
+}
+
+.more-dates > * {
+  flex: 1;
+  min-width: 0;
+}
+
+.more-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 2px;
+  border-top: 1px solid var(--border-soft);
 }
 </style>

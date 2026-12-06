@@ -6,6 +6,7 @@ import {
   NButton,
   NDropdown,
   NEmpty,
+  NIcon,
   NSpace,
   NSpin,
   NTag,
@@ -13,19 +14,22 @@ import {
   useMessage,
   type DropdownOption,
 } from "naive-ui";
+import ChevronDownIcon from "@vicons/tabler/es/ChevronDown";
+import ChevronRightIcon from "@vicons/tabler/es/ChevronRight";
 import CommitGraphPanel from "@/components/CommitGraphPanel.vue";
 import CommitDetail from "@/components/CommitDetail.vue";
 import FilterBar from "@/components/FilterBar.vue";
 import { useCommitStore } from "@/stores/commits";
 import { useDetailStore } from "@/stores/detail";
+import { useInlineDetail } from "@/composables/useInlineDetail";
 import { useReposStore } from "@/stores/repos";
 import { useWriteStore } from "@/stores/write";
 import { specFor } from "@/api/spec";
 import { usePrefsStore } from "@/stores/prefs";
 import { usePaneDivider } from "@/composables/usePaneDivider";
-import { useColumnResize } from "@/composables/useColumnResize";
 import { isTypingTarget } from "@/shortcuts";
 import type { Commit, CommitFilter } from "@/api/commit";
+import type { Change, ChangeStatus } from "@/api/detail";
 
 const repos = useReposStore();
 const prefsStore = usePrefsStore();
@@ -117,6 +121,66 @@ function measure() {
   measureRowsTop();
 }
 
+/**
+ * 行内展开：一次只展开一条，展开面板插在该行下面。
+ *
+ * 它把列表的等高模型打破了——面板之后的所有行都要下移，滚动窗口的"第几行"
+ * 也不能再直接拿 `y / 行高` 算。所以下面所有坐标都走 `rowTop()` / `indexAt()`
+ * 这两个函数，而不是继续乘行高。分支图那边同步吃一个 `extra` prop，否则图和行会错开一整块。
+ */
+const inline = useInlineDetail();
+const INLINE_LINE_H = 22;
+const INLINE_MAX_FILES = 7;
+
+const inlineIndex = computed(() => {
+  const sha = inline.sha.value;
+  if (sha === null) return -1;
+  return commitStore.commits.findIndex((c) => c.id === sha);
+});
+
+/**
+ * 面板高度按"已知的文件数"算，不等 DOM 量。
+ *
+ * 量的方式（ResizeObserver）会让滚动高度在渲染后跳一次，而且这个高度直接参与
+ * 窗口计算，跳的那一帧会错位。文件的条数是拿得到的数据，按它算就是确定的：
+ * 头 28 + 每条 22 + 折行提示 20 + 上下内边距 16。
+ */
+const inlineHeight = computed(() => {
+  if (inline.sha.value === null) return 0;
+  const head = 8 + 28 + 8;
+  if (inline.loading.value || inline.error.value !== null || inline.detail.value === null) {
+    return head + 22;
+  }
+  const total = inline.detail.value.totalChanges;
+  const shown = Math.min(inline.changes.value.length, INLINE_MAX_FILES);
+  const more = total > shown ? 20 : 0;
+  return head + shown * INLINE_LINE_H + more;
+});
+
+const inlineExtra = computed(() =>
+  inlineIndex.value >= 0 ? { index: inlineIndex.value, height: inlineHeight.value } : null,
+);
+
+/** 第 i 行顶部的 y（展开面板只顶开它后面的行） */
+function rowTop(index: number): number {
+  const shift = inlineIndex.value >= 0 && index > inlineIndex.value ? inlineHeight.value : 0;
+  return index * ROW_HEIGHT + shift;
+}
+
+/** y 落在第几行：展开面板那一段算作"展开行的下一行" */
+function indexAt(y: number): number {
+  if (inlineIndex.value < 0 || inlineHeight.value === 0) return Math.floor(y / ROW_HEIGHT);
+  const panelTop = (inlineIndex.value + 1) * ROW_HEIGHT;
+  const panelBottom = panelTop + inlineHeight.value;
+  if (y < panelTop) return Math.floor(y / ROW_HEIGHT);
+  if (y < panelBottom) return inlineIndex.value + 1;
+  return inlineIndex.value + 1 + Math.floor((y - panelBottom) / ROW_HEIGHT);
+}
+
+const listHeight = computed(
+  () => commitStore.commits.length * ROW_HEIGHT + (inlineIndex.value >= 0 ? inlineHeight.value : 0),
+);
+
 /** 当前该渲染 [start, end) 这一段 */
 const visible = computed(() => {
   const total = commitStore.commits.length;
@@ -124,13 +188,13 @@ const visible = computed(() => {
   // 首帧还没量到视口高度时先按一屏的量给，别让用户先看见一段空白
   const height = graphViewportHeight.value ?? ROW_HEIGHT * 40;
   const from = scrollTop.value - rowsTop.value;
-  const start = Math.max(0, Math.floor(from / ROW_HEIGHT) - OVERSCAN);
-  const end = Math.min(total, Math.ceil((from + height) / ROW_HEIGHT) + OVERSCAN);
+  const start = Math.max(0, indexAt(from) - OVERSCAN);
+  const end = Math.min(total, indexAt(from + height) + 1 + OVERSCAN);
   return { start, end: Math.max(start, end) };
 });
-const padTop = computed(() => visible.value.start * ROW_HEIGHT);
+const padTop = computed(() => rowTop(visible.value.start));
 const padBottom = computed(() =>
-  Math.max(0, (commitStore.commits.length - visible.value.end) * ROW_HEIGHT),
+  Math.max(0, listHeight.value - rowTop(visible.value.end)),
 );
 const visibleCommits = computed(() =>
   commitStore.commits.slice(visible.value.start, visible.value.end),
@@ -143,12 +207,52 @@ const visibleCommits = computed(() =>
 function revealIndex(index: number) {
   const el = scrollEl.value;
   if (!el || index < 0) return;
-  const top = rowsTop.value + index * ROW_HEIGHT;
+  const top = rowTop(index);
   const bottom = top + ROW_HEIGHT;
   if (top < el.scrollTop) el.scrollTop = top;
   else if (bottom > el.scrollTop + el.clientHeight) el.scrollTop = bottom - el.clientHeight;
   // 同步更新窗口：等 scroll 事件那一帧才更新的话，按方向键会先闪一下空白
   scrollTop.value = el.scrollTop;
+}
+
+/* ---- 行内展开 ---- */
+
+const STATUS_LETTER: Record<ChangeStatus, string> = {
+  add: "A",
+  modify: "M",
+  delete: "D",
+  rename: "R",
+  copy: "C",
+  typechange: "T",
+};
+
+function statusLetter(status: ChangeStatus) {
+  return STATUS_LETTER[status];
+}
+
+function toggleInline(commit: Commit) {
+  if (repoId.value === null) return;
+  const opening = inline.sha.value !== commit.id;
+  void inline.toggle(repoId.value, commit.id);
+  if (!opening) return;
+  // 展开后把面板底边拉进视口：点在最后一行上时面板会落在屏幕外，看着像没反应
+  void nextTick(() => {
+    const el = scrollEl.value;
+    const at = inlineIndex.value;
+    if (!el || at < 0) return;
+    const bottom = rowTop(at) + ROW_HEIGHT + inlineHeight.value;
+    if (bottom > el.scrollTop + el.clientHeight) {
+      el.scrollTop = bottom - el.clientHeight;
+      scrollTop.value = el.scrollTop;
+    }
+  });
+}
+
+/** 点面板里的文件：右侧详情栏打开这条提交并定位到该文件 */
+function openInlineFile(commit: Commit, change: Change) {
+  if (repoId.value === null || change.gitlink) return;
+  void detail.open(repoId.value, commit.id, commit);
+  void detail.pickFile(repoId.value, change);
 }
 
 /** 换仓库 / 换分支 / 换筛选：列表整个重来，滚动位置与窗口一起归零 */
@@ -173,26 +277,67 @@ function pick(sha: string) {
   void detail.open(repoId.value, sha, commit);
 }
 
-/** 提交列表的列定义——主体列 flex 占满，其余列可拖拽调宽 */
-const columns = useColumnResize("history", [
-  { key: "subject", defaultWidth: 0, minWidth: 0, flex: true },
-  { key: "sha", defaultWidth: 80, minWidth: 50 },
-  { key: "author", defaultWidth: 100, minWidth: 50 },
-  { key: "time", defaultWidth: 120, minWidth: 60 },
-]);
+/**
+ * 提交列表的列宽——固定值，不提供拖拽。
+ *
+ * 主体列 `1fr` 吃掉剩余宽度，其余列定宽：描述本来就要尽量宽，其余四列的内容长度
+ * （短 SHA、用户名、相对时间）都是可预期的，拖动改宽的实际收益比不上它的代价
+ * ——窄窗口里拖两下就把描述挤没了，手柄还挡在表头文字右侧容易误触。
+ */
+const COLUMN_WIDTHS = { refs: 200, sha: 80, author: 100, time: 120 } as const;
 
-const gridCols = computed(() => columns.gridTemplate());
+/**
+ * 列可见性。关掉的列在栅格里收敛成 0px，
+ * 表头与单元格也一并条件渲染——只收宽度不摘节点的话，`col-header > span + span`
+ * 的左内边距还会漏出来。
+ */
+const columnVisible = computed(() => ({
+  refs: prefs.value.refs,
+  sha: prefs.value.sha,
+  author: prefs.value.author,
+  time: prefs.value.time,
+}));
 
-/** 详情栏的分栏宽度 */
+const gridCols = computed(() => {
+  const visible = columnVisible.value;
+  const fixed = (key: keyof typeof COLUMN_WIDTHS) =>
+    visible[key] ? `${COLUMN_WIDTHS[key]}px` : "0px";
+  return ["1fr", fixed("refs"), fixed("sha"), fixed("author"), fixed("time")].join(" ");
+});
+
+/**
+ * 引用列最多并排几个。
+ *
+ * 2 而不是 3：`main` + `origin/main` 这种常见组合已经占满 ~110px，
+ * 再塞一个就会被压成 `origin/HE…`，反而谁也读不出来。多的折成 +N，
+ * 整串名字（含被折掉的）挂在 title 上。
+ */
+const REF_SHOWN = 2;
+
+function refTitle(commit: Commit): string {
+  const names = commit.refs.map((b) => b.name);
+  if (commit.head && !commit.refs.some((b) => b.head)) names.unshift("HEAD");
+  return names.join("  ");
+}
+
+/**
+ * 详情栏的分栏宽度。
+ *
+ * 默认 34%、上限 50%：这一栏是"看某一条提交改了什么"，左边那条历史列表才是这页的主体，
+ * 遮掉一半以后描述列会被压得只剩几个字。`containerMinWidth` 保证窗口再窄也给 diff 留
+ * 出可读宽度，超了就由列表让位。
+ */
 const splitContainer = ref<HTMLElement | null>(null);
 const divider = usePaneDivider({
   container: splitContainer,
   storageKey: "git-tidy:history:detail",
-  fallback: 0.4,
-  min: 0.2,
-  max: 0.6,
+  fallback: 0.34,
+  min: 0.22,
+  max: 0.5,
   unit: "ratio",
-  containerMinWidth: 400,
+  // 详情栏在右边：宽度是从右边缘量过来的，不写这个，拖动会跟手反着走
+  anchor: "end",
+  containerMinWidth: 380,
 });
 const showDetail = computed(() => detail.sha !== null);
 
@@ -210,6 +355,25 @@ function typeColor(commit: Commit) {
 }
 function typeLabel(commit: Commit) {
   return commit.commitType ?? "非规范";
+}
+
+/**
+ * 提交时间的相对格式（对齐 IDEA 的写法）：今天 / 昨天 带前缀，同年省年份，
+ * 跨年才写全。原来统一 `MM-DD HH:mm` 有个实在的问题——一次 rebase 出来的
+ * 十几条时间完全相同，看不出先后；加了「今天/昨天」至少能把"刚提交的"挑出来。
+ */
+function formatTime(ts: number): string {
+  const at = dayjs(ts * 1000);
+  const now = dayjs();
+  const days = now.startOf("day").diff(at.startOf("day"), "day");
+  if (days === 0) return `今天 ${at.format("HH:mm")}`;
+  if (days === 1) return `昨天 ${at.format("HH:mm")}`;
+  if (at.isSame(now, "year")) return at.format("MM-DD HH:mm");
+  return at.format("YYYY-MM-DD");
+}
+
+function fullTime(ts: number): string {
+  return dayjs(ts * 1000).format("YYYY-MM-DD HH:mm:ss");
 }
 
 /* ---- 键盘导航 ---- */
@@ -324,6 +488,7 @@ function onMenuSelect(key: string) {
 function applyFilter(next: CommitFilter) {
   if (repoId.value === null) return;
   detail.close();
+  inline.close();
   resetScroll();
   void commitStore.applyFilter(repoId.value, next);
 }
@@ -331,6 +496,7 @@ function applyFilter(next: CommitFilter) {
 function clearFilter() {
   if (repoId.value === null) return;
   detail.close();
+  inline.close();
   resetScroll();
   void commitStore.clearFilter(repoId.value);
 }
@@ -362,6 +528,7 @@ onMounted(async () => {
 
 watch(repoId, (id) => {
   detail.close();
+  inline.close();
   resetScroll();
   if (id === null) return;
   void commitStore.open(id);
@@ -481,6 +648,7 @@ onBeforeUnmount(() => {
                 :scroll-top="scrollTop"
                 :offset-top="rowsTop"
                 :viewport-height="graphViewportHeight"
+                :extra="inlineExtra"
               />
               <div v-else-if="!commitStore.graphError" class="graph-loading">
                 <n-spin size="small" />
@@ -496,87 +664,129 @@ onBeforeUnmount(() => {
                 <code v-if="outgoingBranch" class="outgoing-branch">{{ outgoingBranch }}</code>
               </div>
 
-              <!-- 列标题行：标题文字 + 列宽拖拽手柄 -->
+              <!-- 列标题行：只读，列宽固定（拖动改宽在窄窗口里容易拽半截、也容易误触） -->
               <div class="col-header" :style="{ gridTemplateColumns: gridCols }">
-                <span class="hdr-subject">
-                  描述
-                  <i
-                    class="hdr-resize"
-                    title="拖动调整 SHA 列宽度"
-                    @pointerdown="columns.startResize($event, 'sha', -1)"
-                    @dblclick="columns.resetColumn('sha')"
-                  />
-                </span>
-                <span class="hdr-sha">
-                  SHA
-                  <i
-                    class="hdr-resize"
-                    title="拖动调整 SHA 列宽度"
-                    @pointerdown="columns.startResize($event, 'sha')"
-                    @dblclick="columns.resetColumn('sha')"
-                  />
-                </span>
-                <span class="hdr-author">
-                  作者
-                  <i
-                    class="hdr-resize"
-                    title="拖动调整作者列宽度"
-                    @pointerdown="columns.startResize($event, 'author')"
-                    @dblclick="columns.resetColumn('author')"
-                  />
-                </span>
-                <span class="hdr-time">
-                  时间
-                  <i
-                    class="hdr-resize"
-                    title="拖动调整时间列宽度"
-                    @pointerdown="columns.startResize($event, 'time')"
-                    @dblclick="columns.resetColumn('time')"
-                  />
-                </span>
+                <span class="hdr-subject">描述</span>
+                <span v-if="prefs.refs" class="hdr-refs">引用</span>
+                <span v-if="prefs.sha" class="hdr-sha">SHA</span>
+                <span v-if="prefs.author" class="hdr-author">作者</span>
+                <span v-if="prefs.time" class="hdr-time">时间</span>
               </div>
 
               <!-- 窗口化：上占位块把行区顶到该在的位置，下面那个撑出剩余高度 -->
               <div ref="rowsEl" class="rows-pad" :style="{ height: `${padTop}px` }" />
-              <div
-                v-for="commit in visibleCommits"
-                :key="commit.id"
-                class="commit-row"
-                :class="{ selected: commit.id === detail.sha }"
-                :style="{ gridTemplateColumns: gridCols }"
-                @click="pick(commit.id)"
-                @contextmenu.prevent="openMenu($event, commit.id)"
-              >
-                <!-- 描述列（flex 占满） -->
-                <div class="col-subject">
-                  <n-tag :type="typeColor(commit)" size="small" :bordered="false" class="type-tag">
-                    {{ typeLabel(commit) }}
-                  </n-tag>
-                  <n-tag v-if="commit.scope" size="small" :bordered="false">{{ commit.scope }}</n-tag>
-                  <n-tag v-if="commit.breaking" type="error" size="small" :bordered="false">!</n-tag>
-                  <n-tag v-if="commit.merge" type="warning" size="small" :bordered="false">merge</n-tag>
-                  <template v-if="prefs.refs">
-                  <span v-if="commit.head && !commit.refs.some((b) => b.head)" class="badge current">HEAD</span>
-                  <span
-                    v-for="badge in commit.refs.slice(0, 4)"
-                    :key="`${badge.kind}:${badge.name}`"
-                    class="badge"
-                    :class="[badge.kind, { head: badge.head }]"
-                  >{{ badge.name }}</span>
-                  <span v-if="commit.refs.length > 4" class="badge more">+{{ commit.refs.length - 4 }}</span>
-                  </template>
-                  <span class="subject" :title="commit.subject">{{ commit.subject }}</span>
+              <!--
+                行与展开面板成对渲染：面板是行的兄弟节点而不是子节点，否则那 36px
+                的固定行高会被撑破，虚拟化的等高模型与分支图的 y 坐标就全乱了。
+              -->
+              <template v-for="commit in visibleCommits" :key="commit.id">
+                <div
+                  class="commit-row"
+                  :class="{ selected: commit.id === detail.sha, 'merge-row': commit.merge }"
+                  :style="{ gridTemplateColumns: gridCols }"
+                  @click="pick(commit.id)"
+                  @contextmenu.prevent="openMenu($event, commit.id)"
+                >
+                  <!-- 描述列（flex 占满） -->
+                  <div class="col-subject">
+                    <button
+                      class="row-caret"
+                      :class="{ open: inline.sha.value === commit.id }"
+                      :title="inline.sha.value === commit.id ? '收起改动清单' : '就地查看改动文件'"
+                      :aria-expanded="inline.sha.value === commit.id"
+                      @click.stop="toggleInline(commit)"
+                    >
+                      <n-icon
+                        :component="inline.sha.value === commit.id ? ChevronDownIcon : ChevronRightIcon"
+                        size="14"
+                      />
+                    </button>
+                    <n-tag :type="typeColor(commit)" size="small" :bordered="false" class="type-tag">
+                      {{ typeLabel(commit) }}
+                    </n-tag>
+                    <n-tag v-if="commit.scope" size="small" :bordered="false" class="scope-tag" :title="commit.scope">
+                      {{ commit.scope }}
+                    </n-tag>
+                    <n-tag v-else-if="commit.merge" type="warning" size="small" :bordered="false" class="scope-tag">merge</n-tag>
+                    <span v-else class="scope-tag ghost" />
+                    <n-tag v-if="commit.breaking" type="error" size="small" :bordered="false">!</n-tag>
+                    <span class="subject" :title="commit.subject">{{ commit.subject }}</span>
+                  </div>
+                  <!-- 引用列：右对齐，紧贴作者列，描述因此能整列左对齐 -->
+                  <div v-if="prefs.refs" class="col-refs" :title="refTitle(commit)">
+                    <span v-if="commit.head && !commit.refs.some((b) => b.head)" class="badge current">HEAD</span>
+                    <span
+                      v-for="badge in commit.refs.slice(0, REF_SHOWN)"
+                      :key="`${badge.kind}:${badge.name}`"
+                      class="badge"
+                      :class="[badge.kind, { head: badge.head }]"
+                    >{{ badge.name }}</span>
+                    <span v-if="commit.refs.length > REF_SHOWN" class="badge more">
+                      +{{ commit.refs.length - REF_SHOWN }}
+                    </span>
+                  </div>
+                  <!-- SHA 列 -->
+                  <code v-if="prefs.sha" class="col-sha">{{ commit.id.slice(0, 8) }}</code>
+                  <div v-else class="col-sha" />
+                  <!-- 作者列 -->
+                  <span v-if="prefs.author" class="col-author">{{ commit.authorName }}</span>
+                  <div v-else class="col-author" />
+                  <!-- 时间列 -->
+                  <span v-if="prefs.time" class="col-time" :title="fullTime(commit.time)">{{ formatTime(commit.time) }}</span>
+                  <div v-else class="col-time" />
                 </div>
-                <!-- SHA 列 -->
-                <code v-if="prefs.sha" class="col-sha">{{ commit.id.slice(0, 8) }}</code>
-                <div v-else class="col-sha" />
-                <!-- 作者列 -->
-                <span v-if="prefs.author" class="col-author">{{ commit.authorName }}</span>
-                <div v-else class="col-author" />
-                <!-- 时间列 -->
-                <span v-if="prefs.time" class="col-time">{{ dayjs(commit.time * 1000).format("MM-DD HH:mm") }}</span>
-                <div v-else class="col-time" />
-              </div>
+
+                <!-- 行内展开：高度必须与 `inlineHeight` 的算式逐像素对上 -->
+                <div
+                  v-if="inline.sha.value === commit.id"
+                  class="inline-panel"
+                  :style="{ height: `${inlineHeight}px` }"
+                >
+                  <div class="inline-head">
+                    <span class="inline-count">
+                      {{ inline.detail.value?.totalChanges ?? 0 }} 个文件
+                    </span>
+                    <span v-if="inline.detail.value" class="inline-stat">
+                      <b class="plus">+{{ inline.detail.value.addedTotal }}</b>
+                      <b class="minus">−{{ inline.detail.value.deletedTotal }}</b>
+                    </span>
+                    <span v-if="inline.detail.value?.merge" class="inline-note">相对第一父</span>
+                    <span class="grow" />
+                    <n-button quaternary size="tiny" @click.stop="inline.close()">收起</n-button>
+                  </div>
+                  <div v-if="inline.loading.value" class="inline-hint">读取改动清单…</div>
+                  <div v-else-if="inline.error.value" class="inline-hint err">
+                    {{ inline.error.value.message }}
+                  </div>
+                  <template v-else>
+                    <button
+                      v-for="change in inline.changes.value.slice(0, INLINE_MAX_FILES)"
+                      :key="`${change.status}:${change.path}`"
+                      class="inline-file"
+                      :title="`${change.path}${change.oldPath ? `（原 ${change.oldPath}）` : ''}`"
+                      @click.stop="openInlineFile(commit, change)"
+                    >
+                      <span class="file-status" :class="change.status">{{ statusLetter(change.status) }}</span>
+                      <span class="file-path">
+                        {{ change.oldPath ? `${change.oldPath} → ${change.path}` : change.path }}
+                      </span>
+                      <span v-if="change.binary" class="file-stat muted">二进制</span>
+                      <span v-else-if="change.added !== null" class="file-stat">
+                        <b class="plus">+{{ change.added }}</b>
+                        <b class="minus">−{{ change.deleted ?? 0 }}</b>
+                      </span>
+                    </button>
+                    <div
+                      v-if="(inline.detail.value?.totalChanges ?? 0) > INLINE_MAX_FILES"
+                      class="inline-more"
+                    >
+                      还有
+                      {{ (inline.detail.value?.totalChanges ?? 0) - INLINE_MAX_FILES }}
+                      个文件，点右侧详情看全部
+                    </div>
+                  </template>
+                </div>
+              </template>
               <div class="rows-pad" :style="{ height: `${padBottom}px` }" />
             </div>
           </template>
@@ -659,6 +869,12 @@ onBeforeUnmount(() => {
   overflow-x: hidden;
   display: flex;
   gap: 0;
+  /*
+   * 默认的 stretch 会把左右两列拉成和滚动区一样高，内容比它高时就溢出：
+   * 列头 sticky 的容纳块只剩视口那 240px，容器一滚它就被带走了。
+   * 让子项按内容撑高，sticky 才有可粘的高度范围。
+   */
+  align-items: flex-start;
 }
 
 /* ---- 左列：分支图（sticky 让它在水平方向不动） ---- */
@@ -668,7 +884,6 @@ onBeforeUnmount(() => {
   left: 0;
   z-index: 1;
   background: var(--surface-app);
-  border-right: 1px solid var(--border);
   min-width: 0;
 }
 
@@ -768,6 +983,186 @@ onBeforeUnmount(() => {
   box-shadow: inset 2px 0 0 var(--accent);
 }
 
+/**
+ * 合并提交整行压暗（学 IDEA）。
+ *
+ * 一次 rebase / 拉取会带进成批的「Merge remote-tracking branch …」，
+ * 它们和业务提交一样重的话，一屏里真正的改动就被淹没了。压到半透明之后，
+ * 扫读时视线会自然跳过它们；hover 或选中时恢复满色，不影响看细节。
+ *
+ * 压的是行内每个格子而不是行本身：直接 `opacity` 在 `.commit-row` 上会连
+ * hover 底与选中底一起变淡，选中的那行看起来像半坏掉。
+ */
+.commit-row.merge-row > * {
+  opacity: 0.55;
+  transition: opacity 120ms ease;
+}
+
+.commit-row.merge-row:hover > *,
+.commit-row.merge-row.selected > * {
+  opacity: 1;
+}
+
+/**
+ * 展开箭头：常驻但压暗，hover / 展开时提亮。
+ *
+ * 不做"hover 才出现"——那样每行都会因为鼠标经过而横向抖一下，
+ * 而它只占 16px，常驻反而更安静。
+ */
+.row-caret {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 22px;
+  margin-left: -4px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  opacity: 0.4;
+  transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.commit-row:hover .row-caret {
+  opacity: 0.9;
+}
+
+.row-caret:hover {
+  background: var(--surface-sunken);
+  opacity: 1;
+}
+
+.row-caret.open {
+  opacity: 1;
+  color: var(--accent);
+}
+
+/* ---- 行内展开面板 ---- */
+.inline-panel {
+  box-sizing: border-box;
+  /* 高度由 inlineHeight 算好并内联：这里多一个像素的 padding 都会让下面的行错位 */
+  padding: 8px 12px;
+  overflow: hidden;
+  background: var(--surface-sunken);
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.inline-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 28px;
+  font-size: 12px;
+}
+
+.inline-count {
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.inline-stat {
+  display: flex;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.plus {
+  color: var(--ok-text);
+  font-weight: 600;
+}
+
+.minus {
+  color: var(--error-text);
+  font-weight: 600;
+}
+
+.inline-note {
+  font-size: 11px;
+  color: var(--warn-text);
+}
+
+.grow {
+  flex: 1;
+}
+
+.inline-hint {
+  display: flex;
+  align-items: center;
+  height: 22px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.inline-hint.err {
+  color: var(--error-text);
+}
+
+.inline-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 22px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-1);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.inline-file:hover {
+  background: var(--surface-hover);
+}
+
+.file-status {
+  flex: none;
+  width: 12px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-3);
+}
+
+.file-status.add { color: var(--ok-text); }
+.file-status.delete { color: var(--error-text); }
+.file-status.rename,
+.file-status.copy { color: var(--code-type); }
+.file-status.modify { color: var(--warn-text); }
+
+.file-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.file-stat {
+  flex: none;
+  display: flex;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.inline-more {
+  display: flex;
+  align-items: center;
+  height: 20px;
+  padding-left: 2px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
 .col-header {
   display: grid;
   align-items: center;
@@ -800,43 +1195,12 @@ onBeforeUnmount(() => {
   padding-left: 8px;
 }
 
-.hdr-resize {
-  position: absolute;
-  top: 0;
-  right: 0;
-  z-index: 5;
-  width: 11px;
-  height: 100%;
-  transform: translateX(50%);
-  cursor: col-resize;
-  background: transparent;
-  touch-action: none;
+/* 引用列表头与内容一起靠右，时间同理——右对齐的列，表头也该靠右 */
+.col-header .hdr-refs,
+.col-header .hdr-time {
+  justify-content: flex-end;
 }
 
-/* 分割缝默认是 1px 浅灰；11px 透明区域负责承接鼠标，视觉和命中区分开 */
-.hdr-resize::after {
-  content: "";
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 50%;
-  width: 1px;
-  transform: translateX(-50%);
-  background: var(--border);
-  transition: width 120ms ease, background 120ms ease;
-}
-
-.hdr-resize:hover::after,
-.hdr-resize:active::after {
-  width: 2px;
-  background: var(--accent);
-}
-
-.hdr-resize::before {
-  content: "";
-  position: absolute;
-  inset: 0 -2px;
-}
 .col-subject {
   display: flex;
   align-items: center;
@@ -846,10 +1210,58 @@ onBeforeUnmount(() => {
   padding-right: 8px;
 }
 
+/**
+ * 引用列：右对齐，紧贴作者列。
+ *
+ * 徽标原来跟在描述后面，一屏里每行的描述起点都不一样（有的前面挂 1 个徽标、
+ * 有的挂 3 个），扫读时眼睛每次都要重新找起点。挪成独立列之后描述统一左对齐，
+ * 分支名反而因为右对齐形成了一条竖线，两头都好扫。
+ */
+.col-refs {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+  padding-right: 10px;
+}
+
+/**
+ * 类型与作用域两枚徽标固定宽度。
+ *
+ * 不固定的话描述文字起点会随徽标内容漂移（`feat` 44px、`refactor` 62px、
+ * `non-scope` 又不一样），一整列看下来是一条锯齿边——把引用列挪出来本就是为了
+ * 让描述能整列左对齐，徽标不收口等于白挪。宽度按最长的那几个定：
+ * type 取 `refactor`，scope 取 `distribution`，放不下时省略号 + title 兜底。
+ */
 .type-tag {
   flex: none;
-  min-width: 44px;
+  width: 56px;
   justify-content: center;
+}
+
+.scope-tag {
+  flex: none;
+  width: 78px;
+  justify-content: center;
+}
+
+.scope-tag :deep(.n-tag__content) {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/**
+ * 没有 scope 的提交占一个同宽的透明位。
+ *
+ * 不占位的话，这一行的描述会比上下行往左跳 78px——`prefs` 里九成的行都带
+ * scope，一条不带的就成了一道缺口。空位不画任何东西，只保对齐。
+ * 合并提交用它这一格放 `merge` 标，同样对齐。
+ */
+.scope-tag.ghost {
+  display: block;
 }
 
 .subject {
@@ -873,6 +1285,18 @@ onBeforeUnmount(() => {
   border-radius: 9px;
   font-size: 10px;
   line-height: 14px;
+}
+
+/**
+ * 引用列里的徽标允许收缩。
+ *
+ * `justify-content: flex-end` + `overflow: hidden` 的组合在内容超宽时裁的是**左边**——
+ * 三个徽标塞进 170px 时，第一个 `main` 会被切成 `lain`（实测过）。允许收缩之后
+ * 每个徽标各自出省略号，边和名字都还在，比整块被切掉一半诚实。
+ */
+.col-refs .badge {
+  flex: 0 1 auto;
+  min-width: 32px;
 }
 
 .badge.branch { color: var(--badge-branch-text); background: var(--badge-branch-bg); }
@@ -905,6 +1329,7 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  text-align: right;
 }
 
 /* 传出的更改 */

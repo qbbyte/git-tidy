@@ -69,6 +69,17 @@ export interface PaneDividerOptions {
    * 其余三处共用的都是横向，纵向目前只有提交页底部的差异面板。
    */
   axis?: "x" | "y";
+  /**
+   * 这一栏贴着容器的哪条边。
+   *
+   * - `start`（默认）：左栏 / 上栏，值是"从左边（上边）量过来的宽度"；
+   * - `end`：右栏 / 下栏（历史页的详情栏、提交页的底部面板），值是从右边（下边）
+   *   量过来的宽度。
+   *
+   * 这个方向必须写对：贴右边的栏占的是"容器宽度减分割线位置"，按 `start` 量就会
+   * 和手反着走——往右拖，值变大，而它实际变窄。
+   */
+  anchor?: "start" | "end";
 }
 
 export interface PaneLimit {
@@ -103,6 +114,7 @@ export function usePaneDivider(options: PaneDividerOptions) {
   const { container, storageKey, min, max, unit } = options;
   const containerMinWidth = options.containerMinWidth ?? 360;
   const axis = options.axis ?? "x";
+  const anchor = options.anchor ?? "start";
 
   const stored = readStored(storageKey);
   /**
@@ -178,13 +190,18 @@ export function usePaneDivider(options: PaneDividerOptions) {
 
     const onMove = (move: PointerEvent) => {
       const rect = el.getBoundingClientRect();
-      // 纵向（底部面板）：量的是指针到容器底边的距离，往下拖面板变高、值变大
       const span = axis === "y" ? rect.height : rect.width;
       if (span === 0) return;
+      // 贴右边/下边的栏要量到对面的那条边：它占的是"容器尺寸减分割线位置"，
+      // 换成从左/上量，值就与手的动作反向
       const offset =
         axis === "y"
-          ? rect.bottom - move.clientY
-          : move.clientX - rect.left;
+          ? anchor === "end"
+            ? rect.bottom - move.clientY
+            : move.clientY - rect.top
+          : anchor === "end"
+            ? rect.right - move.clientX
+            : move.clientX - rect.left;
       const raw = unit === "px" ? offset : offset / span;
       const { lo, hi } = computePaneLimit({
         containerWidth: span,

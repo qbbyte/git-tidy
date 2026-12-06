@@ -73,6 +73,10 @@ export const useDetailStore = defineStore("detail", () => {
       // 点下一条时这条已经没人等了：落下来会把旧提交盖回去
       if (mine !== detailSeq) return;
       detail.value = got;
+      // 顺手把第一个能看 diff 的文件选上：不然右侧一大片空白，只剩一句"点左边清单里的
+      // 一个文件"，用户还得再点一次才看得到内容。子模块指针读不了 diff，跳过。
+      const first = got.changes.find((change) => !change.gitlink);
+      if (first) void pickFile(repoId, first);
     } catch (err) {
       if (mine !== detailSeq) return;
       error.value = wrapError(err);
