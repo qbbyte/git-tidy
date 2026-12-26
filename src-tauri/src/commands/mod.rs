@@ -8,6 +8,7 @@ pub mod file;
 pub mod graph;
 pub mod grep;
 pub mod lfs;
+pub mod pickaxe;
 pub mod prefs;
 pub mod reflog;
 pub mod refs;

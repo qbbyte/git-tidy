@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ref, computed } from "vue";
+import { ref, computed, watch, nextTick } from "vue";
+import dayjs from "dayjs";
 import {
   NInput,
   NCheckbox,
@@ -12,12 +13,17 @@ import {
   NTag,
 } from "naive-ui";
 import { grepSearch, type GrepFile, type GrepScope } from "@/api/grep";
+import { pickaxeSearch, type PickaxeHit } from "@/api/pickaxe";
 import { useReposStore } from "@/stores/repos";
+import { useDetailStore } from "@/stores/detail";
 import { wrapError } from "@/api/client";
 import { useExternalEditor } from "@/composables/useExternalEditor";
 import ExternalLink from "@vicons/tabler/es/ExternalLink";
+import { useRouter } from "vue-router";
 
 const repos = useReposStore();
+const detail = useDetailStore();
+const router = useRouter();
 const message = useMessage();
 const { editorConfigured, open: openInEditor } = useExternalEditor();
 
@@ -29,11 +35,12 @@ function openHit(file: string, line: number, column: number) {
 const pattern = ref("");
 const ignoreCase = ref(false);
 const fixed = ref(false);
-const scope = ref<GrepScope>("worktree");
+const scope = ref<GrepScope | "history">("worktree");
 const rev = ref("");
 const pathFilter = ref("");
 
 const files = ref<GrepFile[]>([]);
+const hits = ref<PickaxeHit[]>([]);
 const truncated = ref(false);
 const loading = ref(false);
 const searched = ref(false);
@@ -41,13 +48,34 @@ const collapsed = ref<Set<string>>(new Set());
 
 const repoId = computed(() => repos.currentId);
 const hasRepo = computed(() => repoId.value != null);
+const isHistory = computed(() => scope.value === "history");
 const totalHits = computed(() => files.value.reduce((n, f) => n + f.hits.length, 0));
 
 const scopeOptions = [
   { label: "工作区", value: "worktree" },
   { label: "索引（已暂存）", value: "index" },
   { label: "指定提交", value: "rev" },
+  { label: "提交历史（内容变更）", value: "history" },
 ];
+
+watch(scope, () => {
+  files.value = [];
+  hits.value = [];
+  truncated.value = false;
+  searched.value = false;
+  collapsed.value = new Set();
+});
+
+function formatTime(ts: number) {
+  return dayjs(ts * 1000).format("YYYY-MM-DD HH:mm");
+}
+
+async function openCommit(hit: PickaxeHit) {
+  if (repoId.value == null) return;
+  await router.push({ name: "history" });
+  await nextTick();
+  void detail.open(repoId.value, hit.id, hit);
+}
 
 async function run() {
   if (!pattern.value.trim()) {
@@ -58,21 +86,34 @@ async function run() {
   loading.value = true;
   searched.value = true;
   try {
-    const res = await grepSearch(repoId.value as number, {
-      pattern: pattern.value,
-      ignoreCase: ignoreCase.value,
-      fixed: fixed.value,
-      scope: scope.value,
-      rev: scope.value === "rev" ? rev.value : undefined,
-      pathFilter: pathFilter.value || undefined,
-    });
-    files.value = res.files;
-    truncated.value = res.truncated;
-    collapsed.value = new Set();
+    if (isHistory.value) {
+      const res = await pickaxeSearch(repoId.value as number, {
+        pattern: pattern.value,
+        ignoreCase: ignoreCase.value,
+        fixed: fixed.value,
+        rev: rev.value || undefined,
+        pathFilter: pathFilter.value || undefined,
+      });
+      hits.value = res.hits;
+      truncated.value = res.truncated;
+    } else {
+      const res = await grepSearch(repoId.value as number, {
+        pattern: pattern.value,
+        ignoreCase: ignoreCase.value,
+        fixed: fixed.value,
+        scope: scope.value as GrepScope,
+        rev: scope.value === "rev" ? rev.value : undefined,
+        pathFilter: pathFilter.value || undefined,
+      });
+      files.value = res.files;
+      truncated.value = res.truncated;
+      collapsed.value = new Set();
+    }
   } catch (err) {
     const e = wrapError(err);
     message.error(e.message);
     files.value = [];
+    hits.value = [];
   } finally {
     loading.value = false;
   }
@@ -106,25 +147,31 @@ function onEnter() {
       <div class="grep-row">
         <n-input
           v-model:value="pattern"
-          placeholder="搜索代码内容（默认正则，勾选“字面量匹配”按原文搜）"
+          :placeholder="
+            isHistory
+              ? '搜索引入或删除这段内容的提交（默认正则 -G，字面量 -S）'
+              : '搜索代码内容（默认正则，勾选“字面量匹配”按原文搜）'
+          "
           clearable
           @keyup.enter="onEnter"
         >
           <template #prefix>
-            <span class="muted">grep</span>
+            <span class="muted">{{ isHistory ? "log" : "grep" }}</span>
           </template>
         </n-input>
         <n-button type="primary" :loading="loading" @click="run">搜索</n-button>
       </div>
       <div class="grep-opts">
         <n-checkbox v-model:checked="ignoreCase">忽略大小写</n-checkbox>
-        <n-checkbox v-model:checked="fixed">字面量匹配</n-checkbox>
+        <n-checkbox v-model:checked="fixed">
+          {{ isHistory ? "字面量匹配（-S）" : "字面量匹配" }}
+        </n-checkbox>
         <n-select v-model:value="scope" :options="scopeOptions" size="small" class="scope" />
         <n-input
-          v-if="scope === 'rev'"
+          v-if="scope === 'rev' || isHistory"
           v-model:value="rev"
           size="small"
-          placeholder="提交引用，如 HEAD~1 / main"
+          :placeholder="isHistory ? '提交范围，如 HEAD / main / a..b' : '提交引用，如 HEAD~1 / main'"
           class="rev"
         />
         <n-input
@@ -141,11 +188,34 @@ function onEnter() {
     </div>
 
     <n-spin v-else :show="loading">
-      <div v-if="searched && !files.length && !loading" class="empty-hint">
+      <div
+        v-if="searched && !loading && (isHistory ? !hits.length : !files.length)"
+        class="empty-hint"
+      >
         <n-empty description="没有匹配结果" />
       </div>
 
-      <div v-else-if="files.length" class="results">
+      <div v-else-if="isHistory && hits.length" class="results">
+        <div class="result-meta muted">
+          共 {{ hits.length }} 条提交
+          <n-tag v-if="truncated" size="small" type="warning" :bordered="false">
+            只显示前 {{ hits.length }} 条
+          </n-tag>
+        </div>
+        <div v-for="hit in hits" :key="hit.id" class="commit">
+          <div class="commit-head">
+            <span class="sha">{{ hit.id.slice(0, 8) }}</span>
+            <span class="commit-subject">{{ hit.subject }}</span>
+            <n-button size="tiny" quaternary @click="openCommit(hit)">查看详情</n-button>
+          </div>
+          <div class="commit-meta muted">{{ formatTime(hit.time) }} · {{ hit.authorName }}</div>
+          <div v-if="hit.files.length" class="commit-files">
+            <span v-for="file in hit.files" :key="file">{{ file }}</span>
+          </div>
+        </div>
+      </div>
+
+      <div v-else-if="!isHistory && files.length" class="results">
         <div class="result-meta muted">
           共 {{ files.length }} 个文件、{{ totalHits }} 处命中
           <n-tag v-if="truncated" size="small" type="warning" :bordered="false">
@@ -306,6 +376,46 @@ function onEnter() {
 .hit:hover .hit-open,
 .hit:focus-within .hit-open {
   opacity: 1;
+}
+.commit {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  margin-bottom: 8px;
+  padding: 8px 10px;
+}
+.commit-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.sha {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: var(--accent);
+  flex: none;
+}
+.commit-subject {
+  font-size: 13px;
+  color: var(--text-1);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.commit-meta {
+  font-size: 11px;
+  margin-top: 4px;
+}
+.commit-files {
+  margin-top: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--text-2);
+}
+.commit-files span {
+  display: inline-block;
+  margin-right: 12px;
 }
 .muted {
   color: var(--text-2);

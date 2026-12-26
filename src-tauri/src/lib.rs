@@ -39,6 +39,7 @@ pub fn run() {
             // 提交图的泳道分配结果（§6.3）。纯内存、以 HEAD 的 sha 为键，
             // 提交/amend/reset 之后键自己就变了，丢了只是慢一次，不会画错
             app.manage(Arc::new(commands::graph::Cache::default()));
+            app.manage(Arc::new(commands::commit::MetaCache::default()));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -74,6 +75,7 @@ pub fn run() {
             commands::graph::commit_graph,
             commands::refs::refs_scan,
             commands::grep::grep_search,
+            commands::pickaxe::pickaxe_search,
             commands::reflog::reflog_list,
             commands::reflog::reflog_reset,
             commands::submodule::submodule_list,

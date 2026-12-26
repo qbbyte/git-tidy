@@ -15,6 +15,7 @@ pub mod grep;
 pub mod lfs;
 pub mod log;
 pub mod message;
+pub mod pickaxe;
 pub mod process;
 pub mod reflog;
 pub mod refs;
