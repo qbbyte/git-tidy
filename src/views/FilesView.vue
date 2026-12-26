@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import dayjs from "dayjs";
-import { NAlert, NButton, NEmpty, NSelect, NSpin, NTab, NTabs } from "naive-ui";
+import { NAlert, NButton, NEmpty, NSelect, NSpin, NTab, NTabs, useMessage } from "naive-ui";
 import FileTree from "@/components/FileTree.vue";
 import BlameView from "@/components/BlameView.vue";
 import { useBrowseStore } from "@/stores/browse";
@@ -10,6 +10,9 @@ import { useDetailStore } from "@/stores/detail";
 import { useReposStore } from "@/stores/repos";
 import { formatBytes } from "@/format";
 import { usePaneDivider } from "@/composables/usePaneDivider";
+import { useExternalEditor } from "@/composables/useExternalEditor";
+import { wrapError } from "@/api/client";
+import { lfsPull, lfsStatus, type LfsStatus } from "@/api/lfs";
 import type { TreeEntry } from "@/api/file";
 
 /**
@@ -22,6 +25,7 @@ const repos = useReposStore();
 const browse = useBrowseStore();
 const detail = useDetailStore();
 const router = useRouter();
+const { editorConfigured, open: openInEditor } = useExternalEditor();
 
 const repoId = computed(() => repos.currentId);
 
@@ -54,11 +58,95 @@ const revOptions = computed(() => [
 ]);
 
 const file = computed(() => browse.entry);
+const message = useMessage();
 
-/** 子模块指针没有正文与归属，页签就别摆出能点的样子 */
+/** Git LFS 概况：只在仓库用了 LFS 时才出现顶部提示条 */
+const lfs = ref<LfsStatus | null>(null);
+const lfsPulling = ref(false);
+let lfsSeq = 0;
+
+async function loadLfs(id: number) {
+  const mine = ++lfsSeq;
+  try {
+    const got = await lfsStatus(id);
+    if (mine === lfsSeq) lfs.value = got;
+  } catch {
+    // 概况只是提示条：读不到就不显示，不该让文件页主体跟着报错
+    if (mine === lfsSeq) lfs.value = null;
+  }
+}
+
+/** 提示条上的那句话：按「有没有装 git-lfs / 缺不缺对象」分支 */
+const lfsSummary = computed(() => {
+  const s = lfs.value;
+  if (s === null || !s.usesLfs) return "";
+  if (!s.installed) {
+    return s.tracked > 0
+      ? `此仓库使用了 Git LFS（HEAD 中有 ${s.tracked} 个受管文件），但本机未检测到 git-lfs：仓库里保存的是指针文本，缺失对象无法拉取，工作区里的指针也无法还原。`
+      : "此仓库配置了 Git LFS 跟踪规则，但本机未检测到 git-lfs：仓库里保存的是指针文本，无法拉取或还原。";
+  }
+  if (s.tracked === 0) return "此仓库配置了 Git LFS 跟踪规则，当前修订里还没有受管文件。";
+  if (s.missing > 0) {
+    return `HEAD 中有 ${s.tracked} 个 LFS 文件，其中 ${s.missing} 个对象本地缺失（工作区里可能还是指针文本）。`;
+  }
+  return `HEAD 中有 ${s.tracked} 个 LFS 文件，本地对象齐全。`;
+});
+
+/** 当前选中文件的正文是一份 LFS 指针时，给提示卡用的信息 */
+const contentLfs = computed(() => browse.content?.lfs ?? null);
+const canPullLfs = computed(
+  () =>
+    lfs.value?.installed === true &&
+    lfs.value.missing > 0 &&
+    lfs.value.usesLfs &&
+    repos.current?.kind === "worktree",
+);
+
+/** 拉取缺失对象：git lfs pull 会出网，并把工作区里缺对象的指针文件还原成真实内容 */
+async function pullLfs() {
+  const id = repoId.value;
+  if (id === null || lfsPulling.value) return;
+  lfsPulling.value = true;
+  try {
+    const got = await lfsPull(id);
+    if (repoId.value !== id) return;
+    lfs.value = got;
+    message.success(
+      got.missing === 0
+        ? "LFS 对象已拉取，缺失已补齐"
+        : `LFS 对象已拉取，仍有 ${got.missing} 个缺失`,
+    );
+    // 工作区文件可能已被还原成真实内容：重读文件树与当前文件的预览
+    await browse.loadTree(id);
+    const current = browse.entry;
+    if (current !== null) {
+      const updated = browse.entries.find((entry) => entry.path === current.path);
+      if (updated) void browse.openFile(id, updated);
+    }
+    void repos.refreshAll();
+  } catch (err) {
+    message.error(wrapError(err).message);
+  } finally {
+    lfsPulling.value = false;
+  }
+}
+
+/** 打开的是工作区里的那个文件，不是上面所选修订里的快照（只在有工作区的仓库摆这个入口） */
+function openCurrentInEditor() {
+  if (file.value === null) return;
+  void openInEditor(file.value.path);
+}
+
+/** 子模块指针没有正文与归属，LFS 文件只有指针、归属没有意义，页签就别摆出能点的样子 */
 const tabs = computed(() => {
   if (file.value === null) return [];
   if (file.value.kind === "commit") return [{ name: "history", label: "历史" }];
+  if (file.value.lfs) {
+    return [
+      { name: "content", label: "内容" },
+      { name: "history", label: "历史" },
+    ];
+  }
   return [
     { name: "content", label: "内容" },
     { name: "blame", label: "归属" },
@@ -101,12 +189,19 @@ function jumpToCommit(sha: string) {
 
 onMounted(async () => {
   if (repos.repos.length === 0) await repos.load();
-  if (repoId.value !== null) await browse.loadTree(repoId.value);
+  if (repoId.value !== null) {
+    await browse.loadTree(repoId.value);
+    void loadLfs(repoId.value);
+  }
 });
 
 watch(repoId, (id) => {
   browse.closeFile();
-  if (id !== null) void browse.loadTree(id);
+  lfs.value = null;
+  if (id !== null) {
+    void browse.loadTree(id);
+    void loadLfs(id);
+  }
 });
 
 watch(
@@ -134,6 +229,27 @@ watch(
         />
         <span class="muted">共 {{ browse.entries.length }} 个文件</span>
         <span v-if="browse.treeLoading" class="muted">读取中…</span>
+      </div>
+
+      <div v-if="lfs && lfs.usesLfs" class="lfs-bar">
+        <span class="lfs-mark">Git LFS</span>
+        <span class="lfs-text">{{ lfsSummary }}</span>
+        <span v-if="lfs.installed && lfs.version" class="muted lfs-ver">
+          git-lfs {{ lfs.version }}
+        </span>
+        <n-button
+          v-if="canPullLfs"
+          size="small"
+          quaternary
+          :loading="lfsPulling"
+          title="运行 git lfs pull：下载缺失对象，并把工作区里的指针文件还原成真实内容（需要联网）"
+          @click="pullLfs"
+        >
+          拉取缺失对象
+        </n-button>
+        <span v-else-if="lfs.installed && lfs.missing > 0" class="muted">
+          只读浏览仓库没有工作区，无法拉取
+        </span>
       </div>
 
       <div ref="split" class="split" :class="{ resizing: divider.dragging.value }">
@@ -169,6 +285,27 @@ watch(
               <span class="path">{{ file.path }}</span>
               <span class="muted">{{ file.mode }}</span>
               <span v-if="file.size !== undefined" class="muted">{{ formatBytes(file.size) }}</span>
+              <span
+                v-if="file.lfs"
+                class="lfs-tag"
+                :title="
+                  file.lfs.downloaded
+                    ? 'Git LFS 文件：Git 里保存的是指针，大小按指针里的真实内容算'
+                    : 'Git LFS 文件：本地对象尚未下载，大小按指针里的真实内容算'
+                "
+              >
+                LFS{{ file.lfs.downloaded ? "" : " · 未下载" }}
+              </span>
+              <n-button
+                v-if="editorConfigured && repos.canCommit && file.kind !== 'commit'"
+                class="open-editor"
+                size="small"
+                quaternary
+                title="用外部编辑器打开工作区里的这个文件（不是上面所选修订里的快照）"
+                @click="openCurrentInEditor"
+              >
+                在编辑器中打开
+              </n-button>
             </div>
 
             <n-tabs v-model:value="tab" type="line" size="small" class="tabs">
@@ -191,6 +328,30 @@ watch(
                 >
                   <div>错误码：{{ browse.contentError.code }}</div>
                 </n-alert>
+                <div v-else-if="contentLfs" class="lfs-card">
+                  <div class="lfs-card-head">
+                    <span class="lfs-card-title">由 Git LFS 管理</span>
+                    <span class="muted">{{ formatBytes(contentLfs.size) }}</span>
+                  </div>
+                  <p class="lfs-card-note">
+                    Git 里保存的是下面这段指针，真实内容在 LFS 对象存储里。逐行归属对指针文本没有意义，
+                    所以这个文件不提供归属视图。
+                  </p>
+                  <div class="lfs-field">
+                    <span class="lfs-k">对象</span>
+                    <code class="lfs-oid">sha256:{{ contentLfs.oid }}</code>
+                  </div>
+                  <div class="lfs-field">
+                    <span class="lfs-k">本地</span>
+                    <span class="lfs-v">
+                      {{
+                        contentLfs.downloaded
+                          ? "对象已下载到 .git/lfs/objects"
+                          : "对象尚未下载，本地还没有真实内容"
+                      }}
+                    </span>
+                  </div>
+                </div>
                 <div v-else-if="browse.content?.binary" class="notice muted">
                   二进制内容，不能按行看（{{ formatBytes(browse.content.size) }}）。
                 </div>
@@ -328,6 +489,13 @@ watch(
   font-size: 13px;
 }
 
+/* 打开按钮靠右，不跟着路径长度移动 */
+.open-editor {
+  margin-left: auto;
+  flex: none;
+  align-self: center;
+}
+
 .path {
   font-family: var(--font-mono);
   font-weight: 600;
@@ -406,5 +574,104 @@ watch(
   white-space: pre-wrap;
   font-size: 12px;
   opacity: 0.8;
+}
+
+/* Git LFS 概况条：夹在工具条与内容之间的一行说明，不抢主内容的层级 */
+.lfs-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.lfs-mark {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-pressed);
+}
+
+.lfs-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-2);
+}
+
+.lfs-ver {
+  flex: none;
+}
+
+.lfs-bar :deep(.n-button) {
+  flex: none;
+}
+
+.lfs-tag {
+  flex: none;
+  font-size: 11px;
+  color: var(--accent-pressed);
+}
+
+/* 正文区的 LFS 提示卡：替代指针文本，不给正文行 */
+.lfs-card {
+  margin: 8px 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-sunken);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.lfs-card-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.lfs-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.lfs-card-note {
+  margin: 0;
+  color: var(--text-2);
+}
+
+.lfs-field {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+}
+
+.lfs-k {
+  flex: none;
+  width: 32px;
+  color: var(--text-3);
+}
+
+.lfs-v {
+  min-width: 0;
+  color: var(--text-1);
+}
+
+.lfs-oid {
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-1);
+  word-break: break-all;
+  user-select: text;
 }
 </style>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import dayjs from "dayjs";
 import {
   NAlert,
@@ -16,6 +16,9 @@ import {
 } from "naive-ui";
 import ChevronDownIcon from "@vicons/tabler/es/ChevronDown";
 import ChevronRightIcon from "@vicons/tabler/es/ChevronRight";
+import ShieldIcon from "@vicons/tabler/es/Shield";
+import ShieldCheckIcon from "@vicons/tabler/es/ShieldCheck";
+import ShieldXIcon from "@vicons/tabler/es/ShieldX";
 import CommitGraphPanel from "@/components/CommitGraphPanel.vue";
 import CommitDetail from "@/components/CommitDetail.vue";
 import FilterBar from "@/components/FilterBar.vue";
@@ -25,9 +28,12 @@ import { useInlineDetail } from "@/composables/useInlineDetail";
 import { useReposStore } from "@/stores/repos";
 import { useWriteStore } from "@/stores/write";
 import { specFor } from "@/api/spec";
+import { signVerify } from "@/api/sign";
+import { wrapError } from "@/api/client";
 import { usePrefsStore } from "@/stores/prefs";
 import { usePaneDivider } from "@/composables/usePaneDivider";
 import { isTypingTarget } from "@/shortcuts";
+import { formatBytes } from "@/format";
 import type { Commit, CommitFilter } from "@/api/commit";
 import type { Change, ChangeStatus } from "@/api/detail";
 
@@ -318,6 +324,37 @@ function refTitle(commit: Commit): string {
   const names = commit.refs.map((b) => b.name);
   if (commit.head && !commit.refs.some((b) => b.head)) names.unshift("HEAD");
   return names.join("  ");
+}
+
+function signIcon(status: string) {
+  if (status === "G") return ShieldCheckIcon;
+  if (status === "B" || status === "X" || status === "Y") return ShieldXIcon;
+  return ShieldIcon;
+}
+
+async function verifySignature(sha: string) {
+  if (repoId.value === null) return;
+  try {
+    const sig = await signVerify(repoId.value, sha);
+    dialog.info({
+      title: `提交验签 · ${sig.label}`,
+      content: () =>
+        h("div", { style: "display:flex;flex-direction:column;gap:8px;font-size:12px" }, [
+          sig.signer ? h("div", `签名者：${sig.signer}`) : null,
+          sig.fingerprint ? h("div", `指纹：${sig.fingerprint}`) : null,
+          h(
+            "pre",
+            {
+              style:
+                "white-space:pre-wrap;word-break:break-all;margin:0;font-family:var(--font-mono);max-height:280px;overflow:auto",
+            },
+            sig.output,
+          ),
+        ]),
+    });
+  } catch (err) {
+    message.error(wrapError(err).message);
+  }
 }
 
 /**
@@ -711,6 +748,15 @@ onBeforeUnmount(() => {
                     <span v-else class="scope-tag ghost" />
                     <n-tag v-if="commit.breaking" type="error" size="small" :bordered="false">!</n-tag>
                     <span class="subject" :title="commit.subject">{{ commit.subject }}</span>
+                    <button
+                      v-if="commit.signature"
+                      class="sign-mark"
+                      :class="commit.signature.status"
+                      :title="`${commit.signature.label}${commit.signature.signer ? ` · ${commit.signature.signer}` : ''}｜点击验签`"
+                      @click.stop="verifySignature(commit.id)"
+                    >
+                      <n-icon :component="signIcon(commit.signature.status)" size="13" />
+                    </button>
                   </div>
                   <!-- 引用列：右对齐，紧贴作者列，描述因此能整列左对齐 -->
                   <div v-if="prefs.refs" class="col-refs" :title="refTitle(commit)">
@@ -770,7 +816,8 @@ onBeforeUnmount(() => {
                       <span class="file-path">
                         {{ change.oldPath ? `${change.oldPath} → ${change.path}` : change.path }}
                       </span>
-                      <span v-if="change.binary" class="file-stat muted">二进制</span>
+                      <span v-if="change.lfs" class="file-stat muted">LFS · {{ formatBytes(change.lfs.size) }}</span>
+                      <span v-else-if="change.binary" class="file-stat muted">二进制</span>
                       <span v-else-if="change.added !== null" class="file-stat">
                         <b class="plus">+{{ change.added }}</b>
                         <b class="minus">−{{ change.deleted ?? 0 }}</b>
@@ -812,7 +859,7 @@ onBeforeUnmount(() => {
             <n-button quaternary size="tiny" title="关闭" @click="detail.close()">✕</n-button>
           </div>
           <div class="detail-scroll">
-            <commit-detail :repo-id="repoId" :commit="selectedCommit" />
+            <commit-detail :repo-id="repoId" :commit="selectedCommit" @verify="verifySignature" />
           </div>
         </div>
       </div>
@@ -1273,6 +1320,27 @@ onBeforeUnmount(() => {
   text-overflow: ellipsis;
   font-size: 13px;
   color: var(--text-1);
+}
+
+.sign-mark {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  border: 0;
+  padding: 0 2px;
+  background: transparent;
+  color: var(--warn-text);
+  cursor: pointer;
+}
+
+.sign-mark.G {
+  color: var(--ok-text);
+}
+
+.sign-mark.B,
+.sign-mark.X,
+.sign-mark.Y {
+  color: var(--error-text);
 }
 
 .badge {

@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { NButton, NCheckbox, NEmpty, NIcon, NTag } from "naive-ui";
 import CommitForm from "@/components/CommitForm.vue";
+import SplitCommitWorkspace from "@/components/SplitCommitWorkspace.vue";
 import FilePreview from "@/components/FilePreview.vue";
 import PartialStage from "@/components/PartialStage.vue";
 import SyncPanel from "@/components/SyncPanel.vue";
@@ -13,6 +14,7 @@ import { usePreviewStore, type PreviewSide } from "@/stores/preview";
 import { useReposStore } from "@/stores/repos";
 import { useVirtualList } from "@/composables/useVirtualList";
 import { useWriteStore } from "@/stores/write";
+import { commitScopes, specFor, type Spec } from "@/api/spec";
 import type { WorkingFile } from "@/api/status";
 
 import RefreshIcon from "@vicons/tabler/es/Refresh";
@@ -36,6 +38,48 @@ const staged = computed(() => repos.stagedFiles);
 const changed = computed(() => repos.changedFiles);
 /** 一次 IPC 能带一串路径，"全部"就是把它当成一次多文件操作 */
 const busy = computed(() => repos.staging || writes.busy);
+
+/**
+ * 提交页有两种模式：普通提交（清单 + 表单）与页内拆分工作台。
+ *
+ * 普通区用 `v-show` 而不是 `v-if`：切去拆分时 CommitForm 不卸载，已写了一半的
+ * 提交草稿、AI 结果都原样留着；切仓库或点「返回提交」回到普通模式。
+ * 拆分成功后才换掉 formEpoch 重挂载表单，把失效的单条草稿清掉。
+ */
+const mode = ref<"commit" | "split">("commit");
+const splitSpec = ref<Spec | null>(null);
+const splitScopes = ref<string[]>([]);
+const formEpoch = ref(0);
+
+function exitSplit() {
+  mode.value = "commit";
+}
+
+async function enterSplit() {
+  const id = repoId.value;
+  // 工作区干净时没有可拆的内容：入口按钮本身已置灰，这里再挡一道防状态滞后
+  if (id === null || repos.interrupted || repos.workingFiles.length === 0) return;
+  preview.close();
+  partialOpen.value = false;
+  mode.value = "split";
+  try {
+    const [loadedSpec, loadedScopes] = await Promise.all([
+      specFor(id),
+      commitScopes(id),
+    ]);
+    if (mode.value === "split" && repoId.value === id) {
+      splitSpec.value = loadedSpec;
+      splitScopes.value = loadedScopes;
+    }
+  } catch {
+    // 规范读取失败不挡拆分：工作台仍能手输 type，Rust 侧 message_check 照样校验
+  }
+}
+
+function onSplitCommitted() {
+  formEpoch.value++;
+  void repos.refreshAll();
+}
 
 /**
  * 整页容器。差异面板从底部弹出，高度按它的总高算比例、上缘一条分隔条可拖。
@@ -83,6 +127,13 @@ const canPartial = computed(
     preview.path !== null &&
     preview.blocked === null,
 );
+
+/** 预览里当前文件是不是冲突状态：决定差异栏标题上摆不摆「合并工具」 */
+const previewConflict = computed(() => {
+  const path = preview.path;
+  if (path === null) return false;
+  return repos.workingFiles.some((file) => file.path === path && file.conflict);
+});
 
 const STATUS_LABELS: Record<
   string,
@@ -277,6 +328,7 @@ function toggleChecked(row: { file: WorkingFile; side: PreviewSide }) {
  *   代价是弹层里按 ↑↓ 会把背后的列表也选走一行——这里沿用同一口径，不另立标准。
  */
 function onKeyDown(event: KeyboardEvent) {
+  if (mode.value !== "commit") return;
   if (event.ctrlKey || event.metaKey || event.altKey) return;
   if (isTypingTarget(event.target)) return;
 
@@ -332,6 +384,7 @@ watch(
 
 /** 换仓库时中间那栏必须清空：留着上一个仓库的 diff 比空着危险得多 */
 watch(repoId, () => {
+  mode.value = "commit";
   preview.close();
   partialOpen.value = false;
   // 切仓库时两份清单的滚动位置也归零，免得停在上一仓库的某一行高度上
@@ -382,8 +435,9 @@ function refreshWorktree() {
     />
   </div>
 
+  <template v-else>
   <div
-    v-else
+    v-show="mode === 'commit'"
     ref="paneEl"
     class="pane"
     :class="{ resizing: panel.dragging.value }"
@@ -518,9 +572,13 @@ function refreshWorktree() {
 
     <section class="form-column">
       <commit-form
+        :key="`form-${formEpoch}`"
         :repo-id="repoId"
         :locked="repos.interrupted"
+        :splitting="mode === 'split'"
+        :empty="repos.workingFiles.length === 0"
         @committed="repos.refreshAll()"
+        @open-split="enterSplit"
       />
       <!-- 提交与推送是连着的两步：提交完 `ahead` 一变，这里立刻显示「↑ N 待推送」 -->
       <sync-panel />
@@ -551,12 +609,25 @@ function refreshWorktree() {
           v-else
           :can-partial="canPartial"
           :partial-open="partialOpen"
+          :conflict="previewConflict"
           @toggle-partial="togglePartial"
           @close="preview.close()"
         />
       </section>
     </template>
   </div>
+
+  <!-- 页内拆分工作台：替换上面整块普通提交区，返回或切仓库即回到普通模式 -->
+  <split-commit-workspace
+    v-if="mode === 'split' && repoId !== null"
+    :repo-id="repoId"
+    :spec="splitSpec"
+    :scopes="splitScopes"
+    :locked="repos.interrupted"
+    @back="exitSplit"
+    @committed="onSplitCommitted"
+  />
+  </template>
 </template>
 
 <style scoped>

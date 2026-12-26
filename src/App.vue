@@ -64,6 +64,7 @@ import CloseWinIcon from "@vicons/tabler/es/X";
 import SearchIcon from "@vicons/tabler/es/Search";
 import ReflogIcon from "@vicons/tabler/es/ArrowBackUp";
 import SubmoduleIcon from "@vicons/tabler/es/Package";
+import WorktreeIcon from "@vicons/tabler/es/Folders";
 import TerminalIcon from "@vicons/tabler/es/Terminal";
 import DotsIcon from "@vicons/tabler/es/Dots";
 const route = useRoute();
@@ -198,6 +199,7 @@ const activeTab = computed(() => {
   if (route.name === "grep") return "grep";
   if (route.name === "reflog") return "reflog";
   if (route.name === "submodules") return "submodules";
+  if (route.name === "worktrees") return "worktrees";
   return "history";
 });
 const commitTabEnabled = computed(() => repos.canCommit);
@@ -207,7 +209,7 @@ const commitTabEnabled = computed(() => repos.canCommit);
  *
  * 拆成两组只因为宽度：默认窗口 1280，九个带图标的页签加上右侧动作区正好铺满，
  * 再窄一点就命中 960 那条兜底（藏掉文字只留图标）——那等于没人看得懂导航。
- * 所以低频的五个收进「更多」，明面上只留主流程四页。要挪动归属只改这两个数组。
+ * 所以低频的六个收进「更多」，明面上只留主流程四页。要挪动归属只改这两个数组。
  */
 interface NavItem {
   name: string;
@@ -230,6 +232,7 @@ const NAV_MORE: NavItem[] = [
   { name: "grep", label: "搜索", icon: SearchIcon },
   { name: "reflog", label: "撤销", icon: ReflogIcon },
   { name: "submodules", label: "子模块", icon: SubmoduleIcon },
+  { name: "worktrees", label: "工作树", icon: WorktreeIcon },
 ];
 
 const moreOptions = computed<DropdownOption[]>(() =>

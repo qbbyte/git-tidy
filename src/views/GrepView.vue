@@ -6,6 +6,7 @@ import {
   NSelect,
   NButton,
   NEmpty,
+  NIcon,
   NSpin,
   useMessage,
   NTag,
@@ -13,9 +14,17 @@ import {
 import { grepSearch, type GrepFile, type GrepScope } from "@/api/grep";
 import { useReposStore } from "@/stores/repos";
 import { wrapError } from "@/api/client";
+import { useExternalEditor } from "@/composables/useExternalEditor";
+import ExternalLink from "@vicons/tabler/es/ExternalLink";
 
 const repos = useReposStore();
 const message = useMessage();
+const { editorConfigured, open: openInEditor } = useExternalEditor();
+
+/** 在外部编辑器里打开命中的那一行：搜索之后最顺手的下一步 */
+function openHit(file: string, line: number, column: number) {
+  void openInEditor(file, line, column);
+}
 
 const pattern = ref("");
 const ignoreCase = ref(false);
@@ -160,6 +169,19 @@ function onEnter() {
             >
               <span class="hit-line">{{ hit.line }}:{{ hit.column }}</span>
               <span class="hit-text">{{ hit.text }}</span>
+              <!-- 指定修订的命中不摆打开按钮：编辑器打开的是工作区里的文件，不一定对得上那个修订 -->
+              <n-button
+                v-if="editorConfigured && scope !== 'rev'"
+                class="hit-open"
+                size="tiny"
+                quaternary
+                circle
+                title="在编辑器中打开这一行"
+                aria-label="在编辑器中打开这一行"
+                @click.stop="openHit(file.path, hit.line, hit.column)"
+              >
+                <template #icon><n-icon :component="ExternalLink" /></template>
+              </n-button>
             </div>
           </div>
         </div>
@@ -274,6 +296,16 @@ function onEnter() {
   white-space: pre-wrap;
   word-break: break-all;
   flex: 1;
+}
+/* 打开按钮平时淡出，悬停或键盘聚焦到这一行才显形：结果多时不给每行加噪音 */
+.hit-open {
+  flex: none;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.hit:hover .hit-open,
+.hit:focus-within .hit-open {
+  opacity: 1;
 }
 .muted {
   color: var(--text-2);
