@@ -1,7 +1,9 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use super::lfs;
 use super::process;
 use crate::error::GitError;
 
@@ -21,9 +23,12 @@ pub struct Entry {
     /// blob / commit（子模块指针）。tree 不会出现——用了 `-r` 就已经展开了
     pub kind: EntryKind,
     pub oid: String,
-    /// blob 字节数。子模块指针与符号链接在这一版不给（`-l` 只对 blob 报大小）
+    /// blob 字节数；LFS 文件给的是指针里记录的真实内容大小。子模块指针与符号链接在这一版不给（`-l` 只对 blob 报大小）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
+    /// 这个 blob 是一份 Git LFS 指针；`size` 已经换成真实内容大小
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lfs: Option<lfs::Info>,
 }
 
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,14 +44,18 @@ pub enum EntryKind {
 #[serde(rename_all = "camelCase")]
 pub struct Content {
     pub path: String,
-    /// 正文。二进制、超阈值时为 None
+    /// 正文。二进制、超阈值、LFS 指针时为 None
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// 内容大小；LFS 指针文件给的是指针里记录的真实内容大小
     pub size: u64,
     /// 内容不是 UTF-8 文本（也可能是二进制）：界面就只给大小，不给正文
     pub binary: bool,
     /// 文本被字节闸门截断过
     pub truncated: bool,
+    /// 内容本身是一份 Git LFS 指针（对象库里的版本天然如此；工作区文件缺对象时也是）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lfs: Option<lfs::Info>,
 }
 
 /// 一个修订的文件树。
@@ -60,7 +69,97 @@ pub struct Content {
 /// 但路径那一段按第一个 TAB 原样取：git 的路径里允许有空格和换行，用空白切路径会把它切碎。
 pub fn list(repo: &Path, rev: &str) -> Result<Vec<Entry>, GitError> {
     let stdout = process::run(Some(repo), &["ls-tree", "-r", "-l", "-z", rev])?.expect_success()?;
-    parse(&stdout)
+    let mut entries = parse(&stdout)?;
+    attach_lfs(repo, &mut entries);
+    Ok(entries)
+}
+
+/// 把 LFS 指针文件认出来，并把大小换成指针里记录的真实内容大小。
+///
+/// 候选只可能是 ≤1024 字节、非符号链接的 blob（指针规范上限），所以大仓库里也只会
+/// 批量读一批很小的对象。一批 200 个对象号，stdin 只有几千字节，不会撑满管道；
+/// 识别失败（cat-file 出错、对象缺失）就当普通文件——列文件树不能因此整页报错。
+fn attach_lfs(repo: &Path, entries: &mut [Entry]) {
+    let mut seen = HashSet::new();
+    let candidates: Vec<String> = entries
+        .iter()
+        .filter(|entry| {
+            entry.kind == EntryKind::Blob
+                && entry.mode != "120000"
+                && entry
+                    .size
+                    .is_some_and(|size| size > 0 && size <= lfs::MAX_POINTER_BYTES as u64)
+        })
+        .map(|entry| entry.oid.clone())
+        .filter(|oid| seen.insert(oid.clone()))
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+
+    let mut found: Vec<(String, lfs::Pointer)> = Vec::new();
+    for chunk in candidates.chunks(200) {
+        let stdin: String = chunk.iter().map(|oid| format!("{oid}\n")).collect();
+        let Ok(out) = process::run_bytes(Some(repo), &["cat-file", "--batch"], stdin.as_bytes())
+        else {
+            continue;
+        };
+        if !out.success {
+            continue;
+        }
+        collect_pointers(&out.stdout, &mut found);
+    }
+    if found.is_empty() {
+        return;
+    }
+
+    let storage = lfs::storage_dir(repo).ok();
+    let map: std::collections::HashMap<&str, &lfs::Pointer> = found
+        .iter()
+        .map(|(oid, pointer)| (oid.as_str(), pointer))
+        .collect();
+    for entry in entries {
+        let Some(pointer) = map.get(entry.oid.as_str()) else {
+            continue;
+        };
+        entry.size = Some(pointer.size);
+        entry.lfs = Some(lfs::info_with(storage.as_deref(), pointer));
+    }
+}
+
+/// `cat-file --batch` 的输出：每个对象一段
+/// `<oid> <type> <size>\n<size 个字节的内容>\n`；对象缺失时只有 `<oid> missing\n`。
+/// 内容可能是任意二进制，所以按字节切，不先转字符串。
+fn collect_pointers(stdout: &[u8], out: &mut Vec<(String, lfs::Pointer)>) {
+    let mut pos = 0;
+    while pos < stdout.len() {
+        let Some(rel) = stdout[pos..].iter().position(|byte| *byte == b'\n') else {
+            break;
+        };
+        let header = String::from_utf8_lossy(&stdout[pos..pos + rel]);
+        pos += rel + 1;
+        let mut fields = header.split_whitespace();
+        let Some(oid) = fields.next() else { break };
+        let kind = fields.next().unwrap_or_default();
+        let Some(size) = fields.next().and_then(|raw| raw.parse::<usize>().ok()) else {
+            // missing / ambiguous 这类没有内容体，继续下一行
+            continue;
+        };
+        let end = pos.saturating_add(size);
+        if end > stdout.len() {
+            break;
+        }
+        if kind == "blob" {
+            if let Some(pointer) = lfs::parse_pointer(&stdout[pos..end]) {
+                out.push((oid.to_string(), pointer));
+            }
+        }
+        pos = end;
+        // 内容后面固定跟一个换行符
+        if pos < stdout.len() && stdout[pos] == b'\n' {
+            pos += 1;
+        }
+    }
 }
 
 fn parse(stdout: &str) -> Result<Vec<Entry>, GitError> {
@@ -87,6 +186,7 @@ fn parse(stdout: &str) -> Result<Vec<Entry>, GitError> {
             },
             oid: oid.to_string(),
             size: size.parse::<u64>().ok(),
+            lfs: None,
         });
     }
 
@@ -101,7 +201,7 @@ pub fn content(repo: &Path, rev: &str, path: &str) -> Result<Content, GitError> 
     let size = object_size(repo, &object)?;
     let bytes =
         process::run_bytes(Some(repo), &["cat-file", "blob", &object], &[])?.expect_success()?;
-    Ok(describe(path, &bytes, size))
+    Ok(describe(repo, path, &bytes, size))
 }
 
 /// 工作区里一个文件的正文。
@@ -120,11 +220,11 @@ pub fn worktree_content(repo: &Path, path: &str) -> Result<Content, GitError> {
         // 这一档只用得上前缀，就别把整个文件读进来——一个几百 MB 的产物整个读一遍
         // 只为丢掉后面 99%，是这一层最不该付的代价
         let head = read_prefix(&target, MAX_TEXT_BYTES)?;
-        return Ok(describe(path, &head, size));
+        return Ok(describe(repo, path, &head, size));
     }
 
     let bytes = std::fs::read(&target).map_err(GitError::internal)?;
-    Ok(describe(path, &bytes, size))
+    Ok(describe(repo, path, &bytes, size))
 }
 
 /// 把仓库内的相对路径解析成一个**确实还在仓库里**的绝对路径。
@@ -167,7 +267,22 @@ fn read_prefix(path: &Path, limit: usize) -> Result<Vec<u8>, GitError> {
 /// `MAX_TEXT_BYTES` 管的是**回给前端的这一份**：超了截断并标 `truncated`。注意截断之后
 /// 仍然要做二进制判定——一个 200 MB 的压缩包不该因为太大就被当成文本送给界面。
 /// （`bytes` 可能已经是调用方截好的前缀，所以判定与截断都按它自己的长度来。）
-fn describe(path: &str, bytes: &[u8], size: u64) -> Content {
+fn describe(repo: &Path, path: &str, bytes: &[u8], size: u64) -> Content {
+    // LFS 指针只可能很小（≤1024 字节）：命中时把大小换成指针里的真实大小，
+    // 正文不交出去——把三行指针文本当正文画给用户没有意义，界面按 `lfs` 画提示卡
+    if size <= lfs::MAX_POINTER_BYTES as u64 {
+        if let Some(pointer) = lfs::parse_pointer(bytes) {
+            return Content {
+                path: path.to_string(),
+                text: None,
+                size: pointer.size,
+                binary: false,
+                truncated: false,
+                lfs: Some(lfs::info(repo, &pointer)),
+            };
+        }
+    }
+
     let truncated = size > MAX_TEXT_BYTES as u64 || bytes.len() > MAX_TEXT_BYTES;
     let head = &bytes[..bytes.len().min(MAX_TEXT_BYTES)];
     // 文本判定看前 8 KB：完整扫一遍几 MB 的文件只为了找 NUL 不值当，
@@ -180,6 +295,7 @@ fn describe(path: &str, bytes: &[u8], size: u64) -> Content {
         size,
         binary,
         truncated,
+        lfs: None,
     }
 }
 

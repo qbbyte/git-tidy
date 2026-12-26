@@ -3,6 +3,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use super::detail;
+use super::lfs;
 use super::process;
 use crate::error::GitError;
 
@@ -27,6 +28,7 @@ pub enum Render {
     Image,
     /// 超过阈值：只给统计，原文不回传
     TooLarge,
+    Lfs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -94,6 +96,13 @@ pub struct Images {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LfsDiff {
+    pub old: Option<lfs::Info>,
+    pub new: Option<lfs::Info>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Diff {
     pub path: String,
     pub render: Render,
@@ -107,6 +116,7 @@ pub struct Diff {
     pub old_size: Option<u64>,
     pub new_size: Option<u64>,
     pub images: Option<Images>,
+    pub lfs: Option<LfsDiff>,
 }
 
 /// 读某个文件在"这条提交相对它的第一个父"之间的差异。
@@ -268,7 +278,26 @@ fn assemble(repo: &Path, path: &str, stdout: &[u8]) -> Result<Diff, GitError> {
         old_size: None,
         new_size: None,
         images: None,
+        lfs: None,
     };
+
+    let pair = lfs::pair_from_diff(&text)
+        .or_else(|| lfs::pair_from_blobs(repo, parsed.blobs.0, parsed.blobs.1));
+    if let Some((old, new)) = pair {
+        let storage = lfs::storage_dir(repo).ok();
+        diff.render = Render::Lfs;
+        diff.hunks.clear();
+        diff.added = 0;
+        diff.deleted = 0;
+        diff.line_count = 0;
+        diff.old_size = old.as_ref().map(|p| p.size);
+        diff.new_size = new.as_ref().map(|p| p.size);
+        diff.lfs = Some(LfsDiff {
+            old: old.as_ref().map(|p| lfs::info_with(storage.as_deref(), p)),
+            new: new.as_ref().map(|p| lfs::info_with(storage.as_deref(), p)),
+        });
+        return Ok(diff);
+    }
 
     // 阈值闸在解析之后：统计还得给，那正是降级之后唯一能显示的东西
     if diff.render == Render::Text

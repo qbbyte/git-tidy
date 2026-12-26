@@ -647,6 +647,34 @@ watch([() => props.diff?.path, viewMode], () => {
         </div>
       </div>
 
+      <div v-else-if="render === 'lfs'" class="lfs-pane">
+        <div class="lfs-title">Git LFS 文件 · 指针内容不做逐行比对</div>
+        <div class="lfs-sides">
+          <div class="lfs-side">
+            <span class="muted">改动前</span>
+            <template v-if="diff.lfs?.old">
+              <b>{{ formatBytes(diff.lfs.old.size) }}</b>
+              <code>sha256:{{ diff.lfs.old.oid.slice(0, 12) }}…</code>
+              <span class="muted">{{ diff.lfs.old.downloaded ? "本地对象已下载" : "本地对象未下载" }}</span>
+            </template>
+            <span v-else class="muted">这一侧没有文件</span>
+          </div>
+          <div class="lfs-side">
+            <span class="muted">改动后</span>
+            <template v-if="diff.lfs?.new">
+              <b>{{ formatBytes(diff.lfs.new.size) }}</b>
+              <code>sha256:{{ diff.lfs.new.oid.slice(0, 12) }}…</code>
+              <span class="muted">{{ diff.lfs.new.downloaded ? "本地对象已下载" : "本地对象未下载" }}</span>
+            </template>
+            <span v-else class="muted">这一侧没有文件</span>
+          </div>
+        </div>
+        <div v-if="diff.lfs?.old && diff.lfs?.new && diff.lfs.old.oid !== diff.lfs.new.oid" class="muted">
+          内容哈希已变化，真实大小
+          {{ diff.lfs.old.size === diff.lfs.new.size ? "未变" : `由 ${formatBytes(diff.lfs.old.size)} 变为 ${formatBytes(diff.lfs.new.size)}` }}。
+        </div>
+      </div>
+
       <div v-else-if="render === 'binary'" class="notice">
         二进制文件，不能按行比。{{ stats }}
       </div>
@@ -1017,6 +1045,43 @@ watch([() => props.diff?.path, viewMode], () => {
   flex-direction: column;
   gap: 10px;
   padding: 12px;
+}
+
+.lfs-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.lfs-title {
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.lfs-sides {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.lfs-side {
+  flex: 1 1 240px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.lfs-side code {
+  color: var(--text-2);
+  font-size: 11px;
 }
 
 .mode-bar {

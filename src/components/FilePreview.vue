@@ -1,9 +1,14 @@
 <script setup lang="ts">
-import { computed } from "vue";
-import { NAlert, NButton, NSpin, NSwitch, NTag } from "naive-ui";
+import { computed, ref } from "vue";
+import { NAlert, NButton, NSpin, NSwitch, NTag, useMessage } from "naive-ui";
 import DiffView from "@/components/DiffView.vue";
 import { formatBytes } from "@/format";
 import { usePreviewStore } from "@/stores/preview";
+import { wrapError } from "@/api/client";
+import { runMergetool } from "@/api/tools";
+import { useExternalEditor } from "@/composables/useExternalEditor";
+import { useReposStore } from "@/stores/repos";
+import { useWriteStore } from "@/stores/write";
 
 /**
  * 提交页中间的差异栏：左栏点中的那个文件，画它属于哪一列的那一半改动。
@@ -20,11 +25,43 @@ defineProps<{
   canPartial: boolean;
   /** 分段面板是不是正开着 */
   partialOpen: boolean;
+  /** 正在看的这个文件是不是冲突文件：是的话摆出「合并工具」入口 */
+  conflict?: boolean;
 }>();
 
 const emit = defineEmits<{ togglePartial: []; close: [] }>();
 
 const preview = usePreviewStore();
+const repos = useReposStore();
+const writes = useWriteStore();
+const message = useMessage();
+const { editorConfigured, open: openInEditor } = useExternalEditor();
+
+/** mergetool 会等到合并工具关闭才返回，期间按钮转圈并挡住重复点击 */
+const merging = ref(false);
+
+function openInCurrentEditor() {
+  if (preview.path === null) return;
+  void openInEditor(preview.path);
+}
+
+async function resolveWithMergetool() {
+  const id = repos.currentId;
+  const path = preview.path;
+  if (id === null || path === null || merging.value) return;
+  merging.value = true;
+  try {
+    await runMergetool(id, path);
+    // 合并工具关闭后文件可能已经被标成已解决：重读工作区与冲突清单，预览随 workingFiles 自动同步
+    await repos.refreshAll();
+    await writes.loadConflicts();
+    message.success("合并工具已关闭；确认结果后记得把文件暂存");
+  } catch (err) {
+    message.error(wrapError(err).message);
+  } finally {
+    merging.value = false;
+  }
+}
 
 const SIDE_LABEL = { staged: "已暂存", worktree: "变更" } as const;
 
@@ -50,7 +87,12 @@ const hint = computed(() => {
 const contentView = computed(() => {
   const got = preview.content;
   if (got === null) return null;
+  // 内容是一份 LFS 指针（缺对象、还没被 smudge 的工作区文件）：不把三行指针当正文画
+  if (got.lfs) {
+    return { lfs: got.lfs, text: "", hasText: false, notice: "" };
+  }
   return {
+    lfs: null,
     text: got.text ?? "",
     hasText: got.text !== undefined,
     notice: got.binary
@@ -87,6 +129,26 @@ const contentView = computed(() => {
         </div>
 
         <div class="ops">
+          <!-- 冲突文件优先给合并工具：比在编辑器里手工删冲突标记省事，也由 git 自己标已解决 -->
+          <n-button
+            v-if="conflict"
+            size="small"
+            quaternary
+            :loading="merging"
+            title="用 git mergetool 打开这个冲突文件（关闭合并工具后才返回）"
+            @click="resolveWithMergetool"
+          >
+            合并工具
+          </n-button>
+          <n-button
+            v-if="editorConfigured && preview.path"
+            size="small"
+            quaternary
+            title="用外部编辑器打开工作区里的这个文件"
+            @click="openInCurrentEditor"
+          >
+            在编辑器中打开
+          </n-button>
           <n-button v-if="canPartial" size="small" quaternary @click="emit('togglePartial')">
             {{ partialOpen ? "收起分段" : "分段暂存" }}
           </n-button>
@@ -132,7 +194,31 @@ const contentView = computed(() => {
           </n-alert>
           <template v-else-if="contentView">
             <div class="notice">
-              未跟踪文件没有可比的另一侧，所以给的是正文。勾选暂存之后，这里会换成「新增这一份」的逐行差异。
+              {{
+                contentView.lfs
+                  ? "未跟踪文件没有可比的另一侧；这个文件目前是一份 Git LFS 指针，真实内容还没有下载。"
+                  : "未跟踪文件没有可比的另一侧，所以给的是正文。勾选暂存之后，这里会换成「新增这一份」的逐行差异。"
+              }}
+            </div>
+            <div v-if="contentView.lfs" class="lfs-card">
+              <div class="lfs-card-head">
+                <span class="lfs-card-title">由 Git LFS 管理</span>
+                <span class="muted">{{ formatBytes(contentView.lfs.size) }}</span>
+              </div>
+              <div class="lfs-field">
+                <span class="lfs-k">对象</span>
+                <code class="lfs-oid">sha256:{{ contentView.lfs.oid }}</code>
+              </div>
+              <div class="lfs-field">
+                <span class="lfs-k">本地</span>
+                <span class="lfs-v">
+                  {{
+                    contentView.lfs.downloaded
+                      ? "对象已下载到 .git/lfs/objects，但工作区里这个文件目前还是指针文本"
+                      : "对象尚未下载，本地还没有真实内容；拉取缺失对象后才会还原"
+                  }}
+                </span>
+              </div>
             </div>
             <div v-if="contentView.notice" class="notice">{{ contentView.notice }}</div>
             <pre v-if="contentView.hasText" class="content">{{ contentView.text }}</pre>
@@ -285,5 +371,57 @@ const contentView = computed(() => {
   white-space: pre-wrap;
   font-size: 12px;
   opacity: 0.8;
+}
+
+/* LFS 指针占位卡：与文件页的 LFS 卡同一套观感 */
+.lfs-card {
+  margin: 8px 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-sunken);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.lfs-card-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.lfs-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.lfs-field {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+}
+
+.lfs-k {
+  flex: none;
+  width: 32px;
+  color: var(--text-3);
+}
+
+.lfs-v {
+  min-width: 0;
+  color: var(--text-1);
+}
+
+.lfs-oid {
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-1);
+  word-break: break-all;
+  user-select: text;
 }
 </style>

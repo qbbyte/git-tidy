@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde::Serialize;
 
+use super::lfs;
 use super::process;
 use crate::error::GitError;
 
@@ -65,6 +66,7 @@ pub struct Change {
     /// 二进制只给大小差（§7.4）。取不到时为 None，界面退化成"二进制文件"
     pub old_size: Option<u64>,
     pub new_size: Option<u64>,
+    pub lfs: Option<lfs::Info>,
 }
 
 #[derive(Debug, Serialize)]
@@ -102,9 +104,19 @@ pub fn read(repo: &Path, sha: &str) -> Result<Detail, GitError> {
 
     let count_args = record_args(sha, merge, "--numstat");
     let numstat = process::run(Some(repo), &process::strs(&count_args))?.expect_success()?;
-    let counts = counts_for(&records, &numstat)?;
+    let mut counts = counts_for(&records, &numstat)?;
+    let pointers = lfs_pointers(repo, &records);
+    let storage = lfs::storage_dir(repo).ok();
+    let pointer_of = |blob: Option<&String>| blob.and_then(|s| pointers.get(s.as_str()));
+    for (record, (add, del)) in records.iter().zip(counts.iter_mut()) {
+        if pointer_of(record.old_blob.as_ref()).is_some()
+            || pointer_of(record.new_blob.as_ref()).is_some()
+        {
+            *add = None;
+            *del = None;
+        }
+    }
 
-    // 三个总数都从完整数据里取：截断只作用于 changes 这份清单（见 MAX_CHANGES 的注释）
     let total_changes = records.len();
     let (added_total, deleted_total) = counts.iter().fold((0, 0), |(a, d), (add, del)| {
         (a + add.unwrap_or(0), d + del.unwrap_or(0))
@@ -112,23 +124,23 @@ pub fn read(repo: &Path, sha: &str) -> Result<Detail, GitError> {
 
     let take = total_changes.min(MAX_CHANGES);
     let mut changes = Vec::with_capacity(take);
-    // 与 changes 同序：二进制那一格记下要向 cat-file 查的两个 sha，取不到的一侧是 None。
-    // gitlink 排在这里外面——子模块那个提交对象在本仓库里通常根本没有，查了也是 missing。
     let mut blobs: Vec<(Option<String>, Option<String>)> = Vec::with_capacity(take);
     for (record, (added, deleted)) in records.into_iter().zip(counts).take(take) {
         let gitlink = record.old_mode == GITLINK_MODE || record.new_mode == GITLINK_MODE;
         let binary = added.is_none() && deleted.is_none();
-        // 先算再搬：下面 `Some(record.old_mode)` 那两行会把模式串搬进 Change 里，
-        // 搬完再比就是 use-after-move
         let mode_only =
             record.old_blob == record.new_blob && record.old_mode != record.new_mode && !gitlink;
-        // 子模块那两端是提交号，界面要照着 §7.4 摆出来给人对比；普通文件的 blob 号不填
         let oids = if gitlink {
             (record.old_blob.clone(), record.new_blob.clone())
         } else {
             (None, None)
         };
-        blobs.push(if binary && !gitlink {
+        let old_pointer = pointer_of(record.old_blob.as_ref());
+        let new_pointer = pointer_of(record.new_blob.as_ref());
+        let lfs_info = new_pointer
+            .or(old_pointer)
+            .map(|p| lfs::info_with(storage.as_deref(), p));
+        blobs.push(if binary && !gitlink && lfs_info.is_none() {
             (record.old_blob.clone(), record.new_blob.clone())
         } else {
             (None, None)
@@ -147,8 +159,9 @@ pub fn read(repo: &Path, sha: &str) -> Result<Detail, GitError> {
             added,
             deleted,
             binary,
-            old_size: None,
-            new_size: None,
+            old_size: old_pointer.map(|p| p.size),
+            new_size: new_pointer.map(|p| p.size),
+            lfs: lfs_info,
         });
     }
 
@@ -423,10 +436,88 @@ fn fill_sizes(
     let sizes = parse_batch_check(&out.stdout);
     // 按格对齐，不靠"问的顺序"猜：两侧都问到，每个文件恰好两个
     for (change, (old, new)) in changes.iter_mut().zip(blobs) {
+        if change.lfs.is_some() {
+            continue;
+        }
         change.old_size = old.as_deref().and_then(|sha| sizes.get(sha).copied());
         change.new_size = new.as_deref().and_then(|sha| sizes.get(sha).copied());
     }
     Ok(())
+}
+
+fn lfs_pointers(repo: &Path, records: &[Raw]) -> HashMap<String, lfs::Pointer> {
+    let mut out = HashMap::new();
+    let asked: Vec<&str> = records
+        .iter()
+        .filter(|r| r.old_mode != GITLINK_MODE && r.new_mode != GITLINK_MODE)
+        .flat_map(|r| {
+            r.old_blob
+                .as_deref()
+                .into_iter()
+                .chain(r.new_blob.as_deref())
+        })
+        .collect();
+    if asked.is_empty() {
+        return out;
+    }
+    let stdin: String = asked.iter().map(|sha| format!("{sha}\n")).collect();
+    let Ok(sizes_out) =
+        process::run_bytes(Some(repo), &["cat-file", "--batch-check"], stdin.as_bytes())
+    else {
+        return out;
+    };
+    if !sizes_out.success {
+        return out;
+    }
+    let sizes = parse_batch_check(&sizes_out.stdout);
+    let mut candidates: Vec<&str> = Vec::new();
+    let mut seen = HashSet::new();
+    for sha in asked {
+        if sizes
+            .get(sha)
+            .is_some_and(|&n| n > 0 && n <= lfs::MAX_POINTER_BYTES as u64)
+            && seen.insert(sha)
+        {
+            candidates.push(sha);
+        }
+    }
+    if candidates.is_empty() {
+        return out;
+    }
+    let stdin: String = candidates.iter().map(|sha| format!("{sha}\n")).collect();
+    let Ok(batch) = process::run_bytes(Some(repo), &["cat-file", "--batch"], stdin.as_bytes())
+    else {
+        return out;
+    };
+    if !batch.success {
+        return out;
+    }
+    let mut pos = 0;
+    for &sha in &candidates {
+        if pos >= batch.stdout.len() {
+            break;
+        }
+        let Some(nl) = batch.stdout[pos..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let header = String::from_utf8_lossy(&batch.stdout[pos..pos + nl]);
+        let Some(size) = header
+            .split(' ')
+            .nth(2)
+            .and_then(|v| v.parse::<usize>().ok())
+        else {
+            break;
+        };
+        pos += nl + 1;
+        if pos + size > batch.stdout.len() {
+            break;
+        }
+        if let Some(pointer) = lfs::parse_pointer(&batch.stdout[pos..pos + size]) {
+            out.insert(sha.to_string(), pointer);
+        }
+        pos = (pos + size + 1).min(batch.stdout.len());
+    }
+    out
 }
 
 /// 一行一个 `<sha> <type> <size>`；不存在的对象是 `<输入> missing`，直接跳过。
@@ -751,5 +842,47 @@ mod tests {
         assert_eq!(got.total_changes, n, "真实总数不能跟着清单一起截");
         assert_eq!(got.added_total, n, "每个文件一行，增行总数是全部文件数");
         assert_eq!(got.deleted_total, 0);
+    }
+
+    #[test]
+    fn lfs_pointer_changes_use_real_size_and_no_line_counts() {
+        let dir = repo();
+        let oid1 = "a".repeat(64);
+        let oid2 = "b".repeat(64);
+        let pointer = |oid: &str, size: u64| {
+            format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {size}\n")
+        };
+        write(dir.path(), "big.bin", &pointer(&oid1, 1024));
+        git_in(dir.path(), &["add", "-A"]);
+        commit(dir.path(), "chore: 铺底");
+        write(dir.path(), "big.bin", &pointer(&oid2, 2048));
+        write(dir.path(), "note.txt", "one\ntwo\n");
+        git_in(dir.path(), &["add", "-A"]);
+        let sha = commit(dir.path(), "feat: 换一个大文件");
+
+        let detail = read(dir.path(), &sha).expect("detail");
+        assert_eq!(detail.added_total, 2);
+        assert_eq!(detail.deleted_total, 0);
+        let big = detail
+            .changes
+            .iter()
+            .find(|c| c.path == "big.bin")
+            .expect("big.bin");
+        let lfs = big.lfs.as_ref().expect("LFS 信息");
+        assert_eq!(lfs.oid, oid2);
+        assert_eq!(lfs.size, 2048);
+        assert_eq!((big.added, big.deleted), (None, None));
+        assert!(big.binary);
+        assert_eq!((big.old_size, big.new_size), (Some(1024), Some(2048)));
+
+        let diff = crate::git::diff::read(dir.path(), &sha, "big.bin", None, false).expect("diff");
+        assert_eq!(diff.render, crate::git::diff::Render::Lfs);
+        assert!(diff.hunks.is_empty());
+        assert_eq!((diff.added, diff.deleted), (0, 0));
+        let lfs_diff = diff.lfs.expect("LFS diff");
+        assert_eq!(lfs_diff.old.as_ref().expect("old").oid, oid1);
+        assert_eq!(lfs_diff.old.as_ref().expect("old").size, 1024);
+        assert_eq!(lfs_diff.new.as_ref().expect("new").oid, oid2);
+        assert_eq!(lfs_diff.new.as_ref().expect("new").size, 2048);
     }
 }
