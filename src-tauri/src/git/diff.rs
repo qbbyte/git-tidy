@@ -160,6 +160,33 @@ pub fn read(
     assemble(repo, path, &out)
 }
 
+pub fn read_between(
+    repo: &Path,
+    from: &str,
+    to: &str,
+    path: &str,
+    old_path: Option<&str>,
+    ignore_white_space: bool,
+) -> Result<Diff, GitError> {
+    let mut args: Vec<String> = vec![
+        "diff".to_string(),
+        "--no-color".to_string(),
+        "--no-textconv".to_string(),
+        "--no-ext-diff".to_string(),
+        "--find-renames".to_string(),
+        CONTEXT_LINES.to_string(),
+    ];
+    if ignore_white_space {
+        args.push("--ignore-all-space".to_string());
+    }
+    args.push(from.to_string());
+    args.push(to.to_string());
+    args.push("--".to_string());
+    args.extend(pathspecs(path, old_path));
+    let out = process::run_bytes(Some(repo), &process::strs(&args), &[])?.expect_success()?;
+    assemble(repo, path, &out)
+}
+
 /// 要传给 git 的路径位。
 ///
 /// `:(literal)`：文件名里带 `*`、`[`、`?` 的仓库真存在（比如截图导出），当通配传下去
@@ -1157,5 +1184,32 @@ mod tests {
         ));
         // 短于 12 字节的 RIFF 头不能算 webp，越界读取不行
         assert!(!matches_magic("image/webp", b"RIFF"));
+    }
+
+    #[test]
+    fn read_between_shows_only_the_selected_path() {
+        let dir = repo();
+        fs::write(dir.path().join("a.txt"), "one\n").expect("write");
+        fs::write(dir.path().join("b.txt"), "two\n").expect("write");
+        git_in(dir.path(), &["add", "-A"]);
+        commit(dir.path(), "feat: base");
+        git_in(dir.path(), &["branch", "base"]);
+
+        fs::write(dir.path().join("a.txt"), "ONE\n").expect("write");
+        fs::write(dir.path().join("b.txt"), "TWO\n").expect("write");
+        git_in(dir.path(), &["add", "-A"]);
+        commit(dir.path(), "feat: tip");
+
+        let diff = read_between(dir.path(), "base", "HEAD", "a.txt", None, false).expect("diff");
+        assert_eq!((diff.added, diff.deleted), (1, 1));
+        let body = diff
+            .hunks
+            .iter()
+            .flat_map(|h| h.lines.iter())
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(body.contains("ONE"));
+        assert!(!body.contains("TWO"));
     }
 }

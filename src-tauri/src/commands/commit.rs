@@ -119,6 +119,7 @@ pub async fn commit_create(
     state: State<'_, Arc<Db>>,
     id: i64,
     draft: Draft,
+    amend: Option<bool>,
 ) -> Result<Commit, GitError> {
     let path = query(state.inner().clone(), move |conn| {
         repos::ensure_worktree(conn, id)
@@ -127,7 +128,11 @@ pub async fn commit_create(
 
     tauri::async_runtime::spawn_blocking(move || {
         let spec = spec::load(&path);
-        commit::create(&path, &spec, &draft)
+        if amend.unwrap_or(false) {
+            commit::amend(&path, &spec, &draft)
+        } else {
+            commit::create(&path, &spec, &draft)
+        }
     })
     .await
     .map_err(GitError::internal)?

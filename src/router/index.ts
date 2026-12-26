@@ -23,6 +23,7 @@ export const router = createRouter({
     { path: "/reflog", name: "reflog", component: () => import("@/views/ReflogView.vue") },
     { path: "/submodules", name: "submodules", component: () => import("@/views/SubmoduleView.vue") },
     { path: "/worktrees", name: "worktrees", component: () => import("@/views/WorktreeView.vue") },
+    { path: "/compare", name: "compare", component: () => import("@/views/CompareView.vue") },
     { path: "/settings", name: "settings", component: () => import("@/views/SettingsView.vue") },
   ],
 });

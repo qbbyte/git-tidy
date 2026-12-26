@@ -10,6 +10,7 @@ import {
   NSelect,
   NSpace,
   NTag,
+  useMessage,
 } from "naive-ui";
 import { GitTidyError } from "@/api/client";
 import { provideShell } from "@/shell";
@@ -56,6 +57,7 @@ const emit = defineEmits<{
 }>();
 
 const prefsStore = usePrefsStore();
+const message = useMessage();
 
 /** 输入停顿后再发 IPC：逐字符发会把每次按键变成一次磁盘读配置 */
 const CHECK_DELAY_MS = 200;
@@ -73,6 +75,7 @@ const taskId = ref("");
 const outcome = ref<Outcome | null>(null);
 const checking = ref(false);
 const submitting = ref(false);
+const amend = ref(false);
 const error = ref<GitTidyError | null>(null);
 
 const typeOptions = computed(() =>
@@ -214,8 +217,11 @@ async function submit() {
   submitting.value = true;
   error.value = null;
   try {
-    await commitCreate(props.repoId, draft.value);
+    const wasAmend = amend.value;
+    await commitCreate(props.repoId, draft.value, wasAmend);
     clearDraft();
+    amend.value = false;
+    message.success(wasAmend ? "已修订最近一次提交" : "已提交");
     emit("committed");
   } catch (err) {
     // Rust 侧兜底拦下的（§7.5）：文案里带的是同一条内核给出的原因，和表单提示一致
@@ -440,6 +446,9 @@ onUnmounted(() => release?.());
 
       <n-alert v-if="error" type="error" :title="error.message">
         <div>错误码：{{ error.code }}</div>
+        <div v-if="error.detail" class="detail-label">
+          {{ error.code === "hook_failed" ? "钩子输出" : "原始输出" }}
+        </div>
         <pre v-if="error.detail" class="raw-output">{{ error.detail }}</pre>
       </n-alert>
 
@@ -456,7 +465,7 @@ onUnmounted(() => release?.());
             :loading="submitting"
             @click="submit"
           >
-            提交
+            {{ amend ? "修订提交" : "提交" }}
           </n-button>
           <n-button
             size="small"
@@ -482,6 +491,10 @@ onUnmounted(() => release?.());
             拆分提交
           </n-button>
         </div>
+        <label v-if="!splitting && !locked" class="amend">
+          <n-checkbox v-model:checked="amend" :disabled="submitting" />
+          修订最近一次提交（--amend）
+        </label>
         <!-- 说明按重要程度三选一：卡在半路的操作 > 拦截级问题 > AI 未配置 -->
         <div v-if="locked" class="action-note">
           有操作卡在半路，先完成或中止（见顶部提示条），期间不能提交
@@ -647,6 +660,22 @@ onUnmounted(() => release?.());
   word-break: break-word;
   font-size: 12px;
   line-height: 1.6;
+}
+
+.amend {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.detail-label {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text-2);
 }
 </style>
 

@@ -19,6 +19,8 @@ pub enum GitError {
     InvalidArgument { detail: String },
     /// git 以非零退出，且该退出码在本上下文里没有更具体的含义
     GitFailed { stderr: String },
+    /// 提交被 Git 钩子拒绝，output 是钩子的完整输出，界面就地展示
+    HookFailed { hook: String, output: String },
     /// 单次 git 命令超过看门狗上限，进程已被终止
     Timeout { seconds: u64 },
     /// 提交信息不符合本仓库规范。需求 7.5 要求拦截在 Rust 侧兜底，
@@ -99,6 +101,7 @@ impl GitError {
             Self::BadRepoUrl => "bad_repo_url",
             Self::InvalidArgument { .. } => "invalid_argument",
             Self::GitFailed { .. } => "git_failed",
+            Self::HookFailed { .. } => "hook_failed",
             Self::Timeout { .. } => "command_timeout",
             Self::NotConformant { .. } => "message_not_conformant",
             Self::GroupNotConformant { .. } => "group_message_not_conformant",
@@ -140,6 +143,7 @@ impl GitError {
                     first_line.to_string()
                 }
             }
+            Self::HookFailed { hook, .. } => format!("「{hook}」钩子拒绝了这次提交"),
             Self::Timeout { seconds } => format!(
                 "Git 命令执行超时（{seconds} 秒），已终止。请重试；若反复出现请打开 Git 命令日志排查"
             ),
@@ -213,6 +217,7 @@ impl GitError {
     fn detail(&self) -> Option<String> {
         match self {
             Self::GitFailed { stderr } if !stderr.trim().is_empty() => Some(stderr.clone()),
+            Self::HookFailed { output, .. } => Some(output.clone()),
             Self::ParseFailure { snippet } => Some(snippet.clone()),
             Self::NotConformant { violations } => Some(
                 violations

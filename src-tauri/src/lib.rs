@@ -57,6 +57,9 @@ pub fn run() {
             commands::commit::commit_split_context,
             commands::commit::commit_split,
             commands::detail::commit_detail,
+            commands::compare::compare_changes,
+            commands::compare::compare_file_diff,
+            commands::forge::forge_urls,
             commands::diff::commit_file_diff,
             commands::diff::commit_diff,
             commands::diff::worktree_file_diff,
@@ -139,6 +142,8 @@ pub fn run() {
             commands::write::remote_delete_branch,
             commands::write::file_partial_support,
             commands::write::files_stage_hunks,
+            commands::write::files_discard,
+            commands::write::files_discard_hunks,
             // M3 §7.13：冲突解决器
             commands::write::conflict_list,
             commands::write::conflict_resolve,

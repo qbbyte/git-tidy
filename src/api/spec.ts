@@ -66,8 +66,8 @@ export function commitScopes(id: number) {
   return call<string[]>("commit_scopes", { id });
 }
 
-export function commitCreate(id: number, draft: Draft) {
-  return call<Commit>("commit_create", { id, draft });
+export function commitCreate(id: number, draft: Draft, amend = false) {
+  return call<Commit>("commit_create", { id, draft, amend });
 }
 
 /** 界面文案：规范来源要说清是哪个文件，用户才知道该去改哪一份。 */

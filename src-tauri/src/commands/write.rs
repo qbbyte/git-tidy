@@ -263,13 +263,14 @@ pub async fn branch_switch(
 #[tauri::command]
 pub async fn upstream_set(
     state: State<'_, Arc<Db>>,
+    meta: State<'_, Arc<MetaCache>>,
     id: i64,
     name: String,
     upstream: Option<String>,
 ) -> Result<Outcome, GitError> {
     let db = state.inner().clone();
     let path = worktree(&db, id).await?;
-    write(
+    let outcome = write(
         db,
         id,
         path,
@@ -277,7 +278,9 @@ pub async fn upstream_set(
         Opts::light().affecting(Some(name.clone()), upstream.clone()),
         move |path| branch::set_upstream(path, &name, upstream.as_deref()),
     )
-    .await
+    .await?;
+    meta.inner().invalidate(id);
+    Ok(outcome)
 }
 
 #[tauri::command]
@@ -427,17 +430,20 @@ pub async fn op_abort(state: State<'_, Arc<Db>>, id: i64) -> Result<reset::Abort
 pub async fn remote_fetch(
     app: AppHandle,
     state: State<'_, Arc<Db>>,
+    meta: State<'_, Arc<MetaCache>>,
     id: i64,
     remote: Option<String>,
 ) -> Result<SyncReport, GitError> {
     let path = worktree(state.inner(), id).await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    let report = tauri::async_runtime::spawn_blocking(move || {
         sync::fetch(&path, remote.as_deref(), |line| {
             emit(&app, id, "fetch", line)
         })
     })
     .await
-    .map_err(GitError::internal)?
+    .map_err(GitError::internal)??;
+    meta.inner().invalidate(id);
+    Ok(report)
 }
 
 #[tauri::command]
@@ -627,6 +633,57 @@ pub async fn files_stage_hunks(
                 .affecting(Some(path_for_guard), None),
             &mut || {
                 status::stage_hunks(&repo_path, &path, &hunks)?;
+                Ok(())
+            },
+        )?;
+        let files: Vec<WorkingFile> = status::list(&repo_path)?;
+        Ok(StagedFiles { outcome, files })
+    })
+    .await
+    .map_err(GitError::internal)?
+}
+
+#[tauri::command]
+pub async fn files_discard(
+    state: State<'_, Arc<Db>>,
+    id: i64,
+    paths: Vec<String>,
+) -> Result<StagedFiles, GitError> {
+    let db = state.inner().clone();
+    let repo_path = worktree(&db, id).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let outcome = guard::run(
+            &db,
+            Request::new(id, repo_path.clone(), "files_discard"),
+            &mut || {
+                status::discard_paths(&repo_path, &paths)?;
+                Ok(())
+            },
+        )?;
+        let files: Vec<WorkingFile> = status::list(&repo_path)?;
+        Ok(StagedFiles { outcome, files })
+    })
+    .await
+    .map_err(GitError::internal)?
+}
+
+#[tauri::command]
+pub async fn files_discard_hunks(
+    state: State<'_, Arc<Db>>,
+    id: i64,
+    path: String,
+    hunks: Vec<HunkSelection>,
+) -> Result<StagedFiles, GitError> {
+    let db = state.inner().clone();
+    let repo_path = worktree(&db, id).await?;
+    let path_for_guard = path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let outcome = guard::run(
+            &db,
+            Request::new(id, repo_path.clone(), "files_discard_hunks")
+                .affecting(Some(path_for_guard), None),
+            &mut || {
+                status::discard_hunks(&repo_path, &path, &hunks)?;
                 Ok(())
             },
         )?;

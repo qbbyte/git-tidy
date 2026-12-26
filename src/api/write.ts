@@ -83,6 +83,14 @@ export function filesStageHunks(repoId: number, path: string, hunks: HunkSelecti
   return call<StagedFiles>("files_stage_hunks", { id: repoId, path, hunks });
 }
 
+export function filesDiscard(repoId: number, paths: string[]) {
+  return call<StagedFiles>("files_discard", { id: repoId, paths });
+}
+
+export function filesDiscardHunks(repoId: number, path: string, hunks: HunkSelection[]) {
+  return call<StagedFiles>("files_discard_hunks", { id: repoId, path, hunks });
+}
+
 // ---------------------------------------------------------------- 分支与标签（§7.10）
 
 export function branchCreate(

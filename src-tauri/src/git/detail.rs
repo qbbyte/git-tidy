@@ -98,12 +98,66 @@ pub fn read(repo: &Path, sha: &str) -> Result<Detail, GitError> {
     let parents = parents(repo, sha)?;
     let merge = parents.len() > 1;
 
-    let raw_args = record_args(sha, merge, "--raw");
+    let (changes, total_changes, added_total, deleted_total) = collect(
+        repo,
+        record_args(sha, merge, "--raw"),
+        record_args(sha, merge, "--numstat"),
+    )?;
+    Ok(Detail {
+        sha: sha.to_string(),
+        parents,
+        merge,
+        changes,
+        total_changes,
+        added_total,
+        deleted_total,
+    })
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangesSummary {
+    pub changes: Vec<Change>,
+    pub total_changes: usize,
+    pub added_total: usize,
+    pub deleted_total: usize,
+}
+
+pub fn changes_between(repo: &Path, from: &str, to: &str) -> Result<ChangesSummary, GitError> {
+    let (changes, total_changes, added_total, deleted_total) = collect(
+        repo,
+        diff_args(from, to, "--raw"),
+        diff_args(from, to, "--numstat"),
+    )?;
+    Ok(ChangesSummary {
+        changes,
+        total_changes,
+        added_total,
+        deleted_total,
+    })
+}
+
+fn diff_args(from: &str, to: &str, format: &str) -> Vec<String> {
+    vec![
+        "diff".to_string(),
+        format.to_string(),
+        "-z".to_string(),
+        "--find-copies".to_string(),
+        "--no-abbrev".to_string(),
+        from.to_string(),
+        to.to_string(),
+    ]
+}
+
+fn collect(
+    repo: &Path,
+    raw_args: Vec<String>,
+    numstat_args: Vec<String>,
+) -> Result<(Vec<Change>, usize, usize, usize), GitError> {
     let raw = process::run(Some(repo), &process::strs(&raw_args))?.expect_success()?;
     let records = parse_raw(&raw)?;
 
-    let count_args = record_args(sha, merge, "--numstat");
-    let numstat = process::run(Some(repo), &process::strs(&count_args))?.expect_success()?;
+    let numstat = process::run(Some(repo), &process::strs(&numstat_args))?.expect_success()?;
     let mut counts = counts_for(&records, &numstat)?;
     let pointers = lfs_pointers(repo, &records);
     let storage = lfs::storage_dir(repo).ok();
@@ -166,16 +220,7 @@ pub fn read(repo: &Path, sha: &str) -> Result<Detail, GitError> {
     }
 
     fill_sizes(repo, &mut changes, &blobs)?;
-
-    Ok(Detail {
-        sha: sha.to_string(),
-        parents,
-        merge,
-        changes,
-        total_changes,
-        added_total,
-        deleted_total,
-    })
+    Ok((changes, total_changes, added_total, deleted_total))
 }
 
 /// 子模块指针在 raw 里的 mode。看到它就知道那两个 sha 字段是子模块的提交号，不是 blob。
@@ -884,5 +929,33 @@ mod tests {
         assert_eq!(lfs_diff.old.as_ref().expect("old").size, 1024);
         assert_eq!(lfs_diff.new.as_ref().expect("new").oid, oid2);
         assert_eq!(lfs_diff.new.as_ref().expect("new").size, 2048);
+    }
+
+    #[test]
+    fn changes_between_compares_two_arbitrary_refs() {
+        let dir = repo();
+        write(dir.path(), "a.txt", "alpha\n");
+        write(dir.path(), "b.txt", "beta\n");
+        git_in(dir.path(), &["add", "-A"]);
+        let base_sha = commit(dir.path(), "feat: base");
+        git_in(dir.path(), &["branch", "base"]);
+
+        write(dir.path(), "a.txt", "alpha two\n");
+        write(dir.path(), "b.txt", "beta\n");
+        git_in(dir.path(), &["add", "-A"]);
+        commit(dir.path(), "feat: tip");
+
+        let summary = changes_between(dir.path(), "base", "HEAD").expect("compare");
+        assert_eq!(summary.total_changes, 1);
+        assert_eq!(summary.changes[0].path, "a.txt");
+        assert_eq!(summary.added_total, 1);
+        assert_eq!(summary.deleted_total, 1);
+
+        let reverse = changes_between(dir.path(), "HEAD", "base").expect("reverse");
+        assert_eq!(reverse.total_changes, 1);
+        assert_eq!(reverse.added_total, 1);
+
+        let same = changes_between(dir.path(), "base", &base_sha).expect("same");
+        assert_eq!(same.total_changes, 0);
     }
 }

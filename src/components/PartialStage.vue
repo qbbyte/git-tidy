@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { NAlert, NButton, NCheckbox, NEmpty, NSpin } from "naive-ui";
+import { NAlert, NButton, NCheckbox, NEmpty, NPopconfirm, NSpin } from "naive-ui";
 import { useDetailStore } from "@/stores/detail";
 import { useReposStore } from "@/stores/repos";
 import { useWriteStore } from "@/stores/write";
 import {
   filePartialSupport,
+  filesDiscardHunks,
   filesStageHunks,
   worktreeFileDiff,
   type HunkSelection,
@@ -45,6 +46,7 @@ const emit = defineEmits<{ close: [] }>();
 const diff = ref<Diff | null>(null);
 const support = ref<PartialSupport | null>(null);
 const loading = ref(false);
+const discarding = ref(false);
 const error = ref<string | null>(null);
 /** 选中的段号集合 */
 const picked = ref<Set<number>>(new Set());
@@ -108,6 +110,24 @@ async function stageSelected() {
   }
 }
 
+async function discardSelected() {
+  const id = repoId.value;
+  if (id === null || selection.value.length === 0 || discarding.value) return;
+  discarding.value = true;
+  error.value = null;
+  try {
+    const res = await filesDiscardHunks(id, props.file.path, selection.value);
+    repos.workingFiles = res.files;
+    detail.close();
+    picked.value = new Set();
+    await load();
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    discarding.value = false;
+  }
+}
+
 // 换文件就重读。**刻意不往外暴露 reload**：暂存之后这一栏自己会重读（见 stageSelected），
 // 而外部没有任何调用点——留一个没人用的出口，下次改动会以为它在被谁用着
 watch(() => props.file.path, load, { immediate: true });
@@ -164,18 +184,40 @@ watch(() => props.file.path, load, { immediate: true });
         </div>
       </div>
 
-      <n-button
-        size="small"
-        type="primary"
-        :disabled="selection.length === 0 || writes.busy"
-        :loading="loading"
-        @click="stageSelected"
-      >
-        暂存选中的 {{ selection.length }} 段
-      </n-button>
+      <div class="ops">
+        <n-button
+          size="small"
+          type="primary"
+          :disabled="selection.length === 0 || writes.busy || discarding"
+          :loading="loading"
+          @click="stageSelected"
+        >
+          暂存选中的 {{ selection.length }} 段
+        </n-button>
+        <n-popconfirm
+          positive-text="丢弃"
+          negative-text="算了"
+          :positive-button-props="{ loading: discarding }"
+          @positive-click="discardSelected"
+        >
+          <template #trigger>
+            <n-button
+              size="small"
+              quaternary
+              :disabled="selection.length === 0 || writes.busy || discarding"
+            >
+              丢弃选中的 {{ selection.length }} 段
+            </n-button>
+          </template>
+          <div class="pop-text">
+            丢弃选中的 {{ selection.length }} 段工作区改动？
+            <div class="pop-hint">已暂存的内容不受影响，丢弃后无法撤销。</div>
+          </div>
+        </n-popconfirm>
+      </div>
       <div class="muted">
-        勾哪段就暂存哪段，上下文行会自动带上（<code>git apply</code> 靠它定位）。
-        整块预验不通过时索引一动不动，不会出现"半个 hunk 入栈"。
+        勾哪段就暂存或丢弃哪段，上下文行会自动带上（<code>git apply</code> 靠它定位）。
+        整块预验不通过时一动不动，不会出现"半个 hunk"。
       </div>
     </template>
   </div>
@@ -200,10 +242,23 @@ watch(() => props.file.path, load, { immediate: true });
   color: var(--text-3);
 }
 
-.head-ops {
+.head-ops,
+.ops {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pop-text {
+  font-size: 12px;
+  color: var(--text-1);
+}
+
+.pop-hint {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text-2);
 }
 
 .hunk {

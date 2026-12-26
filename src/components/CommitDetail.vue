@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from "vue";
+import { computed, reactive, ref, watch } from "vue";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import dayjs from "dayjs";
 import {
   NAlert,
@@ -10,6 +11,7 @@ import {
   NTag,
 } from "naive-ui";
 import DiffView from "@/components/DiffView.vue";
+import { forgeUrls, type ForgeUrls } from "@/api/forge";
 import { formatBytes, formatDelta } from "@/format";
 import type { Change, ChangeStatus } from "@/api/detail";
 import type { Commit } from "@/api/commit";
@@ -46,6 +48,21 @@ const STATUS_CLASS: Record<ChangeStatus, string> = {
 };
 
 const selectedPath = computed(() => store.file?.path ?? null);
+const forgeLinks = ref<ForgeUrls | null>(null);
+
+watch(
+  () => [props.repoId, props.commit?.id] as const,
+  async ([id, sha]) => {
+    forgeLinks.value = null;
+    if (id == null || !sha) return;
+    try {
+      forgeLinks.value = await forgeUrls(id, { sha });
+    } catch {
+      // 外链只是便利入口：解析不到 remote 时不该让提交详情报错
+    }
+  },
+  { immediate: true },
+);
 
 /**
  * 一次提交总共改了多少。Rust 侧从完整的 numstat 汇总好带过来：清单超过闸门被截断时，
@@ -250,6 +267,15 @@ function copyMessage() {
           </n-button>
           <n-button quaternary size="tiny" title="复制提交信息（标题 + 正文）" @click="copyMessage">
             {{ copied === "message" ? "已复制" : "信息" }}
+          </n-button>
+          <n-button
+            v-if="forgeLinks?.commit"
+            quaternary
+            size="tiny"
+            :title="`在 ${forgeLinks.host} 打开这条提交`"
+            @click="openUrl(forgeLinks.commit)"
+          >
+            {{ forgeLinks.host }}
           </n-button>
         </span>
       </div>

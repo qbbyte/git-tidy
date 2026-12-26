@@ -113,7 +113,7 @@ pub async fn worktree_file_content(
 /// 参数位，所以这里只放行"看起来像一个 rev"的串：**绝不能以 `-` 开头**，
 /// 否则 git 把它当选项解析（`--upload-pack=...` 这类就能被当命令执行）。
 /// 提交号形态仍走 `commands::detail::check_sha` 的十六进制判据。
-fn check_rev(rev: &str) -> Result<String, GitError> {
+pub(crate) fn check_rev(rev: &str) -> Result<String, GitError> {
     let trimmed = rev.trim();
     let shaped = !trimmed.is_empty()
         && trimmed.len() <= 255
@@ -133,7 +133,7 @@ fn check_rev(rev: &str) -> Result<String, GitError> {
 /// 路径要进 `:(literal)<path>` 与 `<rev>:<path>` 两个位置，后者里的 `:` 是分隔符。
 /// 判据只有三条：非空、不含控制字符、不含 `..` 与 `:`（否则能拼出 `<rev>:<另一个对象>`）。
 /// 路径本身是从我们自己列出的文件树里点出来的，但这是它进 git 的入口。
-fn check_path(path: &str) -> Result<String, GitError> {
+pub(crate) fn check_path(path: &str) -> Result<String, GitError> {
     let trimmed = path.trim();
     let shaped = !trimmed.is_empty()
         && !trimmed.starts_with('-')

@@ -10,6 +10,7 @@ pub mod compliance;
 pub mod conflict;
 pub mod detail;
 pub mod diff;
+pub mod forge;
 pub mod graph;
 pub mod grep;
 pub mod lfs;

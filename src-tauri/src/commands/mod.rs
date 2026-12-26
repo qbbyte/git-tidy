@@ -1,10 +1,12 @@
 pub mod auth;
 pub mod changelog;
 pub mod commit;
+pub mod compare;
 pub mod detail;
 pub mod diag;
 pub mod diff;
 pub mod file;
+pub mod forge;
 pub mod graph;
 pub mod grep;
 pub mod lfs;

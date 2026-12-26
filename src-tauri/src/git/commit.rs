@@ -42,7 +42,17 @@ impl Draft {
 
 /// 用表单内容提交。规范判定在这里兜底（§7.5）：前端的禁用挡不住绕过界面的调用，
 /// 而这条路径是唯一能写历史的入口之一，必须在 Rust 侧再判一次。
+/// 用表单内容提交。规范判定在这里兜底（§7.5）：前端的禁用挡不住绕过界面的调用，
+/// 而这条路径是唯一能写历史的入口之一，必须在 Rust 侧再判一次。
 pub fn create(repo: &Path, spec: &Spec, draft: &Draft) -> Result<Commit, GitError> {
+    create_inner(repo, spec, draft, false)
+}
+
+pub fn amend(repo: &Path, spec: &Spec, draft: &Draft) -> Result<Commit, GitError> {
+    create_inner(repo, spec, draft, true)
+}
+
+fn create_inner(repo: &Path, spec: &Spec, draft: &Draft, amend: bool) -> Result<Commit, GitError> {
     // §7.3：中断态里 git commit 的语义是"给这次合并/摘取收尾"，产物是一个带两个父的
     // 合并提交，和用户在表单上点的东西不是一回事。界面已经把提交按钮禁掉，
     // 这里再挡一次——绕开界面直接调用也进不来。
@@ -62,18 +72,36 @@ pub fn create(repo: &Path, spec: &Spec, draft: &Draft) -> Result<Commit, GitErro
         });
     }
 
-    let staged = status::list(repo)?
-        .into_iter()
-        .filter(|file| file.staged)
-        .count();
-    if staged == 0 {
-        return Err(GitError::NothingStaged);
+    if amend {
+        let head = process::run(Some(repo), &["rev-parse", "--verify", "-q", "HEAD"])?;
+        if !head.success {
+            return Err(GitError::GitFailed {
+                stderr: "没有上一次提交可以修订".into(),
+            });
+        }
+    } else {
+        let staged = status::list(repo)?
+            .into_iter()
+            .filter(|file| file.staged)
+            .count();
+        if staged == 0 {
+            return Err(GitError::NothingStaged);
+        }
     }
 
     let message_file = temp_message(repo, draft)?;
-    let committed = process::run(Some(repo), &["commit", "-F", &message_file]);
+    let args = if amend {
+        vec!["commit", "--amend", "-F", message_file.as_str()]
+    } else {
+        vec!["commit", "-F", message_file.as_str()]
+    };
+    let committed = process::run(Some(repo), &args);
     let _ = std::fs::remove_file(&message_file);
-    committed?.expect_success()?;
+    match committed {
+        Ok(out) if out.success => {}
+        Ok(out) => return Err(hook_error(repo, &out.stderr)),
+        Err(err) => return Err(err),
+    }
 
     // 读回来而不是把我写进去的那份还回去：commit-msg 钩子有权改写提交信息
     let page = log::list(repo, 0, 1, &log::Filter::default(), &Spec::default())?;
@@ -81,6 +109,45 @@ pub fn create(repo: &Path, spec: &Spec, draft: &Draft) -> Result<Commit, GitErro
         .into_iter()
         .next()
         .ok_or_else(|| GitError::Internal("提交后读不回 HEAD".into()))
+}
+
+const HOOK_NAMES: &[&str] = &[
+    "pre-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+];
+
+fn hook_error(repo: &Path, stderr: &str) -> GitError {
+    let lower = stderr.to_ascii_lowercase();
+    let named = HOOK_NAMES
+        .iter()
+        .copied()
+        .find(|name| lower.contains(name))
+        .map(str::to_string)
+        .or_else(|| {
+            ["pre-commit", "commit-msg"]
+                .into_iter()
+                .find(|name| {
+                    process::run(
+                        Some(repo),
+                        &["rev-parse", "--git-path", &format!("hooks/{name}")],
+                    )
+                    .ok()
+                    .filter(|out| out.success)
+                    .is_some_and(|out| repo.join(out.stdout.trim()).is_file())
+                })
+                .map(str::to_string)
+        });
+    match named {
+        Some(hook) => GitError::HookFailed {
+            hook,
+            output: stderr.to_string(),
+        },
+        None => GitError::GitFailed {
+            stderr: stderr.to_string(),
+        },
+    }
 }
 
 /// 校验但不提交，给表单实时提示用。
@@ -308,5 +375,53 @@ mod tests {
             raw,
             "feat: 支持中文正文\n\n第一段：说明动机。\n\n第二段：列出影响面。\n\nRefs: TIDY-1"
         );
+    }
+
+    #[test]
+    fn amend_replaces_head_message_without_staged_changes() {
+        let dir = repo_with_staged_change();
+        let first =
+            create(dir.path(), &Spec::default(), &draft("feat: 原始标题")).expect("首次提交");
+        let count = git(dir.path(), &["rev-list", "--count", "HEAD"]);
+        assert_eq!(count, "1");
+
+        let amended = amend(dir.path(), &Spec::default(), &draft("fix: 修订后的标题"))
+            .expect("无暂存改动也应能 amend");
+        assert_eq!(amended.subject, "fix: 修订后的标题");
+        assert_ne!(amended.id, first.id, "amend 应该生成新的提交号");
+        assert_eq!(git(dir.path(), &["rev-list", "--count", "HEAD"]), "1");
+    }
+
+    #[test]
+    fn amend_in_an_empty_repo_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        git(dir.path(), &["init", "-q", "-b", "main", "."]);
+        let err = amend(dir.path(), &Spec::default(), &draft("feat: 还没提交过")).unwrap_err();
+        assert!(format!("{err:?}").contains("没有上一次提交可以修订"));
+    }
+
+    #[test]
+    fn hook_failure_carries_the_hook_name_and_full_output() {
+        let dir = repo_with_staged_change();
+        let hooks = dir.path().join(".git").join("hooks");
+        std::fs::create_dir_all(&hooks).expect("hooks dir");
+        let script = "#!/bin/sh\necho 'LINT FAILED: 主题格式不对'\nexit 1\n";
+        let hook = hooks.join("pre-commit");
+        std::fs::write(&hook, script).expect("write hook");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+
+        let err = create(dir.path(), &Spec::default(), &draft("feat: 被钩子拦下")).unwrap_err();
+        let GitError::HookFailed { hook: name, output } = err else {
+            panic!("要报 hook 失败，实际：{err:?}");
+        };
+        assert_eq!(name, "pre-commit");
+        assert!(output.contains("LINT FAILED: 主题格式不对"), "{output}");
+        let head = process::run(Some(dir.path()), &["rev-parse", "--verify", "-q", "HEAD"])
+            .expect("spawn git");
+        assert!(!head.success, "钩子拒绝后不该产生提交");
     }
 }

@@ -208,6 +208,49 @@ pub fn stage_hunks(
     path: &str,
     selections: &[HunkSelection],
 ) -> Result<Vec<WorkingFile>, GitError> {
+    let patch = build_patch(repo, path, selections)?;
+    apply_patch(repo, &patch, &["--cached"])
+}
+
+pub fn discard_hunks(
+    repo: &Path,
+    path: &str,
+    selections: &[HunkSelection],
+) -> Result<Vec<WorkingFile>, GitError> {
+    let patch = build_patch(repo, path, selections)?;
+    apply_patch(repo, &patch, &["--reverse"])
+}
+
+pub fn discard_paths(repo: &Path, paths: &[String]) -> Result<Vec<WorkingFile>, GitError> {
+    if paths.is_empty() {
+        return list(repo);
+    }
+    let files = list(repo)?;
+    let mut tracked = Vec::new();
+    let mut untracked = Vec::new();
+    for path in paths {
+        let entry = files
+            .iter()
+            .find(|file| file.path == *path || file.from_path.as_deref() == Some(path.as_str()))
+            .ok_or_else(|| GitError::GitFailed {
+                stderr: format!("这个文件已经不在待提交列表里了：{path}"),
+            })?;
+        if entry.index_status == "?" {
+            untracked.push(entry.path.clone());
+        } else {
+            tracked.push(entry.path.clone());
+        }
+    }
+    if !tracked.is_empty() {
+        run_paths(repo, &["restore", "--worktree", "--"], &tracked)?;
+    }
+    if !untracked.is_empty() {
+        run_paths(repo, &["clean", "-f", "--"], &untracked)?;
+    }
+    list(repo)
+}
+
+fn build_patch(repo: &Path, path: &str, selections: &[HunkSelection]) -> Result<String, GitError> {
     if selections.is_empty() {
         return Err(GitError::PatchApplyFailed {
             detail: "没有选中任何改动".into(),
@@ -220,7 +263,7 @@ pub fn stage_hunks(
     .expect_success()?;
     if diff.trim().is_empty() {
         return Err(GitError::PatchApplyFailed {
-            detail: format!("{path} 当前没有未暂存的改动可分段暂存"),
+            detail: format!("{path} 当前没有未暂存的改动"),
         });
     }
     let hunks = split_hunks(&diff);
@@ -238,7 +281,7 @@ pub fn stage_hunks(
         };
         patch.push_str(&select_from_hunk(raw, &selection.lines)?);
     }
-    apply_patch(repo, &patch)
+    Ok(patch)
 }
 
 /// 从一段 hunk 原文里取出选中的行，并把 hunk 头的两个计数重算一遍。
@@ -288,7 +331,7 @@ fn select_from_hunk(raw: &str, lines: &[usize]) -> Result<String, GitError> {
 
     if body.is_empty() {
         return Err(GitError::PatchApplyFailed {
-            detail: "选中的行里没有可暂存的内容".into(),
+            detail: "选中的行里没有可用改动".into(),
         });
     }
     Ok(format!(
@@ -365,12 +408,12 @@ fn split_hunks(diff: &str) -> Vec<String> {
 }
 
 /// 先 `--check` 再 apply。预验不过就是整块不落，索引一动不动（§7.8 的失败回落）。
-fn apply_patch(repo: &Path, patch: &str) -> Result<Vec<WorkingFile>, GitError> {
+fn apply_patch(repo: &Path, patch: &str, extra: &[&str]) -> Result<Vec<WorkingFile>, GitError> {
     let file = write_patch(repo, patch)?;
-    let checked = process::run(
-        Some(repo),
-        &["apply", "--cached", "--check", "--recount", &file],
-    );
+    let mut check_args = vec!["apply"];
+    check_args.extend_from_slice(extra);
+    check_args.extend(["--check", "--recount", &file]);
+    let checked = process::run(Some(repo), &check_args);
     match checked {
         Ok(out) if out.success => {}
         Ok(out) => {
@@ -385,7 +428,10 @@ fn apply_patch(repo: &Path, patch: &str) -> Result<Vec<WorkingFile>, GitError> {
         }
     }
 
-    let applied = process::run(Some(repo), &["apply", "--cached", "--recount", &file]);
+    let mut apply_args = vec!["apply"];
+    apply_args.extend_from_slice(extra);
+    apply_args.extend(["--recount", &file]);
+    let applied = process::run(Some(repo), &apply_args);
     let _ = std::fs::remove_file(&file);
     applied?.expect_success()?;
     list(repo)
@@ -957,5 +1003,133 @@ mod tests {
             "`-F` 该被当成文件名暂存，实际：{:?}",
             paths_of(&files)
         );
+    }
+
+    #[test]
+    fn discard_paths_restores_worktree_and_keeps_staged_changes() {
+        let repo = init_repo();
+        let dir = repo.path();
+        fs::write(dir.join("a.txt"), "one\n").expect("write");
+        fs::write(dir.join("b.txt"), "base\n").expect("write");
+        stage_and_commit(dir, "chore: 铺底");
+
+        fs::write(dir.join("a.txt"), "staged\n").expect("write");
+        stage(dir, &["a.txt".into()]).expect("stage");
+        fs::write(dir.join("a.txt"), "worktree\n").expect("write");
+        fs::write(dir.join("b.txt"), "dirty\n").expect("write");
+        fs::write(dir.join("new.txt"), "untracked\n").expect("write");
+
+        let files = discard_paths(dir, &["a.txt".into(), "b.txt".into(), "new.txt".into()])
+            .expect("discard");
+        assert_eq!(
+            fs::read_to_string(dir.join("a.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "staged\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("b.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "base\n"
+        );
+        assert!(!dir.join("new.txt").exists(), "未跟踪文件该被删掉");
+        assert_eq!(paths_of(&files), vec!["a.txt".to_string()]);
+        assert_eq!(find(&files, "a.txt").worktree_status, " ");
+    }
+
+    #[test]
+    fn discard_hunks_reverts_only_selected_hunk() {
+        let repo = init_repo();
+        let dir = repo.path();
+        let mut base = String::new();
+        for i in 1..=21 {
+            base.push_str(&format!("原始第{i}行\n"));
+        }
+        fs::write(dir.join("a.txt"), &base).expect("write");
+        stage_and_commit(dir, "chore: 铺底");
+
+        let mut changed = base.clone();
+        changed = changed.replace("原始第2行", "改过的第2行");
+        changed = changed.replace("原始第11行", "改过的第11行");
+        changed = changed.replace("原始第20行", "改过的第20行");
+        fs::write(dir.join("a.txt"), &changed).expect("write");
+
+        let after = discard_hunks(
+            dir,
+            "a.txt",
+            &[HunkSelection {
+                hunk: 1,
+                lines: Vec::new(),
+            }],
+        )
+        .expect("discard hunk 1");
+        assert_eq!(paths_of(&after), vec!["a.txt".to_string()], "另外两段还在");
+
+        let rest = process::run(Some(dir), &["diff", "--unified=0"]).expect("worktree");
+        assert!(!rest.stdout.contains("改过的第11行"), "选中的段该被还原");
+
+        let content = fs::read_to_string(dir.join("a.txt")).unwrap();
+        assert!(content.contains("改过的第2行"));
+        assert!(
+            content.contains("原始第11行"),
+            "选中的段该被还原：{content}"
+        );
+        assert!(content.contains("改过的第20行"));
+        assert!(
+            process::run(Some(dir), &["diff", "--cached"])
+                .expect("cached")
+                .stdout
+                .trim()
+                .is_empty(),
+            "分段丢弃不该碰索引"
+        );
+    }
+
+    #[test]
+    fn discard_hunks_supports_line_selection() {
+        let repo = init_repo();
+        let dir = repo.path();
+        fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").expect("write");
+        stage_and_commit(dir, "chore: 铺底");
+        fs::write(dir.join("a.txt"), "ONE\ntwo\nTHREE\n").expect("write");
+
+        let after = discard_hunks(
+            dir,
+            "a.txt",
+            &[HunkSelection {
+                hunk: 0,
+                lines: vec![0, 1],
+            }],
+        )
+        .expect("discard selected lines");
+        assert_eq!(
+            fs::read_to_string(dir.join("a.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "one\ntwo\nTHREE\n"
+        );
+        assert_eq!(
+            paths_of(&after),
+            vec!["a.txt".to_string()],
+            "另一处改动还在"
+        );
+        let rest = process::run(Some(dir), &["diff", "--unified=0"]).expect("worktree");
+        assert!(
+            !rest.stdout.contains("ONE"),
+            "选中的那处该被还原：{}",
+            rest.stdout
+        );
+        assert!(rest.stdout.contains("THREE"), "没选的那处该留下");
+    }
+
+    #[test]
+    fn discard_paths_handles_option_like_untracked_filename() {
+        let repo = init_repo();
+        fs::write(repo.path().join("-F"), "sneaky\n").expect("write");
+
+        let files = discard_paths(repo.path(), &["-F".into()]).expect("discard");
+        assert!(!repo.path().join("-F").exists());
+        assert!(files.is_empty());
     }
 }

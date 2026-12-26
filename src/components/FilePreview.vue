@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
-import { NAlert, NButton, NSpin, NSwitch, NTag, useMessage } from "naive-ui";
+import { NAlert, NButton, NPopconfirm, NSpin, NSwitch, NTag, useMessage } from "naive-ui";
 import DiffView from "@/components/DiffView.vue";
+import { filesDiscard } from "@/api/write";
 import { formatBytes } from "@/format";
+import { useDetailStore } from "@/stores/detail";
 import { usePreviewStore } from "@/stores/preview";
 import { wrapError } from "@/api/client";
 import { runMergetool } from "@/api/tools";
@@ -33,12 +35,31 @@ const emit = defineEmits<{ togglePartial: []; close: [] }>();
 
 const preview = usePreviewStore();
 const repos = useReposStore();
+const detail = useDetailStore();
 const writes = useWriteStore();
 const message = useMessage();
 const { editorConfigured, open: openInEditor } = useExternalEditor();
 
 /** mergetool 会等到合并工具关闭才返回，期间按钮转圈并挡住重复点击 */
 const merging = ref(false);
+const discarding = ref(false);
+
+async function discardCurrent() {
+  const id = repos.currentId;
+  const path = preview.path;
+  if (id === null || path === null || discarding.value) return;
+  discarding.value = true;
+  try {
+    const res = await filesDiscard(id, [path]);
+    repos.workingFiles = res.files;
+    detail.close();
+    message.success("已丢弃工作区改动，已暂存的内容保留");
+  } catch (err) {
+    message.error(wrapError(err).message);
+  } finally {
+    discarding.value = false;
+  }
+}
 
 function openInCurrentEditor() {
   if (preview.path === null) return;
@@ -152,6 +173,23 @@ const contentView = computed(() => {
           <n-button v-if="canPartial" size="small" quaternary @click="emit('togglePartial')">
             {{ partialOpen ? "收起分段" : "分段暂存" }}
           </n-button>
+          <n-popconfirm
+            v-if="!conflict && preview.side === 'worktree' && writes.canWrite"
+            positive-text="丢弃"
+            negative-text="算了"
+            :positive-button-props="{ loading: discarding }"
+            @positive-click="discardCurrent"
+          >
+            <template #trigger>
+              <n-button size="small" quaternary :disabled="writes.busy || discarding" title="丢弃这个文件的工作区改动（保留已暂存内容）">
+                丢弃改动
+              </n-button>
+            </template>
+            <div class="pop-text">
+              丢弃 <b>{{ preview.path }}</b> 的工作区改动？
+              <div class="pop-hint">已暂存的内容会保留，丢弃的改动无法撤销。</div>
+            </div>
+          </n-popconfirm>
           <!-- 忽略空白改的是 git 的比较方式，对"整份正文"没有意义，所以那一档不摆它 -->
           <label v-if="preview.kind === 'diff'" class="ws">
             <n-switch
@@ -423,5 +461,16 @@ const contentView = computed(() => {
   color: var(--text-1);
   word-break: break-all;
   user-select: text;
+}
+
+.pop-text {
+  font-size: 12px;
+  color: var(--text-1);
+}
+
+.pop-hint {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text-2);
 }
 </style>

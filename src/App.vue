@@ -65,6 +65,7 @@ import SearchIcon from "@vicons/tabler/es/Search";
 import ReflogIcon from "@vicons/tabler/es/ArrowBackUp";
 import SubmoduleIcon from "@vicons/tabler/es/Package";
 import WorktreeIcon from "@vicons/tabler/es/Folders";
+import CompareIcon from "@vicons/tabler/es/GitCompare";
 import TerminalIcon from "@vicons/tabler/es/Terminal";
 import DotsIcon from "@vicons/tabler/es/Dots";
 const route = useRoute();
@@ -200,6 +201,7 @@ const activeTab = computed(() => {
   if (route.name === "reflog") return "reflog";
   if (route.name === "submodules") return "submodules";
   if (route.name === "worktrees") return "worktrees";
+  if (route.name === "compare") return "compare";
   return "history";
 });
 const commitTabEnabled = computed(() => repos.canCommit);
@@ -233,6 +235,7 @@ const NAV_MORE: NavItem[] = [
   { name: "reflog", label: "撤销", icon: ReflogIcon },
   { name: "submodules", label: "子模块", icon: SubmoduleIcon },
   { name: "worktrees", label: "工作树", icon: WorktreeIcon },
+  { name: "compare", label: "对比", icon: CompareIcon },
 ];
 
 const moreOptions = computed<DropdownOption[]>(() =>
