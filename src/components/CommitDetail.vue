@@ -10,7 +10,7 @@ import {
   NTag,
 } from "naive-ui";
 import DiffView from "@/components/DiffView.vue";
-import { formatDelta } from "@/format";
+import { formatBytes, formatDelta } from "@/format";
 import type { Change, ChangeStatus } from "@/api/detail";
 import type { Commit } from "@/api/commit";
 import { useDetailStore } from "@/stores/detail";
@@ -25,6 +25,7 @@ const props = defineProps<{
 }>();
 
 const store = useDetailStore();
+const emit = defineEmits<{ verify: [sha: string] }>();
 
 const STATUS_LETTER: Record<ChangeStatus, string> = {
   add: "A",
@@ -75,6 +76,9 @@ function countsOf(change: Change): string {
   }
   if (change.modeOnly) {
     return `仅权限 ${(change.oldMode ?? "?").slice(-3)} → ${(change.newMode ?? "?").slice(-3)}`;
+  }
+  if (change.lfs) {
+    return `LFS · ${formatBytes(change.lfs.size)}`;
   }
   if (change.binary) {
     const sizes = formatDelta(change.oldSize, change.newSize);
@@ -253,6 +257,12 @@ function copyMessage() {
       <div class="meta muted">
         {{ commit.authorName }} &lt;{{ commit.authorEmail }}&gt; ·
         {{ dayjs(commit.time * 1000).format("YYYY-MM-DD HH:mm") }}
+        <template v-if="commit.signature">
+          · <span class="sign-label">{{ commit.signature.label }}</span>
+          <span v-if="commit.signature.signer">（{{ commit.signature.signer }}）</span>
+          <n-button quaternary size="tiny" @click="emit('verify', commit.id)">验签</n-button>
+        </template>
+        <span v-else>· 未签名</span>
       </div>
       <pre v-if="commit.body" class="body">{{ commit.body }}</pre>
 
@@ -390,6 +400,14 @@ function copyMessage() {
 
 .meta {
   font-size: 12px;
+}
+
+.sign-label {
+  color: var(--text-2);
+}
+
+.meta :deep(.n-button) {
+  vertical-align: middle;
 }
 
 /* 复制按钮平时压得很淡：一天也用不上一次，不该跟提交信息抢视线 */

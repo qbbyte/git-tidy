@@ -1,6 +1,12 @@
 import { call } from "@/api/client";
 import type { RefBadge } from "@/api/refs";
 
+export interface SignBadge {
+  status: string;
+  label: string;
+  signer: string | null;
+}
+
 /** 与 Rust 侧 git/log.rs 的 Commit 一一对应。 */
 export interface Commit {
   id: string;
@@ -27,6 +33,8 @@ export interface Commit {
   breaking: boolean;
   /** 父提交号。Rust 侧在父集合为空时省掉这个字段 */
   parents?: string[];
+  /** 签名状态。未签名时 Rust 侧省略这个字段 */
+  signature?: SignBadge;
 }
 
 export interface CommitPage {

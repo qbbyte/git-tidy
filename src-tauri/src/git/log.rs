@@ -4,7 +4,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::refs::{self, Badge};
-use super::{message, process};
+use super::{message, process, sign};
 use crate::config::check;
 use crate::config::spec::Spec;
 use crate::error::GitError;
@@ -19,7 +19,9 @@ use crate::error::GitError;
 /// `%D`（引用装饰）在这里取，不在父子遍历（git/graph.rs）那边取：图那一层的分配结果
 /// 是按 HEAD 的 sha 缓存的，而"打个标签""把分支挪一挪"都不动 HEAD 的 sha，放过去就会
 /// 一直端着过期的徽标。列表每页本来就要起一次 log 进程，顺带就拿到了。
-const FIELDS: &[&str] = &["%H", "%an", "%ae", "%at", "%P", "%D", "%s", "%b"];
+const FIELDS: &[&str] = &[
+    "%H", "%an", "%ae", "%at", "%P", "%D", "%G?", "%GS", "%s", "%b",
+];
 const FIELD_HEX: &str = "%x1f";
 const FIELD_SEP: char = '\u{1f}';
 const RECORD_SEP: char = '\0';
@@ -51,6 +53,8 @@ pub struct Commit {
     /// Conventional Commits 的语法拆解结果，列表按 type 染色就靠它
     #[serde(flatten)]
     pub summary: message::Summary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<sign::Badge>,
 }
 
 #[derive(Serialize)]
@@ -508,8 +512,10 @@ fn parse_commit(record: &str) -> Result<Commit, GitError> {
         return Err(failure());
     };
 
-    let subject = parts[6].to_string();
-    let body = parts[7].trim_end_matches(['\n', '\r']).to_string();
+    let sign_status = parts[6].chars().next().unwrap_or('N');
+    let signer = (!parts[7].trim().is_empty()).then(|| parts[7].trim().to_string());
+    let subject = parts[8].to_string();
+    let body = parts[9].trim_end_matches(['\n', '\r']).to_string();
     let summary = message::summarize(&subject, &body);
     let revert = message::is_revert(&subject, summary.commit_type.as_deref());
     let (head, badges) = parse_decoration(parts[5]);
@@ -528,6 +534,7 @@ fn parse_commit(record: &str) -> Result<Commit, GitError> {
         subject,
         body,
         summary,
+        signature: sign::badge(sign_status, signer),
     })
 }
 
@@ -795,7 +802,7 @@ mod tests {
     /// 按 FIELDS 的顺序拼一条记录，只给 %D 和 %b 传内容，其余字段固定
     fn record_for(decoration: &str, body: &str) -> String {
         format!(
-            "d17a5a3aa7ad14e4b6ddc4bb2b7cd2a25a0e0aa5{FIELD_SEP}张三{FIELD_SEP}z@e.com{FIELD_SEP}1700000000{FIELD_SEP}{FIELD_SEP}{decoration}{FIELD_SEP}fix: 标题{FIELD_SEP}{body}"
+            "d17a5a3aa7ad14e4b6ddc4bb2b7cd2a25a0e0aa5{FIELD_SEP}张三{FIELD_SEP}z@e.com{FIELD_SEP}1700000000{FIELD_SEP}{FIELD_SEP}{decoration}{FIELD_SEP}N{FIELD_SEP}{FIELD_SEP}fix: 标题{FIELD_SEP}{body}"
         )
     }
 
