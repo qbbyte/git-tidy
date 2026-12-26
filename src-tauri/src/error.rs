@@ -19,6 +19,8 @@ pub enum GitError {
     InvalidArgument { detail: String },
     /// git 以非零退出，且该退出码在本上下文里没有更具体的含义
     GitFailed { stderr: String },
+    /// 单次 git 命令超过看门狗上限，进程已被终止
+    Timeout { seconds: u64 },
     /// 提交信息不符合本仓库规范。需求 7.5 要求拦截在 Rust 侧兜底，
     /// 所以这条是"绕过界面直接调命令"时收到的错误，负载就是界面要逐条列出的原因。
     NotConformant {
@@ -97,6 +99,7 @@ impl GitError {
             Self::BadRepoUrl => "bad_repo_url",
             Self::InvalidArgument { .. } => "invalid_argument",
             Self::GitFailed { .. } => "git_failed",
+            Self::Timeout { .. } => "command_timeout",
             Self::NotConformant { .. } => "message_not_conformant",
             Self::GroupNotConformant { .. } => "group_message_not_conformant",
             Self::BadSplit { .. } => "bad_split",
@@ -137,6 +140,9 @@ impl GitError {
                     first_line.to_string()
                 }
             }
+            Self::Timeout { seconds } => format!(
+                "Git 命令执行超时（{seconds} 秒），已终止。请重试；若反复出现请打开 Git 命令日志排查"
+            ),
             Self::ParseFailure { .. } => {
                 "读取 Git 输出时格式不符预期，请重试；若持续出现请展开原始输出反馈".into()
             }

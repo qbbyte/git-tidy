@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, State};
 
+use crate::commands::commit::MetaCache;
 use crate::commands::detail::check_sha;
 use crate::error::GitError;
 use crate::git::branch::{self, Deletable};
@@ -443,6 +444,7 @@ pub async fn remote_fetch(
 pub async fn remote_pull(
     app: AppHandle,
     state: State<'_, Arc<Db>>,
+    meta: State<'_, Arc<MetaCache>>,
     id: i64,
     remote: Option<String>,
     strategy: PullStrategy,
@@ -450,7 +452,7 @@ pub async fn remote_pull(
 ) -> Result<Outcome, GitError> {
     let db = state.inner().clone();
     let path = worktree(&db, id).await?;
-    write(
+    let outcome = write(
         db,
         id,
         path,
@@ -463,7 +465,9 @@ pub async fn remote_pull(
             .map(|_| ())
         },
     )
-    .await
+    .await?;
+    meta.inner().invalidate(id);
+    Ok(outcome)
 }
 
 /// 推送。属于远程写，所以经 `write_guard`（留下还原点与审计行）。
@@ -471,9 +475,11 @@ pub async fn remote_pull(
 /// 本地 HEAD 不动，所以回滚对它没有意义（guard 第 5 步会因 HEAD 未变而跳过），
 /// 但审计仍然必要：万一推错了分支，“我推了什么”必须查得到。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn remote_push(
     app: AppHandle,
     state: State<'_, Arc<Db>>,
+    meta: State<'_, Arc<MetaCache>>,
     id: i64,
     remote: String,
     branch: String,
@@ -507,6 +513,7 @@ pub async fn remote_push(
     })
     .await
     .map_err(GitError::internal)??;
+    meta.inner().invalidate(id);
     Ok(report)
 }
 

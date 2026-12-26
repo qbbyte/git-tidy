@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use tauri::State;
 
+use super::commit::MetaCache;
 use super::graph::Cache;
 use crate::error::GitError;
 use crate::git::repo::{self, RepoInfo};
@@ -82,11 +83,12 @@ pub async fn repo_rename(
 pub async fn repo_remove(
     state: State<'_, Arc<Db>>,
     graph: State<'_, Arc<Cache>>,
+    meta: State<'_, Arc<MetaCache>>,
     id: i64,
 ) -> Result<(), GitError> {
     query(state.inner().clone(), move |conn| repos::remove(conn, id)).await?;
-    // 注册记录没了，这份泳道分配结果就再没人会用；留着只是白占几 MB
     graph.inner().invalidate(id);
+    meta.inner().invalidate(id);
     Ok(())
 }
 

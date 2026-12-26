@@ -1,8 +1,10 @@
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crate::error::GitError;
 use crate::git::call_log;
@@ -10,6 +12,8 @@ use crate::git::call_log;
 /// CREATE_NO_WINDOW：Tauri 是 GUI 子系统程序，不加这个标志每次调用 git 都会闪一个控制台窗口。
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct GitOutput {
     pub stdout: String,
@@ -57,8 +61,76 @@ pub fn run(repo: Option<&Path>, args: &[&str]) -> Result<GitOutput, GitError> {
 }
 
 /// 真正起进程。抽出来是为了让上面几个入口的"失败"都走同一条记录路径。
-fn exec(mut cmd: Command) -> Result<Output, GitError> {
-    cmd.output().map_err(GitError::from)
+fn exec(cmd: Command) -> Result<Output, GitError> {
+    exec_with_timeout(cmd, COMMAND_TIMEOUT)
+}
+
+fn exec_with_timeout(cmd: Command, timeout: Duration) -> Result<Output, GitError> {
+    let (child, out, err) = spawn_captured(cmd, None)?;
+    wait_captured(child, out, err, timeout)
+}
+
+type Captured = (
+    Child,
+    JoinHandle<io::Result<Vec<u8>>>,
+    JoinHandle<io::Result<Vec<u8>>>,
+);
+
+fn spawn_captured(mut cmd: Command, stdin: Option<&[u8]>) -> Result<Captured, GitError> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take().expect("stdout 已被声明为 piped");
+    let stderr = child.stderr.take().expect("stderr 已被声明为 piped");
+    let out = thread::spawn(move || read_all(stdout));
+    let err = thread::spawn(move || read_all(stderr));
+    if let Some(input) = stdin {
+        let mut handle = child.stdin.take().expect("stdin 已被声明为 piped");
+        handle.write_all(input)?;
+    }
+    Ok((child, out, err))
+}
+
+fn wait_captured(
+    mut child: Child,
+    out: JoinHandle<io::Result<Vec<u8>>>,
+    err: JoinHandle<io::Result<Vec<u8>>>,
+    timeout: Duration,
+) -> Result<Output, GitError> {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Ok(Output {
+                    status,
+                    stdout: out.join().unwrap_or(Ok(Vec::new()))?,
+                    stderr: err.join().unwrap_or(Ok(Vec::new()))?,
+                });
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(GitError::Timeout {
+                        seconds: timeout.as_secs().max(1),
+                    });
+                }
+                thread::sleep(Duration::from_millis(20).min(timeout - start.elapsed()));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(GitError::from(e));
+            }
+        }
+    }
+}
+
+fn read_all(mut reader: impl Read + Send + 'static) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    reader.read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 /// 需要给单次调用加环境变量时用这个（比如 `GIT_NO_LAZY_FETCH=1` 做离线完整性校验）。
@@ -205,17 +277,9 @@ fn bytes_inner(
     args: &[&str],
     stdin: &[u8],
 ) -> Result<(ByteOutput, Option<i32>), GitError> {
-    let mut cmd = build(repo, args, &[])?;
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
-    let mut child = cmd.spawn()?;
-    {
-        let mut handle = child
-            .stdin
-            .take()
-            .expect("stdin 已被声明为 piped，take 一定有值");
-        handle.write_all(stdin)?;
-    }
-    let output = child.wait_with_output()?;
+    let cmd = build(repo, args, &[])?;
+    let (child, out, err) = spawn_captured(cmd, Some(stdin))?;
+    let output = wait_captured(child, out, err, COMMAND_TIMEOUT)?;
     Ok((
         ByteOutput {
             stdout: output.stdout,
@@ -401,5 +465,12 @@ mod tests {
 
         assert!(out.success, "commit 失败：{}", out.stderr);
         assert!(out.stdout.is_empty(), "-q 下 stdout 应为空：{}", out.stdout);
+    }
+
+    #[test]
+    fn hanging_command_is_terminated_after_timeout() {
+        let cmd = build(None, &["--version"], &[]).expect("build");
+        let err = exec_with_timeout(cmd, Duration::ZERO).expect_err("应超时");
+        assert!(matches!(err, GitError::Timeout { .. }), "实际：{err:?}");
     }
 }
