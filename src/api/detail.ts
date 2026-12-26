@@ -1,4 +1,5 @@
 import { call } from "@/api/client";
+import type { LfsInfo } from "@/api/lfs";
 
 /** 与 Rust 侧 git/detail.rs 的 ChangeStatus 一一对应（serde 是 lowercase，不是 snake） */
 export type ChangeStatus = "add" | "modify" | "delete" | "rename" | "copy" | "typechange";
@@ -26,6 +27,7 @@ export interface Change {
   binary: boolean;
   oldSize: number | null;
   newSize: number | null;
+  lfs?: LfsInfo;
 }
 
 /** 与 Rust 侧 git/detail.rs 的 Detail 对应 */
@@ -45,7 +47,7 @@ export interface Detail {
 }
 
 /** 与 Rust 侧 git/diff.rs 的 Render 对应。降级路径全在这里枚举，前端不再自己判长度 */
-export type Render = "text" | "empty" | "binary" | "image" | "toolarge";
+export type Render = "text" | "empty" | "binary" | "image" | "toolarge" | "lfs";
 
 export type LineKind = "context" | "add" | "delete" | "meta";
 
@@ -93,6 +95,7 @@ export interface Diff {
   oldSize: number | null;
   newSize: number | null;
   images: Images | null;
+  lfs?: { old: LfsInfo | null; new: LfsInfo | null } | null;
 }
 
 /** 一条提交的改动清单 + 行数差。路径由 Rust 侧从注册表按 id 解析（§7.1） */

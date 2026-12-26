@@ -65,6 +65,12 @@ pub fn run() {
             commands::file::file_tree,
             commands::file::file_content,
             commands::file::worktree_file_content,
+            // P1：Git LFS（识别指针、显示真实大小、手动拉取缺失对象）
+            commands::lfs::lfs_status,
+            commands::lfs::lfs_pull,
+            commands::sign::sign_status,
+            commands::sign::sign_verify,
+            commands::sign::sign_configure,
             commands::graph::commit_graph,
             commands::refs::refs_scan,
             commands::grep::grep_search,
@@ -72,6 +78,14 @@ pub fn run() {
             commands::reflog::reflog_reset,
             commands::submodule::submodule_list,
             commands::submodule::submodule_run,
+            // P1：工作树管理（列表 / 新建 / 移除 / 清理失效登记）
+            commands::worktree::worktree_list,
+            commands::worktree::worktree_add,
+            commands::worktree::worktree_remove,
+            commands::worktree::worktree_prune,
+            // P1：外部编辑器与合并工具（设置 → 外部工具）
+            commands::tools::editor_open_file,
+            commands::tools::mergetool_run,
             commands::spec::spec_for,
             commands::spec::message_check,
             commands::spec::commit_scopes,

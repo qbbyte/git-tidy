@@ -1,5 +1,6 @@
 import { call } from "@/api/client";
 import type { CommitPage } from "@/api/commit";
+import type { LfsInfo } from "@/api/lfs";
 
 /** 与 Rust 侧 git/tree.rs 的 EntryKind 一一对应（serde 小写）。 */
 export type EntryKind = "blob" | "commit";
@@ -11,18 +12,23 @@ export interface TreeEntry {
   mode: string;
   kind: EntryKind;
   oid: string;
-  /** blob 字节数。子模块指针没有（Rust 侧省略这个字段） */
+  /** blob 字节数；LFS 文件给的是指针里记录的真实内容大小。子模块指针没有（Rust 侧省略这个字段） */
   size?: number;
+  /** 这是一份 Git LFS 指针：`size` 已换成真实内容大小，界面据此标出 LFS 与对象是否已下载 */
+  lfs?: LfsInfo;
 }
 
 /** 某个修订里一个文件的正文，对应 Rust 侧 git/tree.rs 的 Content。 */
 export interface FileContent {
   path: string;
-  /** 二进制或超阈值时 Rust 侧不给这个字段 */
+  /** 二进制、超阈值、LFS 指针时 Rust 侧不给这个字段 */
   text?: string;
+  /** 内容大小；LFS 指针文件给的是指针里记录的真实内容大小 */
   size: number;
   binary: boolean;
   truncated: boolean;
+  /** 内容是一份 Git LFS 指针：界面换成 LFS 提示卡，不把指针文本当正文画 */
+  lfs?: LfsInfo;
 }
 
 /** 一行的归属，对应 Rust 侧 git/blame.rs 的 BlameLine。 */
