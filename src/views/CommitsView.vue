@@ -62,11 +62,6 @@ const selectedCommit = computed(() => {
 const typeOptions = ref<string[]>([]);
 const FALLBACK_TYPES = ["feat", "fix", "docs", "refactor", "style", "test", "perf", "build", "ci", "chore", "revert"];
 const hasRows = computed(() => commitStore.commits.length > 0);
-const LOAD_AHEAD_PX = 600;
-
-function loadMore(force = false) {
-  if (repoId.value !== null) commitStore.loadMore(repoId.value, force);
-}
 
 /** 唯一的滚动容器：分支图与提交列表共享，不需要手动同步滚动 */
 const scrollEl = ref<HTMLElement | null>(null);
@@ -272,8 +267,6 @@ function onScroll() {
   const el = scrollEl.value;
   if (!el) return;
   scheduleScroll();
-  if (el.scrollHeight - el.scrollTop - el.clientHeight > LOAD_AHEAD_PX) return;
-  loadMore();
 }
 
 function pick(sha: string) {
@@ -870,13 +863,13 @@ onBeforeUnmount(() => {
         <span class="muted">共 {{ commitStore.total }} 条</span>
         <span v-if="commitStore.commits.length" class="muted">已读出 {{ commitStore.commits.length }} 条</span>
         <span v-if="commitStore.graphLoading" class="muted">历史走向读取中…</span>
-        <span v-if="commitStore.truncated" class="scanned">只扫了历史的前一段，下面可能还有</span>
+        <span v-if="commitStore.truncated" class="scanned">只显示最近 20,000 条，请用筛选缩小范围</span>
         <template v-if="commitStore.error && hasRows">
-          <span class="muted">读取下一页失败：{{ commitStore.error.message }}</span>
-          <n-button size="small" @click="loadMore(true)">重试</n-button>
+          <span class="muted">读取历史失败：{{ commitStore.error.message }}</span>
+          <n-button size="small" @click="commitStore.open(repoId)">重试</n-button>
         </template>
         <n-spin v-else-if="commitStore.loading" size="small" />
-        <span v-else-if="hasRows && commitStore.loadedAll" class="muted">已全部加载</span>
+        <span v-else-if="hasRows && !commitStore.truncated" class="muted">已全部加载</span>
       </n-space>
 
       <n-dropdown

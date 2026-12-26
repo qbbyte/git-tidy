@@ -4,7 +4,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use tauri::State;
 
-use super::commit::MAX_PAGE_SIZE;
 use crate::config::spec::{self, Spec};
 use crate::error::GitError;
 use crate::git::graph;
@@ -82,8 +81,8 @@ pub async fn commit_graph(
 ) -> Result<graph::Page, GitError> {
     let (path, kind) = query(state.inner().clone(), move |conn| repos::locate(conn, id)).await?;
     let cache = cache.inner().clone();
-    // 前端算错了个数也不至多拷一屏之外的行进来：这个夹取两边共用同一个常数
-    let count = count.clamp(1, MAX_PAGE_SIZE);
+    // 与全量列表同一个上限：列表给多少行，图就得能一次给多少行
+    let count = count.clamp(1, log::MAX_HISTORY);
     let filter = filter.unwrap_or_default();
 
     tauri::async_runtime::spawn_blocking(move || {

@@ -251,6 +251,67 @@ pub fn list_with_meta(
     })
 }
 
+/// 历史页一次读完整可见历史的上限。超过就只给最近这批并置 truncated，
+/// 避免一条 IPC 把超大仓库整个历史塞进 WebView。
+pub const MAX_HISTORY: usize = 20_000;
+
+pub fn list_all_with_meta(
+    repo: &Path,
+    filter: &Filter,
+    spec: &Spec,
+    meta: &Meta,
+) -> Result<CommitPage, GitError> {
+    if filter.rev.is_none() && meta.head.is_none() {
+        return Ok(CommitPage {
+            commits: Vec::new(),
+            total: 0,
+            truncated: false,
+        });
+    }
+
+    let total = meta.total;
+    let revision = filter.rev.clone().unwrap_or_else(|| "HEAD".to_string());
+    let mut commits = Vec::new();
+    let mut truncated = false;
+
+    if !filter.needs_post_filter() {
+        commits = log_window(repo, filter, &revision, 0, MAX_HISTORY)?;
+        truncated = commits.len() >= MAX_HISTORY;
+    } else {
+        let mut scanned = 0usize;
+        loop {
+            let chunk = log_window(repo, filter, &revision, scanned, SCAN_CHUNK)?;
+            if chunk.is_empty() {
+                break;
+            }
+            let chunk_len = chunk.len();
+            scanned += chunk_len;
+            for commit in chunk {
+                if keeps(&commit, filter, spec) {
+                    commits.push(commit);
+                    if commits.len() >= MAX_HISTORY {
+                        break;
+                    }
+                }
+            }
+            if commits.len() >= MAX_HISTORY || scanned >= SCAN_MAX_ROWS || chunk_len < SCAN_CHUNK {
+                truncated = true;
+                break;
+            }
+        }
+    }
+
+    for commit in &mut commits {
+        commit.unpushed = meta.unpushed.contains(commit.id.as_str());
+    }
+
+    Ok(CommitPage {
+        commits,
+        total,
+        truncated,
+    })
+}
+
 fn unpushed_shas(repo: &Path, filter: &Filter) -> HashSet<String> {
     if filter.rev.is_some() {
         return HashSet::new();
@@ -719,6 +780,37 @@ mod tests {
             subject_of(dir.path(), 2, 2),
             vec!["chore: 第0条"],
             "最新提交在前，尾页应剩最旧的一条"
+        );
+    }
+
+    #[test]
+    fn list_all_matches_concatenated_pages() {
+        let dir = repo();
+        for i in 0..5 {
+            commit(dir.path(), &format!("f{i}.txt"), &format!("feat: 第{i}条"));
+        }
+        let head = super::super::graph::head_sha(dir.path()).expect("head");
+        let meta = super::meta(dir.path(), &Filter::default(), head).expect("meta");
+        let all =
+            super::list_all_with_meta(dir.path(), &Filter::default(), &Spec::default(), &meta)
+                .expect("list_all");
+        assert_eq!(all.total, 5);
+        assert!(!all.truncated);
+        let paged: Vec<String> = [0, 2, 4]
+            .into_iter()
+            .flat_map(|skip| {
+                plain(dir.path(), skip, 2)
+                    .commits
+                    .into_iter()
+                    .map(|c| c.subject)
+            })
+            .collect();
+        assert_eq!(
+            all.commits
+                .into_iter()
+                .map(|c| c.subject)
+                .collect::<Vec<_>>(),
+            paged
         );
     }
 

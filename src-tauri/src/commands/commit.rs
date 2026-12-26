@@ -13,8 +13,8 @@ use crate::store::db::{query, Db};
 use crate::store::repos::{self, RepoKind};
 use crate::write::guard::{self, Outcome};
 
-/// 一页最多这么多条。前端要更多也只给这么多，防止一次 IPC 塞进整个历史。
-/// 图那一页（commands/graph.rs）用的是同一个数：两边必须同页同宽，行才对得上。
+/// 单页上限，供提交风格采样这类"只要最近一批"的调用使用。
+/// 历史页走 `commit_list_all`，上限是 `log::MAX_HISTORY`。
 pub(crate) const MAX_PAGE_SIZE: usize = 500;
 
 #[derive(Default)]
@@ -90,6 +90,49 @@ pub async fn commit_list(
             }
         };
         log::list_with_meta(&path, skip, limit, &filter, &spec, &meta)
+    })
+    .await
+    .map_err(GitError::internal)?
+}
+
+#[tauri::command]
+pub async fn commit_list_all(
+    state: State<'_, Arc<Db>>,
+    cache: State<'_, Arc<MetaCache>>,
+    id: i64,
+    filter: Option<log::Filter>,
+    refresh_meta: Option<bool>,
+) -> Result<CommitPage, GitError> {
+    let (path, kind) = query(state.inner().clone(), move |conn| repos::locate(conn, id)).await?;
+    let filter = filter.unwrap_or_default();
+    let refresh = refresh_meta.unwrap_or(false);
+    let cache = cache.inner().clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let spec = if filter.needs_post_filter() {
+            match kind {
+                RepoKind::Worktree => spec::load(&path),
+                RepoKind::Browse => spec::load_at_head(&path),
+            }
+        } else {
+            Spec::default()
+        };
+        let head = graph::head_sha(&path)?;
+        let key = filter.key();
+        let cached = if refresh {
+            None
+        } else {
+            cache.reuse(id, head.as_deref(), &key)
+        };
+        let meta = match cached {
+            Some(meta) => meta,
+            None => {
+                let meta = Arc::new(log::meta(&path, &filter, head)?);
+                cache.remember(id, meta.clone());
+                meta
+            }
+        };
+        log::list_all_with_meta(&path, &filter, &spec, &meta)
     })
     .await
     .map_err(GitError::internal)?

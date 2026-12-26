@@ -119,6 +119,19 @@ export function listCommits(
   });
 }
 
+/** 一次读完历史页的可见历史；条数上限在 Rust 侧，超了置 truncated */
+export function listAllCommits(
+  repoId: number,
+  filter?: CommitFilter,
+  refreshMeta = false,
+) {
+  return call<CommitPage>("commit_list_all", {
+    id: repoId,
+    filter: filter ?? null,
+    refreshMeta,
+  });
+}
+
 /**
  * 读一条提交本身。从文件历史、blame 跳到一条**不在当前列表页里**的提交时用它：
  * 没有它，那种跳转只能拿到一个 sha，没有标题、作者与父。

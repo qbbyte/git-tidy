@@ -52,6 +52,7 @@ pub fn run() {
             commands::repo::files_stage,
             commands::repo::files_unstage,
             commands::commit::commit_list,
+            commands::commit::commit_list_all,
             commands::changelist::changelist_list,
             commands::changelist::changelist_create,
             commands::changelist::changelist_rename,
