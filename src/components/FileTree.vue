@@ -374,7 +374,20 @@ function isExec(entry: TreeEntry): boolean {
         <template v-else>
           <span v-if="isExec(node.entry)" class="chip exec">可执行</span>
           <span v-if="node.entry.kind === 'commit'" class="chip sub">子模块</span>
-          <span v-else class="size">{{ sizeOf(node.entry) }}</span>
+          <template v-else>
+            <span
+              v-if="node.entry.lfs"
+              class="chip lfs"
+              :title="
+                node.entry.lfs.downloaded
+                  ? 'Git LFS 文件：Git 里保存的是指针，大小按指针里的真实内容算'
+                  : 'Git LFS 文件：本地对象尚未下载，大小按指针里的真实内容算'
+              "
+            >
+              LFS
+            </span>
+            <span class="size">{{ sizeOf(node.entry) }}</span>
+          </template>
         </template>
       </div>
       <div class="pad" :style="{ height: `${padBottom}px` }" aria-hidden="true" />
@@ -548,6 +561,11 @@ function isExec(entry: TreeEntry): boolean {
 .chip.sub {
   color: var(--text-2);
   background: var(--surface-sunken);
+}
+
+.chip.lfs {
+  color: var(--accent-pressed);
+  background: var(--surface-selected);
 }
 
 /* 固定宽度右对齐：一列数字才会对齐成一条竖线，而不是随位数左右跳 */
