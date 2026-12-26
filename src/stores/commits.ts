@@ -12,7 +12,7 @@ import {
 
 /** 与需求五第 9 条一致：一次 200 条，禁止全量拉取 */
 const PAGE_SIZE = 200;
-const IPC_TIMEOUT_MS = 45_000;
+const IPC_TIMEOUT_MS = 12_000;
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -78,7 +78,10 @@ export const useCommitStore = defineStore("commits", () => {
     return graphRows.value.get(sha);
   }
 
+  let requestSeq = 0;
+
   async function fetchPage(repoId: number, skip: number, replace: boolean) {
+    const mySeq = ++requestSeq;
     loading.value = true;
     error.value = null;
     if (replace) {
@@ -90,14 +93,14 @@ export const useCommitStore = defineStore("commits", () => {
       reachedEnd.value = false;
     }
     // 两次 IPC 各拿一份快照：期间用户又改了筛选条件的话，发出去的是旧条件，
-    // 结果落地时靠下面的 generation/条件比对丢掉
+    // 结果落地时靠下面的请求序号 / 条件比对丢掉
     const shot = { ...filter.value };
     try {
       const page = await withTimeout(
         listCommits(repoId, skip, PAGE_SIZE, shot, replace),
         IPC_TIMEOUT_MS,
       );
-      if (!sameFilter(shot, filter.value)) return;
+      if (mySeq !== requestSeq || !sameFilter(shot, filter.value)) return;
       commits.value = replace ? page.commits : commits.value.concat(page.commits);
       triggerRef(commits);
       total.value = page.total;
@@ -109,15 +112,13 @@ export const useCommitStore = defineStore("commits", () => {
       // 这一步不 await：图那一层要读的比这一页多得多，让它自己到齐。
       loadGraphWindow(repoId, skip, page.commits.length, shot);
     } catch (err) {
-      if (!sameFilter(shot, filter.value)) return;
+      if (mySeq !== requestSeq || !sameFilter(shot, filter.value)) return;
       error.value =
         err instanceof GitTidyError ? err : new GitTidyError("unknown", String(err));
     } finally {
-      // loading 必须在这里关掉：filter 在请求飞行期间变过的话，sameFilter 会是 false，
-      // 原本想"让新的那次 fetchPage 负责关 loading"——但万一新请求没发起（竞态、或
-      // 只是状态联动改了 filter），loading 就会永久卡在 true，底部 spinner 一直转。
-      // fetchPage 开头会无条件重新设 loading=true，所以这里无条件关是安全的。
-      loading.value = false;
+      // 只有最新那次请求能关 loading：并发的旧请求先收尾时若把 loading 关掉，
+      // 触底监听会趁新请求还在飞时再发一页，结果互相覆盖、状态行一直转。
+      if (mySeq === requestSeq) loading.value = false;
     }
   }
 
@@ -129,8 +130,10 @@ export const useCommitStore = defineStore("commits", () => {
     return fetchPage(repoId, 0, true);
   }
 
-  function loadMore(repoId: number) {
-    if (loading.value || loadedAll.value) return Promise.resolve();
+  function loadMore(repoId: number, force = false) {
+    if (loading.value || loadedAll.value || (!force && error.value !== null)) {
+      return Promise.resolve();
+    }
     return fetchPage(repoId, commits.value.length, false);
   }
 

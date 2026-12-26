@@ -64,8 +64,8 @@ const FALLBACK_TYPES = ["feat", "fix", "docs", "refactor", "style", "test", "per
 const hasRows = computed(() => commitStore.commits.length > 0);
 const LOAD_AHEAD_PX = 600;
 
-function loadMore() {
-  if (repoId.value !== null) commitStore.loadMore(repoId.value);
+function loadMore(force = false) {
+  if (repoId.value !== null) commitStore.loadMore(repoId.value, force);
 }
 
 /** 唯一的滚动容器：分支图与提交列表共享，不需要手动同步滚动 */
@@ -873,7 +873,7 @@ onBeforeUnmount(() => {
         <span v-if="commitStore.truncated" class="scanned">只扫了历史的前一段，下面可能还有</span>
         <template v-if="commitStore.error && hasRows">
           <span class="muted">读取下一页失败：{{ commitStore.error.message }}</span>
-          <n-button size="small" @click="loadMore">重试</n-button>
+          <n-button size="small" @click="loadMore(true)">重试</n-button>
         </template>
         <n-spin v-else-if="commitStore.loading" size="small" />
         <span v-else-if="hasRows && commitStore.loadedAll" class="muted">已全部加载</span>
