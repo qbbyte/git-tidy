@@ -38,6 +38,17 @@ export interface SshConfig {
   host: string;
 }
 
+/** 外部工具配置：外部编辑器命令模板与冲突合并工具名 */
+export interface ToolsConfig {
+  /**
+   * 编辑器命令模板，支持 `{file}` `{line}` `{col}` 占位；
+   * 没写 `{file}` 时文件绝对路径会追加为最后一个参数。空串 = 未配置
+   */
+  editor: string;
+  /** `git mergetool --tool=<name>` 的工具名；空串 = 沿用 git 自己的 merge.tool */
+  mergeTool: string;
+}
+
 /**
  * AI 接入配置的类型定义只有一份，在 `lib/ai.ts`（那里还管校验与解析）。
  * apiKey 明文存在本地 preferences.json，属本地桌面应用的取舍（详见 Rust 侧注释）。
@@ -55,6 +66,7 @@ export interface Preferences {
   lastRepoId: number | null;
   ai: AiConfig;
   ssh: SshConfig;
+  tools: ToolsConfig;
 }
 
 export function prefsGet() {

@@ -36,6 +36,22 @@ pub struct Preferences {
     pub ai: AiConfig,
     /// 远程认证：走系统那套（ssh-agent / 凭据管理器），还是指定一个私钥文件。
     pub ssh: SshConfig,
+    /// 外部工具：外部编辑器命令模板与冲突合并工具名。
+    pub tools: ToolsConfig,
+}
+
+/// 外部工具配置（设置 → 外部工具）。
+///
+/// 两项都是命令模板/工具名，不是路径注册表：应用不探测、不写系统设置，
+/// 只把用户填的字符串按原样交给 git 或独立进程启动。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ToolsConfig {
+    /// 外部编辑器命令模板。支持 `{file}` `{line}` `{col}` 占位；
+    /// 没有 `{file}` 占位时把文件绝对路径追加为最后一个参数。空串 = 未配置。
+    pub editor: String,
+    /// `git mergetool --tool=<name>` 的工具名。空串 = 沿用 git 自己的 `merge.tool`。
+    pub merge_tool: String,
 }
 
 /// 远程认证方式。
@@ -217,6 +233,7 @@ impl Default for Preferences {
             last_repo_id: None,
             ai: AiConfig::default(),
             ssh: SshConfig::default(),
+            tools: ToolsConfig::default(),
         }
     }
 }
@@ -233,6 +250,8 @@ impl Preferences {
         // 主机名只去空白，不在这里补默认值：补了会让"写出去的值"和"传进来的值"不等；
         // 空串本身就表示"按 github.com 处理"，由 `host_or_default` 解释
         fixed.ssh.host = fixed.ssh.host.trim().to_string();
+        fixed.tools.editor = fixed.tools.editor.trim().to_string();
+        fixed.tools.merge_tool = fixed.tools.merge_tool.trim().to_string();
         fixed
     }
 }
@@ -509,6 +528,33 @@ mod tests {
                 variant
             );
         }
+    }
+
+    /// 外部工具配置过重启后还在，且两端空白会被去掉（落盘值与界面下一次读到的值一致）
+    #[test]
+    fn the_tools_config_survives_a_restart_and_is_trimmed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = Prefs::load(dir.path());
+        let mut next = first.get();
+        next.tools = ToolsConfig {
+            editor: "  code --goto {file}:{line}:{col}  ".into(),
+            merge_tool: " vscode ".into(),
+        };
+        let saved = first.replace(next).expect("write");
+        assert_eq!(saved.tools.editor, "code --goto {file}:{line}:{col}");
+        assert_eq!(saved.tools.merge_tool, "vscode");
+
+        let second = Prefs::load(dir.path());
+        assert_eq!(second.get().tools, saved.tools);
+    }
+
+    /// 老版本写的 preferences.json 没有 tools 字段时要按默认补齐，而不是整份读不出来
+    #[test]
+    fn a_prefs_file_without_tools_still_loads() {
+        let legacy = r#"{"pullStrategy":"rebase","autoUpdate":false}"#;
+        let parsed: Preferences = serde_json::from_str(legacy).expect("老文件要能读");
+        assert_eq!(parsed.tools, ToolsConfig::default());
+        assert_eq!(parsed.pull_strategy, PullStrategy::Rebase);
     }
 }
 

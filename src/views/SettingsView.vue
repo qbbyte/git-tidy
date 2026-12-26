@@ -20,6 +20,8 @@ import {
   type ThemeMode,
 } from "@/api/prefs";
 import { wrapError } from "@/api/client";
+import { signConfigure, signStatus, type SignStatus } from "@/api/sign";
+import { useReposStore } from "@/stores/repos";
 import { MAX_DIFF_CHARS, validateConfig } from "@/lib/ai";
 import { usePrefsStore } from "@/stores/prefs";
 import { checkForUpdate, updateEndpoint, type CheckResult } from "@/api/update";
@@ -29,11 +31,13 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { SHORTCUTS, TAB_SHORTCUTS, formatKeys } from "@/shortcuts";
 import ArrowLeft from "@vicons/tabler/es/ArrowLeft";
 import Download from "@vicons/tabler/es/Download";
+import ExternalLink from "@vicons/tabler/es/ExternalLink";
 import Folder from "@vicons/tabler/es/Folder";
 import Keyboard from "@vicons/tabler/es/Keyboard";
 import Robot from "@vicons/tabler/es/Robot";
 import Search from "@vicons/tabler/es/Search";
 import Settings from "@vicons/tabler/es/Settings";
+import ShieldCheck from "@vicons/tabler/es/ShieldCheck";
 
 /**
  * 设置页。
@@ -42,7 +46,7 @@ import Settings from "@vicons/tabler/es/Settings";
  * 弹窗的问题不是尺寸，而是它把设置当成"临时任务"——一屏只能塞下三四张卡，
  * 换组要靠左边那列假导航，搜索更没地方放。这一页替代掉的正是那个 760×560 的盒子。
  */
-type SectionKey = "general" | "update" | "shortcuts" | "ai" | "storage";
+type SectionKey = "general" | "update" | "shortcuts" | "tools" | "sign" | "ai" | "storage";
 
 interface Section {
   key: SectionKey;
@@ -76,6 +80,34 @@ const sections: Section[] = [
     keywords: ["键盘", "热键", "键位", "页签"],
   },
   {
+    key: "tools",
+    label: "外部工具",
+    icon: ExternalLink,
+    desc: "用外部编辑器打开工作区文件，冲突时用 git mergetool 解决。命令按独立参数启动，不经过 shell。",
+    keywords: [
+      "编辑器",
+      "editor",
+      "vscode",
+      "vs code",
+      "cursor",
+      "idea",
+      "sublime",
+      "外部",
+      "合并",
+      "merge",
+      "mergetool",
+      "冲突",
+      "工具",
+    ],
+  },
+  {
+    key: "sign",
+    label: "提交签名",
+    icon: ShieldCheck,
+    desc: "给当前仓库配置 GPG 或 SSH 提交签名。启用后，提交页的普通提交与拆分提交都会自动带签名。",
+    keywords: ["签名", "验签", "gpg", "ssh", "signingkey", "commit.gpgsign", "密钥", "可信"],
+  },
+  {
     key: "ai",
     label: "AI 模型",
     icon: Robot,
@@ -99,7 +131,7 @@ const byKey = Object.fromEntries(sections.map((section) => [section.key, section
 const navGroups = [
   { title: "常规", keys: ["general", "update"] as SectionKey[] },
   { title: "效率", keys: ["shortcuts"] as SectionKey[] },
-  { title: "集成", keys: ["ai"] as SectionKey[] },
+  { title: "集成", keys: ["tools", "sign", "ai"] as SectionKey[] },
   { title: "数据", keys: ["storage"] as SectionKey[] },
 ].map((group) => ({ title: group.title, items: group.keys.map((key) => byKey[key]) }));
 
@@ -232,6 +264,103 @@ function setSshSync(value: boolean) {
 function setSshHost(value: string) {
   prefsStore.patch((current) => ({ ssh: { ...current.ssh, host: value } }));
 }
+
+/**
+ * 外部工具：编辑器命令与合并工具名都先写本地草稿，失焦或选预设时才落盘，
+ * 免得输入命令时每敲一个字就整份重写一次 preferences.json。
+ */
+const toolDraft = ref({ editor: "", mergeTool: "" });
+watch(
+  () => prefs.value?.tools,
+  (value) => {
+    if (!value) return;
+    toolDraft.value = { editor: value.editor, mergeTool: value.mergeTool };
+  },
+  { immediate: true },
+);
+
+const EDITOR_PRESETS = [
+  { label: "VS Code", value: "vscode", template: "code --goto {file}:{line}:{col}" },
+  { label: "Cursor", value: "cursor", template: "cursor --goto {file}:{line}:{col}" },
+  { label: "自定义", value: "custom", template: "" },
+] as const;
+
+const editorPresetOptions = EDITOR_PRESETS.map(({ label, value }) => ({ label, value }));
+
+/** 当前命令恰好等于某个内置预设就显示那个预设，否则显示「自定义」 */
+const editorPreset = computed(() => {
+  const current = toolDraft.value.editor.trim();
+  const preset = EDITOR_PRESETS.find(
+    (item) => item.value !== "custom" && item.template === current,
+  );
+  return preset?.value ?? "custom";
+});
+
+function pickEditorPreset(value: string) {
+  const preset = EDITOR_PRESETS.find((item) => item.value === value);
+  if (!preset || preset.value === "custom") return;
+  toolDraft.value = { ...toolDraft.value, editor: preset.template };
+  saveTool("editor");
+}
+
+function saveTool(key: "editor" | "mergeTool") {
+  const value = toolDraft.value[key].trim();
+  toolDraft.value = { ...toolDraft.value, [key]: value };
+  prefsStore.patch((current) => ({
+    tools: { ...current.tools, [key]: value },
+  }));
+}
+
+const repos = useReposStore();
+const signRepoId = computed(() => repos.currentId);
+const signState = ref<SignStatus | null>(null);
+const signDraft = ref({ enabled: false, format: "openpgp", key: "" });
+const signError = ref<string | null>(null);
+const signBusy = ref(false);
+
+const SIGN_FORMAT_OPTIONS = [
+  { label: "OpenPGP（gpg）", value: "openpgp" },
+  { label: "SSH（ssh-keygen）", value: "ssh" },
+];
+
+async function loadSign() {
+  signError.value = null;
+  signState.value = null;
+  if (signRepoId.value === null) return;
+  try {
+    const st = await signStatus(signRepoId.value);
+    signState.value = st;
+    signDraft.value = { enabled: st.enabled, format: st.format, key: st.key ?? "" };
+  } catch (err) {
+    signError.value = wrapError(err).message;
+  }
+}
+
+async function saveSign() {
+  if (signRepoId.value === null) return;
+  signBusy.value = true;
+  signError.value = null;
+  try {
+    const key = signDraft.value.key.trim();
+    const keyArg = key || (signState.value?.key ? "" : null);
+    const st = await signConfigure(
+      signRepoId.value,
+      signDraft.value.enabled,
+      signDraft.value.format,
+      keyArg,
+    );
+    signState.value = st;
+    signDraft.value = { enabled: st.enabled, format: st.format, key: st.key ?? "" };
+  } catch (err) {
+    signError.value = wrapError(err).message;
+  } finally {
+    signBusy.value = false;
+  }
+}
+
+watch([activeKey, signRepoId], ([key]) => {
+  if (key === "sign") void loadSign();
+});
 
 const probeHost = ref("github.com");const probeResult = ref<SshProbe | null>(null);
 const probeError = ref<string | null>(null);
@@ -851,6 +980,152 @@ onBeforeUnmount(() => {
             </section>
           </template>
 
+          <!-- 外部工具 -->
+          <template v-else-if="activeKey === 'tools'">
+            <section class="card">
+              <div class="card-title">外部编辑器</div>
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">编辑器命令</div>
+                  <div class="row-desc">
+                    支持 <code>{file}</code>、<code>{line}</code>、<code>{col}</code> 三个占位符；
+                    命令里没写 <code>{file}</code> 时，会把文件绝对路径追加为最后一个参数。
+                    程序路径含空格时用引号包住，例如
+                    <code>"C:\Program Files\Microsoft VS Code\Code.exe" --goto {file}:{line}:{col}</code>。
+                  </div>
+                </div>
+                <div class="row-control wide tools-editor">
+                  <n-select
+                    size="small"
+                    class="preset"
+                    :value="editorPreset"
+                    :options="editorPresetOptions"
+                    :disabled="!prefs"
+                    @update:value="pickEditorPreset"
+                  />
+                  <n-input
+                    :value="toolDraft.editor"
+                    size="small"
+                    placeholder="code --goto {file}:{line}:{col}"
+                    :disabled="!prefs"
+                    @update:value="(value: string) => (toolDraft.editor = value)"
+                    @blur="saveTool('editor')"
+                  />
+                </div>
+              </div>
+              <div class="card-note">
+                填 <code>code</code> / <code>cursor</code> 即可：Windows 上它们通常是 .cmd 包装脚本，
+                应用会自动找到同目录的 <code>.exe</code>；找不到时会把包装脚本的路径指出来，让你改成真正的 .exe。
+                命令按独立参数启动，不经过 shell，路径会被安全地当作参数传过去。
+                配置后，提交页差异栏、文件页、搜索结果与冲突文件都会出现「在编辑器中打开」。
+              </div>
+            </section>
+
+            <section class="card">
+              <div class="card-title">合并工具</div>
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">mergetool 工具名</div>
+                  <div class="row-desc">
+                    冲突文件标题上的「合并工具」按
+                    <code>git mergetool --no-prompt --tool=&lt;名字&gt; -- &lt;文件&gt;</code> 启动。
+                    留空则沿用本机 git 的 <code>merge.tool</code> 配置。常见值：
+                    <code>vscode</code>、<code>meld</code>、<code>tortoisemerge</code>、<code>winmerge</code>、<code>kdiff3</code>。
+                    只填工具名，不要带空格或路径。
+                  </div>
+                </div>
+                <div class="row-control wide">
+                  <n-input
+                    :value="toolDraft.mergeTool"
+                    size="small"
+                    placeholder="留空沿用 git 的 merge.tool"
+                    :disabled="!prefs"
+                    @update:value="(value: string) => (toolDraft.mergeTool = value)"
+                    @blur="saveTool('mergeTool')"
+                  />
+                </div>
+              </div>
+              <div class="card-note">
+                合并工具是独立的图形窗口：调用会等到窗口关闭才返回，期间按钮保持加载中；关闭后应用会重新读取
+                工作区与冲突清单。git 已把解决好的文件标成已解决，仍需你自己确认暂存与提交。
+              </div>
+            </section>
+          </template>
+
+          <!-- 提交签名 -->
+          <template v-else-if="activeKey === 'sign'">
+            <section class="card">
+              <div class="card-title">当前仓库</div>
+              <div v-if="signRepoId === null" class="card-note">
+                先在左侧打开一个仓库，再配置它的提交签名。签名配置写在仓库自己的
+                <code>.git/config</code> 里，不跟着这台机器走。
+              </div>
+              <template v-else>
+                <div class="row">
+                  <div class="row-text">
+                    <div class="row-label">启用提交签名</div>
+                    <div class="row-desc">
+                      写入 <code>commit.gpgsign = true</code>。启用后，提交页的普通提交与拆分提交都会调用 git
+                      签名；密钥或代理没配好时 git 会直接拒绝提交，不会生成未签名提交。
+                    </div>
+                  </div>
+                  <div class="row-control">
+                    <n-switch
+                      :value="signDraft.enabled"
+                      @update:value="(value: boolean) => (signDraft.enabled = value)"
+                    />
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="row-text">
+                    <div class="row-label">签名格式</div>
+                    <div class="row-desc">对应 <code>gpg.format</code>。</div>
+                  </div>
+                  <div class="row-control wide">
+                    <n-select
+                      :value="signDraft.format"
+                      :options="SIGN_FORMAT_OPTIONS"
+                      size="small"
+                      @update:value="(value: string) => (signDraft.format = value)"
+                    />
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="row-text">
+                    <div class="row-label">签名密钥</div>
+                    <div class="row-desc">
+                      对应 <code>user.signingkey</code>。留空沿用 git 的默认密钥；清空已有值并保存会移除这项配置。
+                    </div>
+                  </div>
+                  <div class="row-control wide">
+                    <n-input
+                      :value="signDraft.key"
+                      size="small"
+                      placeholder="留空使用 git 默认密钥"
+                      @update:value="(value: string) => (signDraft.key = value)"
+                    />
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="row-text" />
+                  <div class="row-control">
+                    <n-button size="small" type="primary" :loading="signBusy" @click="saveSign">
+                      保存签名配置
+                    </n-button>
+                  </div>
+                </div>
+                <n-alert v-if="signError" type="error" :bordered="false">{{ signError }}</n-alert>
+              </template>
+              <div class="card-note">
+                本机工具：<code>gpg</code> {{ signState?.gpgAvailable ? "可用" : "未检测到" }}，
+                <code>ssh-keygen</code> {{ signState?.sshAvailable ? "可用" : "未检测到" }}。
+                SSH 签名要验签，还需配置 <code>gpg.ssh.allowedSignersFile</code>
+                {{ signState?.allowedSigners ? `（当前：${signState.allowedSigners}）` : "（当前未设置）" }}。
+                历史页会显示每条提交的签名徽标，点开可看 <code>git verify-commit</code> 的验签详情。
+              </div>
+            </section>
+          </template>
+
           <!-- AI 模型 -->
           <template v-else-if="activeKey === 'ai'">
             <section class="card">
@@ -1019,10 +1294,14 @@ onBeforeUnmount(() => {
                 <br />
                 要换存储位置，任选一种，均在下一次启动时生效：上面那个按钮最直接
                 （写进默认配置目录的 <code>storage.json</code>，所以它不跟着数据目录走）；
-                或在 exe 同目录建一个空的 <code>portable.flag</code>（数据写进 <code>data/</code>）；
                 或启动时加 <code>--data-dir &lt;目录&gt;</code>；或设置环境变量
-                <code>GIT_TIDY_DATA_DIR</code>。优先级：启动参数 &gt; 环境变量 &gt; 设置页 &gt; portable.flag。
+                <code>GIT_TIDY_DATA_DIR</code>。优先级：启动参数 &gt; 环境变量 &gt; 设置页 &gt; portable.flag &gt; 默认。
                 旧数据不会自动迁移。
+                <br />
+                绿色版（解压即用）把空的 <code>portable.flag</code> 放在 <code>git-tidy.exe</code>
+                旁边，数据就写进同目录的 <code>data/</code>——整个文件夹拷走即搬走全部数据。
+                这个标记只对绿色版有效：安装包里的 exe 在 <code>Program Files</code> 或
+                <code>%LOCALAPPDATA%</code>，那里通常是只读的，不要往旁边建它。
               </div>
               <div class="row">
                 <div class="row-text">
@@ -1287,6 +1566,12 @@ onBeforeUnmount(() => {
 .ssh-key :deep(.n-input) {
   flex: 1 1 auto;
   min-width: 0;
+}
+
+/* 编辑器预设 + 命令输入框：预设定宽，命令吃掉剩余宽度 */
+.tools-editor :deep(.preset) {
+  flex: none;
+  width: 110px;
 }
 
 .probe-alert {
