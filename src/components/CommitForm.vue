@@ -27,7 +27,6 @@ import { requestCommitMessage, stagedDiff } from "@/api/ai";
 import { listCommits } from "@/api/commit";
 import { budgetOf, shrinkDiff, type GeneratedCommit, type ShrunkDiff } from "@/lib/ai";
 import { usePrefsStore } from "@/stores/prefs";
-import SplitCommitModal from "@/components/SplitCommitModal.vue";
 
 /**
  * 规范可视化提交表单（需求 6.2）。
@@ -40,9 +39,21 @@ import SplitCommitModal from "@/components/SplitCommitModal.vue";
  * locked = 仓库正卡在某个中断态里（合并/变基/摘取/回滚未收尾）。
  * 这时候按钮必须灰：Rust 侧的 `commit_create` 同样会拒，前端先挡一层是为了
  * 让人在按下之前就看见原因，而不是收到一条错误码。
+ *
+ * splitting = 提交页正停在拆分工作台里（本组件只是 v-show 藏起来）：
+ * Ctrl+Enter 不能再去提交单条草稿。
  */
-const props = defineProps<{ repoId: number; locked: boolean }>();
-const emit = defineEmits<{ (event: "committed"): void }>();
+const props = defineProps<{
+  repoId: number;
+  locked: boolean;
+  splitting?: boolean;
+  /** 工作区没有未提交改动：拆分工作台没有可拆的内容，入口先灰掉 */
+  empty?: boolean;
+}>();
+const emit = defineEmits<{
+  (event: "committed"): void;
+  (event: "open-split"): void;
+}>();
 
 const prefsStore = usePrefsStore();
 
@@ -228,7 +239,6 @@ async function submit() {
 const aiGenerating = ref(false);
 const aiError = ref<string | null>(null);
 const aiResult = ref<GeneratedCommit | null>(null);
-const splitOpen = ref(false);
 /** diff 超预算被压缩过：要在弹窗里说明，否则模型那份描述是基于半张 diff 的 */
 const aiShrink = ref<ShrunkDiff | null>(null);
 
@@ -312,12 +322,6 @@ function closeAiResult() {
   aiResult.value = null;
 }
 
-/** 拆分提交把工作区里所有改动都落盘了，表单里的草稿随之失效，重新读一遍 */
-function onSplitCommitted() {
-  emit("committed");
-  void open();
-}
-
 watch(draft, scheduleCheck);
 watch(() => props.repoId, open);
 
@@ -335,7 +339,7 @@ onUnmounted(() => {
 let release: (() => void) | undefined;
 onMounted(() => {
   release = provideShell("submit", () => {
-    void submit();
+    if (!props.splitting) void submit();
   });
 });
 onUnmounted(() => release?.());
@@ -465,13 +469,15 @@ onUnmounted(() => release?.());
           </n-button>
           <n-button
             size="small"
-            :disabled="!spec || locked || submitting"
+            :disabled="!spec || locked || submitting || empty"
             :title="
-              aiEnabled
-                ? '把全部未提交改动按功能点拆成多条提交，先预览再执行'
-                : 'AI 未配置时也可以打开后手动分组'
+              empty
+                ? '工作区没有未提交的改动'
+                : aiEnabled
+                  ? '切到拆分工作台，把全部未提交改动按功能点拆成多条提交'
+                  : 'AI 未配置时也可以切过去手动分组'
             "
-            @click="splitOpen = true"
+            @click="emit('open-split')"
           >
             拆分提交
           </n-button>
@@ -520,15 +526,6 @@ onUnmounted(() => release?.());
         </n-space>
       </n-space>
     </n-modal>
-
-    <SplitCommitModal
-      v-model:show="splitOpen"
-      :repo-id="repoId"
-      :spec="spec"
-      :scopes="scopes"
-      :locked="locked"
-      @committed="onSplitCommitted"
-    />
   </n-card>
 </template>
 

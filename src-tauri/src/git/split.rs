@@ -184,14 +184,16 @@ struct Plan {
 /// 逐组提交。调用方必须把它放在 `write_guard` 的 `CommitBatch` 作用域里：
 /// 任何一组失败，guard 会软回退 HEAD 并还原索引树，工作区保持原样。
 ///
+/// 只提交调用方传来的组：未选中的组、未分组的文件全部留在工作区与真实索引里。
+///
 /// 每组用**临时索引**提交，而不是直接 `git add` 到真实索引：
 /// - `git commit <paths>` 会把指定路径的工作区内容直接提交，不受暂存区隔离，
 ///   还可能把用户在别处暂存的内容一起带走；
 /// - 临时索引从 HEAD 起、只加本组路径，`git commit` 正常跑钩子，
 ///   真实索引在整个批次里一动不动，失败回滚没有中间态可残留。
 ///
-/// 全部成功后把真实索引 `reset --mixed` 到新 HEAD：所有未提交改动都已进提交，
-/// 索引不该再留着执行前的暂存态，否则界面会显示一片幽灵改动。
+/// 全部成功后把真实索引里**已提交路径**的条目对回新 HEAD：这些改动都已进提交，
+/// 不该再留在索引里形成反向的幽灵暂存；未选中的路径保持用户原有的暂存状态不动。
 pub fn commit_groups(repo: &Path, spec: &Spec, groups: &[Group]) -> Result<Vec<Commit>, GitError> {
     let files = status::list(repo)?;
     if files.is_empty() {
@@ -204,6 +206,11 @@ pub fn commit_groups(repo: &Path, spec: &Spec, groups: &[Group]) -> Result<Vec<C
             .expect_success()?
             .trim(),
     );
+
+    // 无损基准：只按本次提交的这些组算出「把这些改动一次提交」本该得到的树，
+    // 不把未选中的改动算进去。全部组提交成功后，HEAD 的树必须与它一致；
+    // 不一致说明期间工作区被改过、或钩子改写了提交内容，这时整批回退。
+    let expected = expected_tree(repo, &git_dir, &plans)?;
 
     let mut commits = Vec::with_capacity(plans.len());
     for (position, plan) in plans.iter().enumerate() {
@@ -223,8 +230,99 @@ pub fn commit_groups(repo: &Path, spec: &Spec, groups: &[Group]) -> Result<Vec<C
         commits.push(log::show(repo, &head)?);
     }
 
-    process::run(Some(repo), &["reset", "-q", "--mixed", "HEAD"])?.expect_success()?;
+    // 结果校验放在 reset --mixed 之前：不一致就直接返回错误，由 write_guard 的
+    // CommitBatch 作用域把 HEAD 与索引一起还原（真实索引在整个批次里本来就没动过）。
+    let head =
+        graph::head_sha(repo)?.ok_or_else(|| GitError::Internal("拆分提交后读不回 HEAD".into()))?;
+    let actual = commit_tree(repo, &head)?;
+    if actual != expected {
+        return Err(GitError::VerificationFailed {
+            detail: format!(
+                "拆分后的内容与拆分前工作区不一致（预期树 {expected}，实际树 {actual}）。\
+                 拆分期间工作区可能被别的程序改过，或 pre-commit 等钩子改写了提交内容；\
+                 已整批回退，工作区未动。"
+            ),
+        });
+    }
+
+    reset_committed_index(repo, &plans)?;
     Ok(commits)
+}
+
+/// 按本次提交的组算出一棵树（不碰真实索引）。
+///
+/// 同一套机制：临时索引从 HEAD 读起，再按组顺序重演每个组的「加本组路径、删改名来源」。
+/// 这样既覆盖多组叠加，也覆盖「一组移走旧路径、另一组又把旧路径建回来」的顺序语义。
+fn expected_tree(repo: &Path, git_dir: &Path, plans: &[Plan]) -> Result<String, GitError> {
+    let index = temp_index(git_dir);
+    let index_text = index.to_string_lossy().into_owned();
+    let env = [("GIT_INDEX_FILE", index_text.as_str())];
+    let result = expected_tree_with_env(repo, &env, plans);
+    let _ = std::fs::remove_file(&index);
+    result
+}
+
+fn expected_tree_with_env(
+    repo: &Path,
+    env: &[(&str, &str)],
+    plans: &[Plan],
+) -> Result<String, GitError> {
+    if graph::head_sha(repo)?.is_some() {
+        process::run_with_env(Some(repo), &["read-tree", "HEAD"], env)?.expect_success()?;
+    }
+    for plan in plans {
+        let mut add = vec!["add", "-A", "--"];
+        add.extend(plan.pathspecs.iter().map(String::as_str));
+        process::run_with_env(Some(repo), &add, env)?.expect_success()?;
+        if !plan.removals.is_empty() {
+            let mut remove = vec!["update-index", "--force-remove", "--"];
+            remove.extend(plan.removals.iter().map(String::as_str));
+            process::run_with_env(Some(repo), &remove, env)?.expect_success()?;
+        }
+    }
+    let tree = process::run_with_env(Some(repo), &["write-tree"], env)?
+        .expect_success()?
+        .trim()
+        .to_string();
+    Ok(tree)
+}
+
+/// 只把已提交路径的索引条目对回新 HEAD，未参与本次提交的文件一律不碰。
+///
+/// 不用整库 `reset --mixed HEAD`：部分提交时其余文件可能原本就暂存着，
+/// 整库重置会把用户没打算动的暂存状态一起抹掉。改名来源路径也要带上，
+/// 否则旧路径的索引条目会留在原地。
+fn reset_committed_index(repo: &Path, plans: &[Plan]) -> Result<(), GitError> {
+    let mut pathspecs: Vec<String> = Vec::new();
+    for plan in plans {
+        for spec in &plan.pathspecs {
+            if !pathspecs.iter().any(|seen| seen == spec) {
+                pathspecs.push(spec.clone());
+            }
+        }
+        for old in &plan.removals {
+            let spec = format!(":(literal){old}");
+            if !pathspecs.iter().any(|seen| seen == &spec) {
+                pathspecs.push(spec);
+            }
+        }
+    }
+    if pathspecs.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec!["reset", "-q", "--mixed", "HEAD", "--"];
+    args.extend(pathspecs.iter().map(String::as_str));
+    process::run(Some(repo), &args)?.expect_success()?;
+    Ok(())
+}
+
+/// 某个提交对应的 tree sha。
+fn commit_tree(repo: &Path, commit: &str) -> Result<String, GitError> {
+    let spec = format!("{commit}^{{tree}}");
+    Ok(process::run(Some(repo), &["rev-parse", &spec])?
+        .expect_success()?
+        .trim()
+        .to_string())
 }
 
 /// 同一路径只能有一条状态。
@@ -372,25 +470,21 @@ fn validate(
         });
     }
 
-    let missing: Vec<String> = files
-        .iter()
-        .filter(|file| !assigned.contains(file.path.as_str()))
-        .map(|file| file.path.clone())
-        .collect();
-    if !missing.is_empty() {
-        return Err(GitError::BadSplit {
-            detail: format!("这些文件没有分到任何一组：{}", list_names(&missing)),
-        });
-    }
+    // 未分到任何组的文件不阻止提交：支持只提交所选组，剩下留在工作区。
+    // 这里只保证「传进来的组」本身无未知路径、无重复归属、不空组且符合规范。
 
     // 已暂存、但工作区内容与 HEAD 相同的文件（MM 又改回去了、AD 又把新文件删了……）：
     // 按工作区整文件提交会把索引里那部分改动悄无声息地丢掉，直接拒绝。
+    // 只看本次所选组里的文件：没选中的文件原样留着，不该挡住别的组提交。
     //
     // 一次问完所有已暂存路径，而不是逐个文件起 git：暂存几百个文件时那会是几百个进程。
     // `--no-renames` 是为了让改名的两端各算一条，新路径一定会出现在输出里，
     // 否则只按改名展示目的地、或只展示来源，都会把合法状态误判成"索引独有"。
     if graph::head_sha(repo)?.is_some() {
-        let staged: Vec<&WorkingFile> = files.iter().filter(|file| file.staged).collect();
+        let staged: Vec<&WorkingFile> = files
+            .iter()
+            .filter(|file| file.staged && assigned.contains(file.path.as_str()))
+            .collect();
         if !staged.is_empty() {
             let mut args = vec!["diff", "--name-only", "-z", "--no-renames", "HEAD", "--"];
             let specs: Vec<String> = staged
@@ -579,6 +673,40 @@ mod tests {
         );
     }
 
+    /// 拆完之后 HEAD 的树必须等于「全部改动一次性提交」的树：拆分不丢、不改任何内容。
+    #[test]
+    fn split_history_tree_equals_the_pre_split_worktree() {
+        let dir = repo_with_base();
+        fs::write(dir.path().join("a.txt"), "改动 a\n").expect("write");
+        fs::remove_file(dir.path().join("b.txt")).expect("remove");
+        fs::write(dir.path().join("new.txt"), "新文件\n").expect("write");
+
+        // 用真实索引算一次「全部改动一次提交」的树，再恢复索引，作为无损基准
+        let expected = {
+            git(dir.path(), &["add", "-A"]);
+            let tree = git(dir.path(), &["write-tree"]);
+            git(dir.path(), &["reset", "-q"]);
+            tree
+        };
+
+        commit_groups(
+            dir.path(),
+            &Spec::default(),
+            &[
+                group("feat: 改 a 并新增 new", &["a.txt", "new.txt"]),
+                group("fix: 删掉 b", &["b.txt"]),
+            ],
+        )
+        .expect("拆分提交");
+
+        assert_eq!(
+            git(dir.path(), &["rev-parse", "HEAD^{tree}"]),
+            expected,
+            "拆分后的树应与拆分前工作区快照一致"
+        );
+        assert!(status::list(dir.path()).expect("status").is_empty());
+    }
+
     /// 执行前已经暂存的文件不能被别的组顺手带走：临时索引从 HEAD 起，只加本组路径。
     #[test]
     fn a_pre_staged_file_is_not_swept_into_another_group() {
@@ -605,7 +733,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_duplicate_and_missing_paths_are_refused_before_any_commit() {
+    fn unknown_and_duplicate_paths_are_refused_before_any_commit() {
         let dir = repo_with_base();
         fs::write(dir.path().join("a.txt"), "改\n").expect("write");
         fs::write(dir.path().join("b.txt"), "改\n").expect("write");
@@ -620,7 +748,6 @@ mod tests {
                 group("feat: 重复", &["a.txt"]),
                 group("fix: 也拿 a", &["a.txt", "b.txt"]),
             ],
-            vec![group("feat: 漏一个", &["a.txt"])],
         ];
         for groups in cases {
             let err = commit_groups(dir.path(), &Spec::default(), &groups)
@@ -628,6 +755,83 @@ mod tests {
             assert!(matches!(err, GitError::BadSplit { .. }), "{err:?}");
             assert_eq!(head_count(dir.path()), before, "被拒时不能留下提交");
         }
+    }
+
+    /// 只提交所选组：没选中的组和未分组文件都留在工作区，下一批再提交。
+    #[test]
+    fn a_selected_subset_of_groups_can_be_committed_first() {
+        let dir = repo_with_base();
+        fs::write(dir.path().join("a.txt"), "改 a\n").expect("write");
+        fs::write(dir.path().join("b.txt"), "改 b\n").expect("write");
+        fs::write(dir.path().join("new.txt"), "新文件\n").expect("write");
+
+        let commits = commit_groups(
+            dir.path(),
+            &Spec::default(),
+            &[group("feat: 只提交 a", &["a.txt"])],
+        )
+        .expect("部分提交");
+        assert_eq!(commits.len(), 1);
+        assert_eq!(head_count(dir.path()), 2);
+        assert_eq!(
+            git(
+                dir.path(),
+                &["show", "--pretty=format:", "--name-only", "HEAD"]
+            ),
+            "a.txt",
+            "只该落下所选组"
+        );
+        let left: Vec<String> = status::list(dir.path())
+            .expect("status")
+            .into_iter()
+            .map(|file| file.path)
+            .collect();
+        assert_eq!(left, vec!["b.txt".to_string(), "new.txt".to_string()]);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("b.txt")).expect("read"),
+            "改 b\n"
+        );
+
+        let commits = commit_groups(
+            dir.path(),
+            &Spec::default(),
+            &[group("fix: 再提交 b 与 new", &["b.txt", "new.txt"])],
+        )
+        .expect("提交剩余改动");
+        assert_eq!(commits.len(), 1);
+        assert_eq!(head_count(dir.path()), 3);
+        assert!(status::list(dir.path()).expect("status").is_empty());
+    }
+
+    /// 没选中的已暂存文件不能被重置索引，也不能因为「改动只留在暂存区」挡住所选组提交。
+    #[test]
+    fn a_partial_commit_keeps_unselected_staged_files_intact() {
+        let dir = repo_with_base();
+        // a：改动只留在暂存区（工作区还原成 HEAD）
+        fs::write(dir.path().join("a.txt"), "只暂存\n").expect("write");
+        git(dir.path(), &["add", "a.txt"]);
+        fs::write(dir.path().join("a.txt"), "base\n").expect("write");
+        // b：完整暂存
+        fs::write(dir.path().join("b.txt"), "改 b\n").expect("write");
+        git(dir.path(), &["add", "b.txt"]);
+
+        commit_groups(
+            dir.path(),
+            &Spec::default(),
+            &[group("feat: 只提交 b", &["b.txt"])],
+        )
+        .expect("未选中的 staged-only 文件不该挡提交");
+
+        assert_eq!(git(dir.path(), &["show", "HEAD:b.txt"]).trim_end(), "改 b");
+        let left = status::list(dir.path()).expect("status");
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].path, "a.txt");
+        assert!(left[0].staged, "a 的暂存状态要保留");
+        assert_eq!(
+            git(dir.path(), &["show", ":a.txt"]).trim_end(),
+            "只暂存",
+            "a 在暂存区里的内容不能被重置"
+        );
     }
 
     #[test]
