@@ -14,6 +14,7 @@ use crate::git::call_log;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+const READER_GRACE: Duration = Duration::from_secs(2);
 
 pub struct GitOutput {
     pub stdout: String,
@@ -103,10 +104,11 @@ fn wait_captured(
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                let deadline = Instant::now() + READER_GRACE;
                 return Ok(Output {
                     status,
-                    stdout: out.join().unwrap_or(Ok(Vec::new()))?,
-                    stderr: err.join().unwrap_or(Ok(Vec::new()))?,
+                    stdout: join_reader(out, deadline)?,
+                    stderr: join_reader(err, deadline)?,
                 });
             }
             Ok(None) => {
@@ -125,6 +127,25 @@ fn wait_captured(
             }
         }
     }
+}
+
+fn join_reader(
+    reader: JoinHandle<io::Result<Vec<u8>>>,
+    deadline: Instant,
+) -> Result<Vec<u8>, GitError> {
+    while !reader.is_finished() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(GitError::Timeout {
+                seconds: READER_GRACE.as_secs().max(1),
+            });
+        }
+        thread::sleep(Duration::from_millis(20).min(left));
+    }
+    reader
+        .join()
+        .unwrap_or(Ok(Vec::new()))
+        .map_err(GitError::from)
 }
 
 fn read_all(mut reader: impl Read + Send + 'static) -> io::Result<Vec<u8>> {
@@ -471,6 +492,16 @@ mod tests {
     fn hanging_command_is_terminated_after_timeout() {
         let cmd = build(None, &["--version"], &[]).expect("build");
         let err = exec_with_timeout(cmd, Duration::ZERO).expect_err("应超时");
+        assert!(matches!(err, GitError::Timeout { .. }), "实际：{err:?}");
+    }
+
+    #[test]
+    fn reader_join_times_out_when_pipe_holder_never_finishes() {
+        let stuck = thread::spawn(|| loop {
+            thread::park();
+        });
+        let err = join_reader(stuck, Instant::now() + Duration::from_millis(60))
+            .expect_err("读线程不结束必须超时");
         assert!(matches!(err, GitError::Timeout { .. }), "实际：{err:?}");
     }
 }
