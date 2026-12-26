@@ -19,10 +19,10 @@ use crate::error::GitError;
 /// `%D`（引用装饰）在这里取，不在父子遍历（git/graph.rs）那边取：图那一层的分配结果
 /// 是按 HEAD 的 sha 缓存的，而"打个标签""把分支挪一挪"都不动 HEAD 的 sha，放过去就会
 /// 一直端着过期的徽标。列表每页本来就要起一次 log 进程，顺带就拿到了。
-const FIELDS: &[&str] = &[
+pub(crate) const FIELDS: &[&str] = &[
     "%H", "%an", "%ae", "%at", "%P", "%D", "%G?", "%GS", "%s", "%b",
 ];
-const FIELD_HEX: &str = "%x1f";
+pub(crate) const FIELD_HEX: &str = "%x1f";
 const FIELD_SEP: char = '\u{1f}';
 const RECORD_SEP: char = '\0';
 
@@ -139,13 +139,31 @@ const SCAN_CHUNK: usize = 500;
 /// "选一个罕见 type 等到界面转圈"。超了置 `truncated`，界面明说只扫了前一段。
 const SCAN_MAX_ROWS: usize = 50_000;
 
+pub struct Meta {
+    pub head: Option<String>,
+    pub filter_key: String,
+    pub total: usize,
+    pub unpushed: HashSet<String>,
+}
+
+pub fn meta(repo: &Path, filter: &Filter, head: Option<String>) -> Result<Meta, GitError> {
+    if filter.rev.is_none() && head.is_none() {
+        return Ok(Meta {
+            head,
+            filter_key: filter.key(),
+            total: 0,
+            unpushed: HashSet::new(),
+        });
+    }
+    Ok(Meta {
+        head,
+        filter_key: filter.key(),
+        total: count(repo, filter)?,
+        unpushed: unpushed_shas(repo, filter),
+    })
+}
+
 /// 按 skip/limit 读一页提交。需求五第 9 条：10 万级仓库禁止全量拉取。
-///
-/// `filter` 为空时就是原来那条路径：一次 `log` 带 `--skip/-n`。带筛选时：
-/// git 认识的条件交给 `log`/`rev-list`（总数也用它数，需求 7.7 要求两边一致），
-/// type 与合规判定在解析层做，所以要分片往前扫。
-///
-/// `spec` 只服务于合规判定；不筛合规时传什么都不会被读到。
 pub fn list(
     repo: &Path,
     skip: usize,
@@ -153,24 +171,35 @@ pub fn list(
     filter: &Filter,
     spec: &Spec,
 ) -> Result<CommitPage, GitError> {
-    // 空仓库没有 HEAD。这是需要区分的正常状态，不是错误——返回空页。
-    if filter.rev.is_none() {
-        let head = process::run(Some(repo), &["rev-parse", "--verify", "-q", "HEAD"])?;
-        if !head.success {
-            return Ok(CommitPage {
-                commits: Vec::new(),
-                total: 0,
-                truncated: false,
-            });
-        }
+    let head = super::graph::head_sha(repo)?;
+    let meta = meta(repo, filter, head)?;
+    list_with_meta(repo, skip, limit, filter, spec, &meta)
+}
+
+pub fn list_with_meta(
+    repo: &Path,
+    skip: usize,
+    limit: usize,
+    filter: &Filter,
+    spec: &Spec,
+    meta: &Meta,
+) -> Result<CommitPage, GitError> {
+    if filter.rev.is_none() && meta.head.is_none() {
+        return Ok(CommitPage {
+            commits: Vec::new(),
+            total: 0,
+            truncated: false,
+        });
     }
 
-    let total = count(repo, filter)?;
+    let total = meta.total;
     let revision = filter.rev.clone().unwrap_or_else(|| "HEAD".to_string());
 
     if !filter.needs_post_filter() {
         let mut commits = log_window(repo, filter, &revision, skip, limit)?;
-        mark_unpushed(repo, filter, &mut commits);
+        for commit in &mut commits {
+            commit.unpushed = meta.unpushed.contains(commit.id.as_str());
+        }
         return Ok(CommitPage {
             commits,
             total,
@@ -206,13 +235,14 @@ pub fn list(
             truncated = true;
             break;
         }
-        // 最后一页本来就不满，再来一次只会拿到空结果
         if chunk.len() < SCAN_CHUNK {
             break;
         }
     }
 
-    mark_unpushed(repo, filter, &mut page);
+    for commit in &mut page {
+        commit.unpushed = meta.unpushed.contains(commit.id.as_str());
+    }
 
     Ok(CommitPage {
         commits: page,
@@ -221,36 +251,22 @@ pub fn list(
     })
 }
 
-/// 标出「传出的更改」：`@{upstream}..HEAD` 里的提交就是本地还没推出去的。
-///
-/// **只在看 HEAD 的历史时标**（`filter.rev` 为空）。指定的 rev 是别的分支，拿「当前分支」
-/// 的上游去判定它没有意义，那时一个都不标。
-///
-/// 没有上游时 git 会以非零退出——那是需要区分的正常状态，不是错误：无从判断就当没有
-/// 未推送提交，不标色也不报错。命令挂在 HEAD 上，所以改动 push/pull/切分支之后
-/// 下一次进页面自然会重算，不需要谁去失效。
-fn mark_unpushed(repo: &Path, filter: &Filter, commits: &mut [Commit]) {
+fn unpushed_shas(repo: &Path, filter: &Filter) -> HashSet<String> {
     if filter.rev.is_some() {
-        return;
+        return HashSet::new();
     }
     let Ok(out) = process::run(Some(repo), &["rev-list", "@{upstream}..HEAD"]) else {
-        return;
+        return HashSet::new();
     };
     if !out.success {
-        return;
+        return HashSet::new();
     }
-    let ahead: HashSet<&str> = out
-        .stdout
+    out.stdout
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .collect();
-    if ahead.is_empty() {
-        return;
-    }
-    for commit in commits.iter_mut() {
-        commit.unpushed = ahead.contains(commit.id.as_str());
-    }
+        .map(str::to_string)
+        .collect()
 }
 
 /// 筛选态下的可见集合，交给图算泳道（§7.7）。
@@ -498,7 +514,7 @@ fn parse(stdout: &str) -> Result<Vec<Commit>, GitError> {
         .collect()
 }
 
-fn parse_commit(record: &str) -> Result<Commit, GitError> {
+pub(crate) fn parse_commit(record: &str) -> Result<Commit, GitError> {
     let failure = || GitError::ParseFailure {
         snippet: process::snippet(record),
     };
@@ -704,6 +720,62 @@ mod tests {
             vec!["chore: 第0条"],
             "最新提交在前，尾页应剩最旧的一条"
         );
+    }
+
+    #[test]
+    fn meta_reuse_matches_plain_list_including_unpushed() {
+        let dir = repo();
+        commit(dir.path(), "a.txt", "feat: 基线");
+        git_in(dir.path(), &["branch", "upstream-base"]);
+        commit(dir.path(), "b.txt", "feat: 未推送");
+        let branch = git_in(dir.path(), &["symbolic-ref", "--short", "HEAD"]);
+        git_in(
+            dir.path(),
+            &["update-ref", "refs/remotes/origin/base", "upstream-base"],
+        );
+        git_in(
+            dir.path(),
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+        );
+        git_in(
+            dir.path(),
+            &["config", &format!("branch.{branch}.remote"), "origin"],
+        );
+        git_in(
+            dir.path(),
+            &[
+                "config",
+                &format!("branch.{branch}.merge"),
+                "refs/heads/base",
+            ],
+        );
+
+        let head = super::super::graph::head_sha(dir.path()).expect("head");
+        let cached = meta(dir.path(), &Filter::default(), head).expect("meta");
+        assert_eq!(cached.total, 2);
+        assert_eq!(cached.unpushed.len(), 1);
+
+        let plain = list(dir.path(), 0, 2, &Filter::default(), &Spec::default()).expect("list");
+        let reused = list_with_meta(
+            dir.path(),
+            0,
+            2,
+            &Filter::default(),
+            &Spec::default(),
+            &cached,
+        )
+        .expect("list_with_meta");
+        assert_eq!(plain.total, reused.total);
+        assert_eq!(plain.commits.len(), reused.commits.len());
+        for (a, b) in plain.commits.iter().zip(&reused.commits) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.unpushed, b.unpushed);
+        }
+        assert_eq!(reused.commits.iter().filter(|c| c.unpushed).count(), 1);
     }
 
     #[test]

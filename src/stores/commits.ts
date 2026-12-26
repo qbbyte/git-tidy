@@ -12,6 +12,25 @@ import {
 
 /** 与需求五第 9 条一致：一次 200 条，禁止全量拉取 */
 const PAGE_SIZE = 200;
+const IPC_TIMEOUT_MS = 45_000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new GitTidyError("command_timeout", `读取提交数据超时（${ms / 1000} 秒），请重试`));
+    }, ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
 
 export const useCommitStore = defineStore("commits", () => {
   const commits = shallowRef<Commit[]>([]);
@@ -74,7 +93,10 @@ export const useCommitStore = defineStore("commits", () => {
     // 结果落地时靠下面的 generation/条件比对丢掉
     const shot = { ...filter.value };
     try {
-      const page = await listCommits(repoId, skip, PAGE_SIZE, shot);
+      const page = await withTimeout(
+        listCommits(repoId, skip, PAGE_SIZE, shot, replace),
+        IPC_TIMEOUT_MS,
+      );
       if (!sameFilter(shot, filter.value)) return;
       commits.value = replace ? page.commits : commits.value.concat(page.commits);
       triggerRef(commits);
@@ -138,7 +160,7 @@ export const useCommitStore = defineStore("commits", () => {
     const myGeneration = graphGeneration.value;
     graphOutstanding.value += 1;
     try {
-      const window = await fetchGraph(repoId, skip, count, shot);
+      const window = await withTimeout(fetchGraph(repoId, skip, count, shot), IPC_TIMEOUT_MS);
       if (myGeneration !== graphGeneration.value || !sameFilter(shot, filter.value)) return;
       for (const row of window.rows) graphRows.value.set(row.sha, row);
       triggerRef(graphRows);

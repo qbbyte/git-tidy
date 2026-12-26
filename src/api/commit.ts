@@ -108,8 +108,15 @@ export function listCommits(
   skip: number,
   limit: number,
   filter?: CommitFilter,
+  refreshMeta = false,
 ) {
-  return call<CommitPage>("commit_list", { id: repoId, skip, limit, filter: filter ?? null });
+  return call<CommitPage>("commit_list", {
+    id: repoId,
+    skip,
+    limit,
+    filter: filter ?? null,
+    refreshMeta,
+  });
 }
 
 /**

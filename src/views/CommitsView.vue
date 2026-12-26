@@ -655,6 +655,7 @@ onBeforeUnmount(() => {
           >
             <div>错误码：{{ commitStore.error.code }}</div>
             <pre v-if="commitStore.error.detail" class="raw-output">{{ commitStore.error.detail }}</pre>
+            <n-button size="small" class="banner-retry" @click="commitStore.open(repoId)">重试</n-button>
           </n-alert>
 
           <n-empty
@@ -1438,6 +1439,10 @@ onBeforeUnmount(() => {
 .banner-error {
   margin: 8px 14px;
   flex: none;
+}
+
+.banner-retry {
+  margin-top: 8px;
 }
 
 .empty-state {

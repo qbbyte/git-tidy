@@ -1,10 +1,12 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use tauri::State;
 
-use crate::config::spec;
+use crate::config::spec::{self, Spec};
 use crate::error::GitError;
 use crate::git::commit::{self, Draft};
+use crate::git::graph;
 use crate::git::log::{self, Commit, CommitPage};
 use crate::git::split::{self, Group};
 use crate::store::db::{query, Db};
@@ -15,30 +17,79 @@ use crate::write::guard::{self, Outcome};
 /// 图那一页（commands/graph.rs）用的是同一个数：两边必须同页同宽，行才对得上。
 pub(crate) const MAX_PAGE_SIZE: usize = 500;
 
+#[derive(Default)]
+pub struct MetaCache {
+    by_repo: Mutex<HashMap<i64, Arc<log::Meta>>>,
+}
+
+impl MetaCache {
+    fn reuse(&self, id: i64, head: Option<&str>, key: &str) -> Option<Arc<log::Meta>> {
+        self.by_repo
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&id)
+            .filter(|meta| meta.head.as_deref() == head && meta.filter_key == key)
+            .cloned()
+    }
+
+    fn remember(&self, id: i64, meta: Arc<log::Meta>) {
+        self.by_repo
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id, meta);
+    }
+
+    pub fn invalidate(&self, id: i64) {
+        self.by_repo
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+    }
+}
+
 /// 分页读提交列表。只接受注册仓库的 id，路径由 Rust 侧解析（§7.1）。
 /// browse（treeless 只读浏览）仓库允许读列表——这正是它存在的唯一理由。
-///
-/// `filter` 为空时与筛选前完全同一条路径。带筛选时：git 认识的条件交给 `log`，
-/// type 与合规在解析层做；总数带同一组条件跑（需求 7.7）。
 #[tauri::command]
 pub async fn commit_list(
     state: State<'_, Arc<Db>>,
+    cache: State<'_, Arc<MetaCache>>,
     id: i64,
     skip: usize,
     limit: usize,
     filter: Option<log::Filter>,
+    refresh_meta: Option<bool>,
 ) -> Result<CommitPage, GitError> {
     let (path, kind) = query(state.inner().clone(), move |conn| repos::locate(conn, id)).await?;
     let limit = limit.clamp(1, MAX_PAGE_SIZE);
     let filter = filter.unwrap_or_default();
+    let refresh = refresh_meta.unwrap_or(false);
+    let cache = cache.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        // 合规判定要用仓库的规范。browse 仓库没有工作区，配置文件只能从 HEAD 读
-        let spec = match kind {
-            RepoKind::Worktree => spec::load(&path),
-            RepoKind::Browse => spec::load_at_head(&path),
+        let spec = if filter.needs_post_filter() {
+            match kind {
+                RepoKind::Worktree => spec::load(&path),
+                RepoKind::Browse => spec::load_at_head(&path),
+            }
+        } else {
+            Spec::default()
         };
-        log::list(&path, skip, limit, &filter, &spec)
+        let head = graph::head_sha(&path)?;
+        let key = filter.key();
+        let cached = if refresh {
+            None
+        } else {
+            cache.reuse(id, head.as_deref(), &key)
+        };
+        let meta = match cached {
+            Some(meta) => meta,
+            None => {
+                let meta = Arc::new(log::meta(&path, &filter, head)?);
+                cache.remember(id, meta.clone());
+                meta
+            }
+        };
+        log::list_with_meta(&path, skip, limit, &filter, &spec, &meta)
     })
     .await
     .map_err(GitError::internal)?
@@ -144,4 +195,31 @@ pub struct SplitReport {
     #[serde(flatten)]
     pub outcome: Outcome,
     pub commits: Vec<Commit>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_meta(head: Option<&str>, key: &str, total: usize) -> Arc<log::Meta> {
+        Arc::new(log::Meta {
+            head: head.map(str::to_string),
+            filter_key: key.to_string(),
+            total,
+            unpushed: std::collections::HashSet::new(),
+        })
+    }
+
+    #[test]
+    fn meta_cache_keys_on_head_and_filter_and_invalidates() {
+        let cache = MetaCache::default();
+        let key = "rev=HEAD|authors=|grep=|path=|since=|until=|types=|conformant=any";
+        cache.remember(1, fake_meta(Some("abc"), key, 10));
+        assert_eq!(cache.reuse(1, Some("abc"), key).unwrap().total, 10);
+        assert!(cache.reuse(1, Some("def"), key).is_none());
+        assert!(cache.reuse(1, Some("abc"), "other").is_none());
+        assert!(cache.reuse(2, Some("abc"), key).is_none());
+        cache.invalidate(1);
+        assert!(cache.reuse(1, Some("abc"), key).is_none());
+    }
 }
