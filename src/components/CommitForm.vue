@@ -10,6 +10,7 @@ import {
   NSelect,
   NSpace,
   NTag,
+  useDialog,
   useMessage,
 } from "naive-ui";
 import { GitTidyError } from "@/api/client";
@@ -17,6 +18,7 @@ import { provideShell } from "@/shell";
 import {
   commitCreate,
   commitScopes,
+  commitTemplate,
   messageCheck,
   specFor,
   SOURCE_LABEL,
@@ -58,6 +60,7 @@ const emit = defineEmits<{
 
 const prefsStore = usePrefsStore();
 const message = useMessage();
+const dialog = useDialog();
 
 /** 输入停顿后再发 IPC：逐字符发会把每次按键变成一次磁盘读配置 */
 const CHECK_DELAY_MS = 200;
@@ -75,6 +78,7 @@ const taskId = ref("");
 const outcome = ref<Outcome | null>(null);
 const checking = ref(false);
 const submitting = ref(false);
+const templateLoading = ref(false);
 const amend = ref(false);
 const error = ref<GitTidyError | null>(null);
 
@@ -186,6 +190,67 @@ function clearDraft() {
   aiResult.value = null;
   aiError.value = null;
   aiShrink.value = null;
+}
+
+async function loadTemplate() {
+  templateLoading.value = true;
+  try {
+    const tpl = await commitTemplate(props.repoId);
+    if (!tpl) {
+      message.info("仓库未配置 commit.template");
+      return;
+    }
+    const lines = tpl.content.replace(/\r\n/g, "\n").split("\n");
+    const first = lines.findIndex((line) => line.trim().length > 0);
+    if (first < 0) {
+      message.info("模板内容为空");
+      return;
+    }
+    const header = lines[first].trim();
+    const allowed = spec.value?.types ?? [];
+    const match = !header.includes("!")
+      ? /^([a-zA-Z][\w-]*)(\(([^)]*)\))?:\s*(.+)$/.exec(header)
+      : null;
+    const parsed = match && (allowed.length === 0 || allowed.includes(match[1])) ? match : null;
+    type.value = parsed ? parsed[1] : null;
+    scope.value = parsed?.[3]?.trim() ?? "";
+    description.value = parsed ? parsed[4].trim() : header;
+
+    const bodyLines: string[] = [];
+    const footerLines: string[] = [];
+    let inFooter = false;
+    for (const line of lines.slice(first + 1)) {
+      if (/^(Refs|BREAKING CHANGE|Closes|Fixes|Signed-off-by):/.test(line.trim())) {
+        inFooter = true;
+      }
+      (inFooter ? footerLines : bodyLines).push(line);
+    }
+    body.value = bodyLines.join("\n").trim();
+    footer.value = footerLines.join("\n").trim();
+    taskId.value = "";
+    error.value = null;
+    message.success(`已载入模板：${tpl.path}`);
+  } catch (err) {
+    error.value = asError(err);
+  } finally {
+    templateLoading.value = false;
+  }
+}
+
+function onLoadTemplate() {
+  if (draftEmpty.value) {
+    void loadTemplate();
+    return;
+  }
+  dialog.warning({
+    title: "载入提交模板",
+    content: "会用模板内容覆盖当前已填写的草稿，继续吗？",
+    positiveText: "覆盖并载入",
+    negativeText: "取消",
+    onPositiveClick: () => {
+      void loadTemplate();
+    },
+  });
 }
 
 async function open() {
@@ -489,6 +554,14 @@ onUnmounted(() => release?.());
             @click="emit('open-split')"
           >
             拆分提交
+          </n-button>
+          <n-button
+            size="small"
+            :loading="templateLoading"
+            title="从仓库的 commit.template 载入提交信息模板"
+            @click="onLoadTemplate"
+          >
+            模板
           </n-button>
         </div>
         <label v-if="!splitting && !locked" class="amend">

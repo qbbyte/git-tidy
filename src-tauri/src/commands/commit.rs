@@ -138,6 +138,18 @@ pub async fn commit_create(
     .map_err(GitError::internal)?
 }
 
+/// 读仓库配置的 commit.template（去掉 `#` 注释行）。只填表单，不自动提交。
+#[tauri::command]
+pub async fn commit_template(
+    state: State<'_, Arc<Db>>,
+    id: i64,
+) -> Result<Option<commit::CommitTemplate>, GitError> {
+    let (path, _kind) = query(state.inner().clone(), move |conn| repos::locate(conn, id)).await?;
+    tauri::async_runtime::spawn_blocking(move || commit::template(&path))
+        .await
+        .map_err(GitError::internal)?
+}
+
 /// 拆分提交的原料：全部未提交改动、文件清单与 diff。只读，不进 write_guard。
 #[tauri::command]
 pub async fn commit_split_context(

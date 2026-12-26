@@ -3,13 +3,26 @@ import { computed, ref, watch } from "vue";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { NButton, NEmpty, NSelect, NSpin, NSwitch } from "naive-ui";
 import DiffView from "@/components/DiffView.vue";
-import { compareChanges, compareFileDiff, type CompareSummary } from "@/api/compare";
+import { compareChanges, compareFileDiff, rangeDiff, type CompareSummary } from "@/api/compare";
 import { forgeUrls, type ForgeUrls } from "@/api/forge";
 import { wrapError, type GitTidyError } from "@/api/client";
 import type { Change, ChangeStatus, Diff } from "@/api/detail";
 import { useReposStore } from "@/stores/repos";
 
 const repos = useReposStore();
+
+const mode = ref<"diff" | "range">("diff");
+const modeOptions = [
+  { label: "修订对比", value: "diff" },
+  { label: "序列对照", value: "range" },
+];
+const oldRange = ref("");
+const newRange = ref("");
+const rangeText = ref("");
+const rangeRan = ref(false);
+const rangeError = ref<GitTidyError | null>(null);
+const rangeLoading = ref(false);
+let rangeSeq = 0;
 
 const from = ref("HEAD");
 const to = ref("HEAD");
@@ -54,7 +67,34 @@ function delta(change: Change) {
   return parts.join(" ");
 }
 
+async function runRange() {
+  const id = repoId.value;
+  const mine = ++rangeSeq;
+  if (id === null || !oldRange.value.trim() || !newRange.value.trim()) return;
+  rangeLoading.value = true;
+  rangeError.value = null;
+  rangeText.value = "";
+  rangeRan.value = false;
+  try {
+    const got = await rangeDiff(
+      id,
+      oldRange.value.trim(),
+      newRange.value.trim(),
+      ignoreWhiteSpace.value,
+    );
+    if (mine === rangeSeq) {
+      rangeText.value = got;
+      rangeRan.value = true;
+    }
+  } catch (err) {
+    if (mine === rangeSeq) rangeError.value = wrapError(err);
+  } finally {
+    if (mine === rangeSeq) rangeLoading.value = false;
+  }
+}
+
 async function load() {
+  if (mode.value !== "diff") return;
   const id = repoId.value;
   const mine = ++seq;
   if (id === null || !from.value.trim() || !to.value.trim()) return;
@@ -118,14 +158,27 @@ function swap() {
 }
 
 watch([repoId, from, to], load, { immediate: true });
+watch(mode, (value) => {
+  if (value === "diff") void load();
+});
+watch(repoId, () => {
+  rangeText.value = "";
+  rangeError.value = null;
+});
 watch(ignoreWhiteSpace, () => {
-  if (selected.value) void pick(selected.value);
+  if (mode.value === "range") {
+    if (rangeText.value) void runRange();
+  } else if (selected.value) {
+    void pick(selected.value);
+  }
 });
 </script>
 
 <template>
   <div class="compare">
     <div class="bar">
+      <n-select v-model:value="mode" :options="modeOptions" size="tiny" class="mode-select" />
+      <template v-if="mode === 'diff'">
       <span class="muted">基准</span>
       <n-select
         v-model:value="from"
@@ -156,12 +209,39 @@ watch(ignoreWhiteSpace, () => {
       >
         {{ forgeLinks.host }}
       </n-button>
+      </template>
+      <template v-else>
+        <n-input
+          v-model:value="oldRange"
+          size="small"
+          class="range-input"
+          placeholder="旧区间，如 HEAD~3..HEAD"
+          @keyup.enter="runRange"
+        />
+        <n-input
+          v-model:value="newRange"
+          size="small"
+          class="range-input"
+          placeholder="新区间，如 main..HEAD"
+          @keyup.enter="runRange"
+        />
+        <n-button
+          size="tiny"
+          type="primary"
+          :disabled="!oldRange.trim() || !newRange.trim()"
+          :loading="rangeLoading"
+          @click="runRange"
+        >
+          对照
+        </n-button>
+      </template>
       <label class="ws">
         <n-switch v-model:value="ignoreWhiteSpace" size="small" />
         忽略空白
       </label>
     </div>
 
+    <template v-if="mode === 'diff'">
     <n-alert v-if="error" type="error" :title="error.message" class="block">
       <div>错误码：{{ error.code }}</div>
       <pre v-if="error.detail" class="raw-output">{{ error.detail }}</pre>
@@ -204,6 +284,23 @@ watch(ignoreWhiteSpace, () => {
         <DiffView :diff="diff" :loading="diffLoading" :error="diffError" @retry="selected && pick(selected)" />
       </div>
     </div>
+    </template>
+
+    <template v-else>
+      <n-alert v-if="rangeError" type="error" :title="rangeError.message" class="block">
+        <div>错误码：{{ rangeError.code }}</div>
+        <pre v-if="rangeError.detail" class="raw-output">{{ rangeError.detail }}</pre>
+      </n-alert>
+      <div v-else-if="rangeLoading" class="waiting">
+        <n-spin size="small" />
+        <span class="muted">正在对照两段提交序列…</span>
+      </div>
+      <pre v-else-if="rangeText" class="range-output">{{ rangeText }}</pre>
+      <div v-else-if="rangeRan" class="waiting muted">两段提交序列没有差异</div>
+      <div v-else class="waiting muted">
+        输入两个提交区间（如 main..HEAD 与 HEAD~3..HEAD），对照改写前后的提交序列
+      </div>
+    </template>
   </div>
 </template>
 
@@ -226,8 +323,30 @@ watch(ignoreWhiteSpace, () => {
   flex-wrap: wrap;
 }
 
+.mode-select {
+  width: 96px;
+}
+
 .ref {
   width: 220px;
+}
+
+.range-input {
+  width: 200px;
+}
+
+.range-output {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 12px 14px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-1);
+  white-space: pre;
+  background: var(--surface);
 }
 
 .ws {

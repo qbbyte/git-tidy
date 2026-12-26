@@ -40,8 +40,53 @@ impl Draft {
     }
 }
 
-/// 用表单内容提交。规范判定在这里兜底（§7.5）：前端的禁用挡不住绕过界面的调用，
-/// 而这条路径是唯一能写历史的入口之一，必须在 Rust 侧再判一次。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitTemplate {
+    pub path: String,
+    pub content: String,
+}
+
+pub fn template(repo: &Path) -> Result<Option<CommitTemplate>, GitError> {
+    let out = process::run(Some(repo), &["config", "--get", "commit.template"])?;
+    if !out.success {
+        return Ok(None);
+    }
+    let raw = out.stdout.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    let path = if let Some(rest) = raw.strip_prefix("~/") {
+        home.as_deref()
+            .map(|h| Path::new(h).join(rest))
+            .unwrap_or_else(|| repo.join(raw))
+    } else if raw == "~" {
+        home.as_deref()
+            .map(|h| Path::new(h).to_path_buf())
+            .unwrap_or_else(|| repo.to_path_buf())
+    } else {
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            repo.join(p)
+        }
+    };
+    let original = std::fs::read_to_string(&path).map_err(|_| GitError::InvalidArgument {
+        detail: format!("提交模板文件读不到：{}", path.display()),
+    })?;
+    let content = original
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(Some(CommitTemplate {
+        path: path.display().to_string(),
+        content,
+    }))
+}
+
 /// 用表单内容提交。规范判定在这里兜底（§7.5）：前端的禁用挡不住绕过界面的调用，
 /// 而这条路径是唯一能写历史的入口之一，必须在 Rust 侧再判一次。
 pub fn create(repo: &Path, spec: &Spec, draft: &Draft) -> Result<Commit, GitError> {
@@ -423,5 +468,34 @@ mod tests {
         let head = process::run(Some(dir.path()), &["rev-parse", "--verify", "-q", "HEAD"])
             .expect("spawn git");
         assert!(!head.success, "钩子拒绝后不该产生提交");
+    }
+
+    #[test]
+    fn unconfigured_commit_template_returns_none() {
+        let dir = repo_with_staged_change();
+        assert!(template(dir.path()).expect("template").is_none());
+    }
+
+    #[test]
+    fn reads_commit_template_and_strips_comment_lines() {
+        let dir = repo_with_staged_change();
+        std::fs::write(
+            dir.path().join(".gitmessage"),
+            "# 说明模板\nfeat(scope): 主题\n\n正文\n# 忽略这行\n",
+        )
+        .expect("write template");
+        git(dir.path(), &["config", "commit.template", ".gitmessage"]);
+
+        let got = template(dir.path()).expect("template").expect("configured");
+        assert_eq!(got.content, "feat(scope): 主题\n\n正文");
+        assert!(got.path.ends_with(".gitmessage"));
+    }
+
+    #[test]
+    fn missing_template_file_reports_its_path() {
+        let dir = repo_with_staged_change();
+        git(dir.path(), &["config", "commit.template", "missing.txt"]);
+        let err = template(dir.path()).unwrap_err();
+        assert!(format!("{err:?}").contains("missing.txt"));
     }
 }

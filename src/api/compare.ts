@@ -29,3 +29,17 @@ export function compareFileDiff(
     ignoreWhiteSpace,
   });
 }
+
+export function rangeDiff(
+  repoId: number,
+  oldRange: string,
+  newRange: string,
+  ignoreWhiteSpace = false,
+) {
+  return call<string>("range_diff", {
+    id: repoId,
+    oldRange,
+    newRange,
+    ignoreWhiteSpace,
+  });
+}

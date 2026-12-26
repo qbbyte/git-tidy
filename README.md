@@ -63,7 +63,7 @@ git-tidy 把两件事放进同一个进程：
 
 ### 通用客户端能力
 
-提交历史与虚拟滚动、提交图 DAG 泳道、commit 详情、文件级 diff（含图片的并排 / 滑动对位 / 差异叠加三种画法）、逐行与逐 hunk 部分暂存、stash 面板、分支与标签全量操作、cherry-pick / revert / reset、fetch / pull / push 与 force-with-lease、blame（含 `.blame-ignore-revs`）、单文件全部改动记录（`--follow`）、任意历史快照的文件树、跨分支 / 作者 / 时间 / type / 关键词筛选与搜索、按内容变更搜索提交（Pickaxe：`git log -S/-G`）、Git LFS 指针识别（文件树、预览、diff 与提交清单显示真实大小与对象 OID，缺失对象可手动拉取）、GPG / SSH 提交签名配置与历史验签、工作区改动丢弃（整文件 / hunk / 行级）、任意两修订对比（Compare）、修订上次提交（`--amend`）与钩子失败输出就地展示、从远程地址推导代码托管平台外链。
+提交历史与虚拟滚动、提交图 DAG 泳道、commit 详情、文件级 diff（含图片的并排 / 滑动对位 / 差异叠加三种画法）、逐行与逐 hunk 部分暂存、stash 面板、分支与标签全量操作、cherry-pick / revert / reset、fetch / pull / push 与 force-with-lease、blame（含 `.blame-ignore-revs`）、单文件全部改动记录（`--follow`）、任意历史快照的文件树、跨分支 / 作者 / 时间 / type / 关键词筛选与搜索、按内容变更搜索提交（Pickaxe：`git log -S/-G`）、Git LFS 指针识别（文件树、预览、diff 与提交清单显示真实大小与对象 OID，缺失对象可手动拉取）、GPG / SSH 提交签名配置与历史验签、工作区改动丢弃（整文件 / hunk / 行级）、任意两修订对比（Compare）、修订上次提交（`--amend`）与钩子失败输出就地展示、从远程地址推导代码托管平台外链、从仓库 `commit.template` 载入提交模板、工作区改动分组（Changelists）、提交序列前后对照（`git range-diff`）。
 
 ### 合并冲突解决
 

@@ -86,7 +86,17 @@ pub async fn repo_remove(
     meta: State<'_, Arc<MetaCache>>,
     id: i64,
 ) -> Result<(), GitError> {
-    query(state.inner().clone(), move |conn| repos::remove(conn, id)).await?;
+    query(state.inner().clone(), move |conn| {
+        repos::remove(conn, id)?;
+        conn.execute(
+            "DELETE FROM changelist_file WHERE repo_id = ?1;
+             DELETE FROM changelist WHERE repo_id = ?1;",
+            [id],
+        )
+        .map_err(crate::store::db::sqlite_failure)?;
+        Ok(())
+    })
+    .await?;
     graph.inner().invalidate(id);
     meta.inner().invalidate(id);
     Ok(())

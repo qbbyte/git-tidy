@@ -7,7 +7,7 @@ use rusqlite::Connection;
 use crate::error::GitError;
 
 /// 每加一张表就把这个数加一，并在 migrate 里补一条对应的建表语句。
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS repos (
@@ -42,6 +42,25 @@ CREATE TABLE IF NOT EXISTS write_op (
     detail       TEXT
 );
 CREATE INDEX IF NOT EXISTS write_op_repo_ts ON write_op (repo_id, ts DESC);
+";
+
+/// 工作区改动分组（Changelists）。只在本机索引里存「哪些文件归哪个组」，
+/// 不碰 git 索引，也不写进仓库；文件路径相对仓库根，按 repo_id 隔离。
+const SCHEMA_V3: &str = "
+CREATE TABLE IF NOT EXISTS changelist (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id  INTEGER NOT NULL,
+    name     TEXT    NOT NULL,
+    active   INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (repo_id, name)
+);
+CREATE INDEX IF NOT EXISTS changelist_repo ON changelist (repo_id);
+CREATE TABLE IF NOT EXISTS changelist_file (
+    repo_id        INTEGER NOT NULL,
+    path           TEXT    NOT NULL,
+    changelist_id  INTEGER NOT NULL,
+    PRIMARY KEY (repo_id, path)
+);
 ";
 
 /// 本地索引库，全应用一个连接。仓库注册表、缓存、治理操作日志都在这一个文件里。
@@ -115,6 +134,9 @@ fn migrate(conn: &Connection) -> Result<(), GitError> {
     }
     if version < 2 {
         batch.push_str(SCHEMA_V2);
+    }
+    if version < 3 {
+        batch.push_str(SCHEMA_V3);
     }
     batch.push_str(&format!("PRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"));
     conn.execute_batch(&batch).map_err(sqlite_failure)?;

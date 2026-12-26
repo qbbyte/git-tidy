@@ -66,6 +66,15 @@ export function commitScopes(id: number) {
   return call<string[]>("commit_scopes", { id });
 }
 
+export interface CommitTemplate {
+  path: string;
+  content: string;
+}
+
+export function commitTemplate(id: number) {
+  return call<CommitTemplate | null>("commit_template", { id });
+}
+
 export function commitCreate(id: number, draft: Draft, amend = false) {
   return call<Commit>("commit_create", { id, draft, amend });
 }

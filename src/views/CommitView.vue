@@ -1,6 +1,17 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { NButton, NCheckbox, NEmpty, NIcon, NTag } from "naive-ui";
+import {
+  NButton,
+  NCheckbox,
+  NDropdown,
+  NEmpty,
+  NIcon,
+  NInput,
+  NPopconfirm,
+  NSelect,
+  NTag,
+  useMessage,
+} from "naive-ui";
 import CommitForm from "@/components/CommitForm.vue";
 import SplitCommitWorkspace from "@/components/SplitCommitWorkspace.vue";
 import FilePreview from "@/components/FilePreview.vue";
@@ -15,6 +26,16 @@ import { useReposStore } from "@/stores/repos";
 import { useVirtualList } from "@/composables/useVirtualList";
 import { useWriteStore } from "@/stores/write";
 import { commitScopes, specFor, type Spec } from "@/api/spec";
+import {
+  changelistAssign,
+  changelistCreate,
+  changelistDelete,
+  changelistList,
+  changelistRename,
+  changelistSetActive,
+  type Changelist,
+} from "@/api/changelist";
+import { wrapError } from "@/api/client";
 import type { WorkingFile } from "@/api/status";
 
 import RefreshIcon from "@vicons/tabler/es/Refresh";
@@ -181,6 +202,117 @@ function stageAll() {
 
 function unstageAll() {
   repos.unstage(staged.value.map((file) => file.path));
+}
+
+const message = useMessage();
+const listView = ref<"status" | "group">("status");
+const lists = ref<Changelist[]>([]);
+const newListName = ref("");
+const editingId = ref<number | null>(null);
+const editingName = ref("");
+let listSeq = 0;
+
+const viewOptions = [
+  { label: "按状态", value: "status" },
+  { label: "按分组", value: "group" },
+];
+
+const changedByPath = computed(() => new Map(changed.value.map((file) => [file.path, file])));
+const assignedPaths = computed(() => new Set(lists.value.flatMap((list) => list.files)));
+const groups = computed(() =>
+  lists.value.map((list) => ({
+    ...list,
+    visible: list.files
+      .filter((path) => changedByPath.value.has(path))
+      .map((path) => changedByPath.value.get(path)!),
+  })),
+);
+const ungrouped = computed(() =>
+  changed.value.filter((file) => !assignedPaths.value.has(file.path)),
+);
+
+async function loadLists(id = repoId.value) {
+  const mine = ++listSeq;
+  if (id === null) {
+    lists.value = [];
+    return;
+  }
+  try {
+    const got = await changelistList(id);
+    if (mine === listSeq) lists.value = got;
+  } catch (err) {
+    if (mine === listSeq) message.error(wrapError(err).message);
+  }
+}
+
+async function createGroup() {
+  const id = repoId.value;
+  const name = newListName.value.trim();
+  if (id === null || !name) return;
+  try {
+    lists.value = await changelistCreate(id, name);
+    newListName.value = "";
+  } catch (err) {
+    message.error(wrapError(err).message);
+  }
+}
+
+async function commitRename(listId: number) {
+  const id = repoId.value;
+  const name = editingName.value.trim();
+  editingId.value = null;
+  if (id === null || !name) return;
+  try {
+    lists.value = await changelistRename(id, listId, name);
+  } catch (err) {
+    message.error(wrapError(err).message);
+  }
+}
+
+async function removeGroup(listId: number) {
+  const id = repoId.value;
+  if (id === null) return;
+  try {
+    lists.value = await changelistDelete(id, listId);
+  } catch (err) {
+    message.error(wrapError(err).message);
+  }
+}
+
+async function activateGroup(listId: number) {
+  const id = repoId.value;
+  if (id === null) return;
+  try {
+    lists.value = await changelistSetActive(id, listId);
+  } catch (err) {
+    message.error(wrapError(err).message);
+  }
+}
+
+function assignOptions(currentId: number | null) {
+  return [
+    { key: "none", label: "未分组", disabled: currentId === null },
+    ...lists.value.map((list) => ({
+      key: list.id,
+      label: list.name,
+      disabled: list.id === currentId,
+    })),
+  ];
+}
+
+async function onAssign(key: string | number, path: string) {
+  const id = repoId.value;
+  if (id === null) return;
+  try {
+    lists.value = await changelistAssign(id, [path], key === "none" ? null : Number(key));
+  } catch (err) {
+    message.error(wrapError(err).message);
+  }
+}
+
+function stageGroup(list: Changelist) {
+  const paths = list.files.filter((path) => changedByPath.value.has(path));
+  if (paths.length) repos.stage(paths);
 }
 
 function pathLabel(file: WorkingFile) {
@@ -385,6 +517,8 @@ watch(
 /** 换仓库时中间那栏必须清空：留着上一个仓库的 diff 比空着危险得多 */
 watch(repoId, () => {
   mode.value = "commit";
+  editingId.value = null;
+  void loadLists();
   preview.close();
   partialOpen.value = false;
   // 切仓库时两份清单的滚动位置也归零，免得停在上一仓库的某一行高度上
@@ -406,6 +540,7 @@ onMounted(() => {
   // 只对账、不代选：预览是用户点出来的，没点过就保持中间栏收起（见 previewVisible）
   const id = repoId.value;
   if (id !== null) preview.sync(id, repos.workingFiles);
+  void loadLists();
   releaseRefresh = provideShell("refresh", refreshWorktree);
 });
 
@@ -518,6 +653,13 @@ function refreshWorktree() {
           变更（{{ changed.length }}）
         </span>
         <span class="head-ops">
+          <n-select
+            v-model:value="listView"
+            :options="viewOptions"
+            size="tiny"
+            class="view-select"
+            title="切换工作区改动的组织方式"
+          />
           <!-- 刷新作用于两份清单与整个页面状态，挂在主清单（变更）的头部；
                走 circle 图标钮：全选框就在列头左侧，右边只留图标才不挤 -->
           <n-button
@@ -538,34 +680,143 @@ function refreshWorktree() {
         class="file-list"
         @scroll="changedOnScroll"
       >
-        <template v-if="changed.length">
-          <div :style="{ height: `${changedPadTop}px` }" />
-          <div
-            v-for="file in changed.slice(changedStart, changedEnd)"
-            :key="`changed-${file.path}`"
-            class="file-row"
-            :data-path="file.path"
-            :class="{ picked: preview.side === 'worktree' && preview.path === file.path }"
-            @click="select(file, 'worktree')"
-          >
-            <n-checkbox
-              :checked="false"
-              :disabled="busy"
-              @click.stop
-              @update:checked="check(file)"
-            />
-            <n-tag :type="statusType(file)" size="small" :bordered="false">
-              {{ statusText(file) }}
-            </n-tag>
-            <!-- 分段暂存的入口在差异栏标题上：这里每行省下的 48px 都归文件名 -->
-            <code class="file-path" :title="pathLabel(file)">
-              <span v-if="dirOf(file)" class="dir">{{ dirOf(file) }}</span>
-              <span class="name">{{ nameOf(file) }}</span>
-            </code>
-          </div>
-          <div :style="{ height: `${changedPadBottom}px` }" />
+        <template v-if="listView === 'status'">
+          <template v-if="changed.length">
+            <div :style="{ height: `${changedPadTop}px` }" />
+            <div
+              v-for="file in changed.slice(changedStart, changedEnd)"
+              :key="`changed-${file.path}`"
+              class="file-row"
+              :data-path="file.path"
+              :class="{ picked: preview.side === 'worktree' && preview.path === file.path }"
+              @click="select(file, 'worktree')"
+            >
+              <n-checkbox
+                :checked="false"
+                :disabled="busy"
+                @click.stop
+                @update:checked="check(file)"
+              />
+              <n-tag :type="statusType(file)" size="small" :bordered="false">
+                {{ statusText(file) }}
+              </n-tag>
+              <!-- 分段暂存的入口在差异栏标题上：这里每行省下的 48px 都归文件名 -->
+              <code class="file-path" :title="pathLabel(file)">
+                <span v-if="dirOf(file)" class="dir">{{ dirOf(file) }}</span>
+                <span class="name">{{ nameOf(file) }}</span>
+              </code>
+            </div>
+            <div :style="{ height: `${changedPadBottom}px` }" />
+          </template>
+          <p v-else class="list-empty">工作区干净，没有待提交的改动</p>
         </template>
-        <p v-else class="list-empty">工作区干净，没有待提交的改动</p>
+
+        <div v-else class="group-view">
+          <div class="group-toolbar">
+            <n-input
+              v-model:value="newListName"
+              size="tiny"
+              placeholder="新建分组名"
+              @keyup.enter="createGroup"
+            />
+            <n-button size="tiny" quaternary :disabled="!newListName.trim()" @click="createGroup">
+              新建
+            </n-button>
+          </div>
+          <section v-for="group in groups" :key="group.id" class="cl">
+            <header class="cl-head">
+              <span
+                class="cl-dot"
+                :class="{ on: group.active }"
+                :title="group.active ? '当前活动分组' : '设为活动分组'"
+                @click="activateGroup(group.id)"
+              />
+              <n-input
+                v-if="editingId === group.id"
+                v-model:value="editingName"
+                size="tiny"
+                class="cl-name-edit"
+                @keyup.enter="commitRename(group.id)"
+                @blur="commitRename(group.id)"
+              />
+              <span
+                v-else
+                class="cl-name"
+                title="双击重命名"
+                @dblclick="editingId = group.id; editingName = group.name"
+              >
+                {{ group.name }}
+              </span>
+              <span class="cl-count">{{ group.visible.length }}</span>
+              <n-button
+                size="tiny"
+                quaternary
+                :disabled="busy || !group.visible.length"
+                @click="stageGroup(group)"
+              >
+                暂存
+              </n-button>
+              <n-popconfirm
+                positive-text="删除"
+                negative-text="算了"
+                @positive-click="removeGroup(group.id)"
+              >
+                <template #trigger>
+                  <n-button size="tiny" quaternary circle title="删除分组，文件回到未分组">
+                    ×
+                  </n-button>
+                </template>
+                删除「{{ group.name }}」？组内文件会回到未分组，工作区改动不会丢。
+              </n-popconfirm>
+            </header>
+            <div
+              v-for="file in group.visible"
+              :key="`cl-${group.id}-${file.path}`"
+              class="file-row cl-row"
+              :class="{ picked: preview.side === 'worktree' && preview.path === file.path }"
+              @click="select(file, 'worktree')"
+            >
+              <n-tag :type="statusType(file)" size="small" :bordered="false">
+                {{ statusText(file) }}
+              </n-tag>
+              <code class="file-path" :title="pathLabel(file)">
+                <span v-if="dirOf(file)" class="dir">{{ dirOf(file) }}</span>
+                <span class="name">{{ nameOf(file) }}</span>
+              </code>
+              <n-dropdown
+                :options="assignOptions(group.id)"
+                @select="(key) => onAssign(key, file.path)"
+              >
+                <n-button size="tiny" quaternary @click.stop>移动</n-button>
+              </n-dropdown>
+            </div>
+          </section>
+          <section v-if="ungrouped.length" class="cl">
+            <header class="cl-head">
+              <span class="cl-name muted">未分组</span>
+              <span class="cl-count">{{ ungrouped.length }}</span>
+            </header>
+            <div
+              v-for="file in ungrouped"
+              :key="`ungrouped-${file.path}`"
+              class="file-row cl-row"
+              :class="{ picked: preview.side === 'worktree' && preview.path === file.path }"
+              @click="select(file, 'worktree')"
+            >
+              <n-tag :type="statusType(file)" size="small" :bordered="false">
+                {{ statusText(file) }}
+              </n-tag>
+              <code class="file-path" :title="pathLabel(file)">
+                <span v-if="dirOf(file)" class="dir">{{ dirOf(file) }}</span>
+                <span class="name">{{ nameOf(file) }}</span>
+              </code>
+              <n-dropdown :options="assignOptions(null)" @select="(key) => onAssign(key, file.path)">
+                <n-button size="tiny" quaternary @click.stop>移动</n-button>
+              </n-dropdown>
+            </div>
+          </section>
+          <p v-if="!changed.length" class="list-empty">工作区干净，没有待提交的改动</p>
+        </div>
       </div>
     </section>
     </section>
@@ -860,5 +1111,66 @@ function refreshWorktree() {
   align-items: center;
   justify-content: center;
   height: 60vh;
+}
+
+.view-select {
+  width: 84px;
+}
+
+.group-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 -4px 8px;
+}
+
+.cl + .cl {
+  margin-top: 8px;
+}
+
+.cl-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 4px;
+  border-bottom: 1px solid var(--border-soft);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.cl-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  cursor: pointer;
+}
+
+.cl-dot.on {
+  background: var(--text-2);
+  border-color: var(--text-2);
+}
+
+.cl-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cl-name-edit {
+  flex: 1;
+  min-width: 0;
+}
+
+.cl-count {
+  flex: none;
+  font-family: var(--font-mono);
+  font-weight: 400;
+  color: var(--text-3);
 }
 </style>

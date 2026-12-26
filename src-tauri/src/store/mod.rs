@@ -1,3 +1,4 @@
+pub mod changelist;
 pub mod db;
 pub mod paths;
 pub mod prefs;

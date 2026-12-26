@@ -18,6 +18,7 @@ pub mod log;
 pub mod message;
 pub mod pickaxe;
 pub mod process;
+pub mod range_diff;
 pub mod reflog;
 pub mod refs;
 pub mod repo;

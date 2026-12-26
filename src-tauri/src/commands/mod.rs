@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod changelist;
 pub mod changelog;
 pub mod commit;
 pub mod compare;
