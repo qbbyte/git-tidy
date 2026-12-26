@@ -1,7 +1,7 @@
 # Release: only triggers on v* tags, normal pushes are unaffected.
 #
 # Cross-compiles Tauri installers on three platforms, uploads to one GitHub Release:
-#   Windows  -> .msi / .exe
+#   Windows  -> .exe (NSIS)
 #   Linux    -> .deb / .AppImage / .rpm
 #   macOS    -> .dmg / .app
 name: Release
@@ -65,3 +65,24 @@ jobs:
           releaseName: "Git Tidy ${{ github.ref_name }}"
           releaseDraft: false
           prerelease: true
+
+      # 绿色版：安装器解包后跑的就是这个 exe，构建完它已经在 target/release 里，
+      # 不必再编译一次。打成 zip 是为了下载时保留文件名，也避免裸 exe 直接被
+      # SmartScreen 挂在"不常见的文件"提示上。
+      # portable.flag 必须与 exe 同目录才进便携模式（见 store/paths.rs::portable_root）：
+      # 只带 exe 的 zip 解压后仍然写 %APPDATA%，等于假的绿色版——把标记一起打进去，
+      # 解压即"数据写进本目录 data/"，整个文件夹拷走就是搬走全部数据。
+      - name: Package portable zip (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "git-tidy-portable"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "src-tauri/target/release/git-tidy.exe" -Destination $stage
+          New-Item -ItemType File -Force -Path (Join-Path $stage "portable.flag") | Out-Null
+          $zip = "git-tidy_${{ github.ref_name }}_x64-portable.zip"
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip
+          Write-Output "portable=$zip"
+          gh release upload "${{ github.ref_name }}" $zip --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
