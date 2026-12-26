@@ -63,7 +63,7 @@ git-tidy 把两件事放进同一个进程：
 
 ### 通用客户端能力
 
-提交历史与虚拟滚动、提交图 DAG 泳道、commit 详情、文件级 diff（含图片的并排 / 滑动对位 / 差异叠加三种画法）、逐行与逐 hunk 部分暂存、stash 面板、分支与标签全量操作、cherry-pick / revert / reset、fetch / pull / push 与 force-with-lease、blame（含 `.blame-ignore-revs`）、单文件全部改动记录（`--follow`）、任意历史快照的文件树、跨分支 / 作者 / 时间 / type / 关键词筛选与搜索。
+提交历史与虚拟滚动、提交图 DAG 泳道、commit 详情、文件级 diff（含图片的并排 / 滑动对位 / 差异叠加三种画法）、逐行与逐 hunk 部分暂存、stash 面板、分支与标签全量操作、cherry-pick / revert / reset、fetch / pull / push 与 force-with-lease、blame（含 `.blame-ignore-revs`）、单文件全部改动记录（`--follow`）、任意历史快照的文件树、跨分支 / 作者 / 时间 / type / 关键词筛选与搜索、Git LFS 指针识别（文件树、预览、diff 与提交清单显示真实大小与对象 OID，缺失对象可手动拉取）、GPG / SSH 提交签名配置与历史验签。
 
 ### 合并冲突解决
 
@@ -149,7 +149,7 @@ src-tauri/src/
 工程约束（write_guard 六步、git 调用硬约束、安全模型、错误模型、性能预算）的详细文档见 [`docs/DESIGN.md`](docs/DESIGN.md)（编写中）。要点如下：
 
 - **一切走系统 git CLI**，不重实现 git，不引入 libgit2 绑定。`src-tauri/src/git/process.rs` 是唯一的 git 子进程出口，固定英文 stderr、UTF-8 输出、`core.quotepath=false`、`--no-pager`，Windows 下附加 `CREATE_NO_WINDOW`。
-- **纯本地，不自建服务端**。出网面被显式枚举：clone / fetch / pull / push / 删除远程分支 / LFS 对象拉取（规划中）/ 更新检查（`api.github.com` 单个 URL，仓库坐标由构建期变量 `GIT_TIDY_REPO` 注入）/ AI 端点（可选，默认关闭，由用户在设置中自行填写）。除此之外全部离线可用。不做遥测、不做账号体系、不代理 AI 请求、不缓存送出的 diff。
+- **纯本地，不自建服务端**。出网面被显式枚举：clone / fetch / pull / push / 删除远程分支 / LFS 对象拉取（文件页手动触发）/ 更新检查（`api.github.com` 单个 URL，仓库坐标由构建期变量 `GIT_TIDY_REPO` 注入）/ AI 端点（可选，默认关闭，由用户在设置中自行填写）。除此之外全部离线可用。不做遥测、不做账号体系、不代理 AI 请求、不缓存送出的 diff。
 - **错误模型**：前端错误一律走结构化的 `{ code, message, detail }`，前端按 `code` 分支，不解析错误文本。
 
 ## 安全模型
