@@ -225,8 +225,8 @@ const BRANCH_ATOMS: &[&str] = &[
 /// 一次读回全部本地分支及其提交的作者与时间。
 pub fn branch_details(repo: &Path) -> Result<Vec<BranchDetail>, GitError> {
     let format = format!("--format={}", BRANCH_ATOMS.join(ATOM_SEP));
-    let stdout = process::run(Some(repo), &["for-each-ref", &format, "refs/heads"])?
-        .expect_success()?;
+    let stdout =
+        process::run(Some(repo), &["for-each-ref", &format, "refs/heads"])?.expect_success()?;
 
     stdout
         .lines()
@@ -783,7 +783,10 @@ mod tests {
         assert_eq!(main.upstream, None);
         assert!(!main.upstream_gone);
         // 两个分支指向同一提交，时间与作者必须一致
-        let x = rows.iter().find(|row| row.name == "feat/x").expect("feat/x");
+        let x = rows
+            .iter()
+            .find(|row| row.name == "feat/x")
+            .expect("feat/x");
         assert_eq!(x.target, main.target);
         assert_eq!(x.time, main.time);
     }

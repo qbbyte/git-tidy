@@ -136,15 +136,9 @@ impl UsageTotals {
             self.completion_tokens += record.completion_tokens as u64;
         }
         let purpose_key = bucket_key(&self.by_purpose, &record.purpose);
-        self.by_purpose
-            .entry(purpose_key)
-            .or_default()
-            .add(record);
+        self.by_purpose.entry(purpose_key).or_default().add(record);
         let model_key = bucket_key(&self.by_model, &record.model);
-        self.by_model
-            .entry(model_key)
-            .or_default()
-            .add(record);
+        self.by_model.entry(model_key).or_default().add(record);
     }
 
     fn add(&mut self, record: &UsageRecord) {
@@ -465,13 +459,19 @@ mod tests {
 
         let usage = Usage::load(dir.path());
         assert_eq!(usage.list().len(), MAX_RECORDS);
-        usage.record(sample(MAX_RECORDS as u64, true)).expect("record");
+        usage
+            .record(sample(MAX_RECORDS as u64, true))
+            .expect("record");
 
         let reopened = Usage::load(dir.path());
         assert_eq!(reopened.list().len(), MAX_RECORDS, "明细仍被裁剪");
         assert_eq!(reopened.list()[0].ts, 1, "最旧一条被丢掉");
         let totals = reopened.totals();
-        assert_eq!(totals.requests as usize, MAX_RECORDS + 1, "累计不随明细裁剪缩水");
+        assert_eq!(
+            totals.requests as usize,
+            MAX_RECORDS + 1,
+            "累计不随明细裁剪缩水"
+        );
         assert_eq!(totals.prompt_tokens as usize, (MAX_RECORDS + 1) * 120);
         let by_purpose = totals.by_purpose.get("commit").expect("purpose bucket");
         assert_eq!(by_purpose.requests as usize, MAX_RECORDS + 1);
@@ -662,8 +662,14 @@ mod tests {
 
         let totals = usage.totals();
         assert_eq!(totals.by_day.len(), MAX_TOTAL_DAYS, "日期桶被裁到上限");
-        assert!(!totals.by_day.contains_key(&day_of(0)), "最早的日期桶被丢掉");
-        assert!(totals.by_day.contains_key(&day_of(total - 1)), "最新一天还在");
+        assert!(
+            !totals.by_day.contains_key(&day_of(0)),
+            "最早的日期桶被丢掉"
+        );
+        assert!(
+            totals.by_day.contains_key(&day_of(total - 1)),
+            "最新一天还在"
+        );
         assert_eq!(totals.requests as usize, total, "顶层累计不受日期裁剪影响");
         assert_eq!(
             totals.prompt_tokens as usize,
@@ -693,7 +699,10 @@ mod tests {
             totals.by_model.len() <= MAX_TOTAL_KEYS + 1,
             "模型分桶数量被限制在上限附近"
         );
-        let other = totals.by_model.get(OTHER_TOTAL_KEY).expect("overflow bucket");
+        let other = totals
+            .by_model
+            .get(OTHER_TOTAL_KEY)
+            .expect("overflow bucket");
         assert_eq!(other.requests, 10, "超出上限的模型归并到其它桶");
         assert_eq!(other.prompt_tokens, 10 * 120);
         assert_eq!(totals.requests as usize, total, "顶层累计完整");

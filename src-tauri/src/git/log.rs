@@ -140,7 +140,12 @@ impl Filter {
 /// 默认的"所有分支"用 `--branches --remotes HEAD`，不用 `--all`：`--all` 会把 stash
 /// 也当成一条独立支线混进历史。末尾带上 HEAD 是为了游离 HEAD 时当前提交不至于丢。
 pub(crate) fn scope_args(filter: &Filter) -> Vec<String> {
-    match filter.rev.as_deref().map(str::trim).filter(|rev| !rev.is_empty()) {
+    match filter
+        .rev
+        .as_deref()
+        .map(str::trim)
+        .filter(|rev| !rev.is_empty())
+    {
         Some(rev) => vec![rev.to_string()],
         None if filter.all_branches => vec!["--branches".into(), "--remotes".into(), "HEAD".into()],
         None => vec!["HEAD".into()],
@@ -150,7 +155,12 @@ pub(crate) fn scope_args(filter: &Filter) -> Vec<String> {
 /// 这个视图包含 HEAD 吗？「传出的更改」只在包含 HEAD 的视图里有意义；
 /// 明确看别的分支时（rev 不是 HEAD）按老规矩不标。
 fn scope_has_head(filter: &Filter) -> bool {
-    match filter.rev.as_deref().map(str::trim).filter(|rev| !rev.is_empty()) {
+    match filter
+        .rev
+        .as_deref()
+        .map(str::trim)
+        .filter(|rev| !rev.is_empty())
+    {
         Some(rev) => rev.eq_ignore_ascii_case("HEAD"),
         None => true,
     }
@@ -162,7 +172,12 @@ fn scope_has_head(filter: &Filter) -> bool {
 /// 指向哪儿：后台 fetch 或别处挪了分支之后 HEAD 可以一动不动，只按 sha 缓存就会继续
 /// 端出旧的泳道——新提交没图、后面所有行还全错位。显式 rev 也一样，分支挪了得重算。
 pub fn scope_stamp(repo: &Path, filter: &Filter) -> String {
-    if let Some(rev) = filter.rev.as_deref().map(str::trim).filter(|rev| !rev.is_empty()) {
+    if let Some(rev) = filter
+        .rev
+        .as_deref()
+        .map(str::trim)
+        .filter(|rev| !rev.is_empty())
+    {
         // 区间（a..b）会输出两行端点 sha，一起进哈希；认不出的 rev 退回原文
         return match process::run(Some(repo), &["rev-parse", rev]) {
             Ok(out) if out.success && !out.stdout.trim().is_empty() => {
@@ -1531,7 +1546,10 @@ mod tests {
             .iter()
             .find(|c| c.subject == "feat: 本地新增")
             .expect("本地新增");
-        assert!(local.unpushed, "所有分支视图里，HEAD 上游之外的提交仍要标为传出");
+        assert!(
+            local.unpushed,
+            "所有分支视图里，HEAD 上游之外的提交仍要标为传出"
+        );
         assert!(
             page.commits
                 .iter()
@@ -1553,7 +1571,10 @@ mod tests {
             50,
         );
         assert_eq!(side.total, 2, "side 分支：主线 + 支线");
-        assert!(side.commits.iter().all(|c| !c.unpushed), "明确看别的分支时不标传出");
+        assert!(
+            side.commits.iter().all(|c| !c.unpushed),
+            "明确看别的分支时不标传出"
+        );
 
         // 列表与图必须走同一份可见集合、同一个顺序，否则行和图对不上
         let nodes = super::super::graph::history(dir.path(), true).expect("读图");
@@ -1570,7 +1591,10 @@ mod tests {
         fs::write(dir.path().join("wip.txt"), "wip\n").expect("write");
         git_in(dir.path(), &["stash", "push", "-q", "-u", "-m", "临时"]);
         let with_stash = filtered_list(dir.path(), all, Spec::default(), 0, 50);
-        assert_eq!(with_stash.total, 4, "stash 不是分支，不该出现在所有分支视图里");
+        assert_eq!(
+            with_stash.total, 4,
+            "stash 不是分支，不该出现在所有分支视图里"
+        );
     }
 
     #[test]
@@ -1600,7 +1624,10 @@ mod tests {
             all_branches: true,
             ..Filter::default()
         };
-        assert!(scope_stamp(dir.path(), &Filter::default()).is_empty(), "只看 HEAD 时键里已有 sha，不再多算");
+        assert!(
+            scope_stamp(dir.path(), &Filter::default()).is_empty(),
+            "只看 HEAD 时键里已有 sha，不再多算"
+        );
         let before = scope_stamp(dir.path(), &all);
         assert!(!before.is_empty());
         assert_eq!(before, scope_stamp(dir.path(), &all), "引用没动时指纹稳定");
@@ -1617,7 +1644,11 @@ mod tests {
             ..Filter::default()
         };
         let stamp = scope_stamp(dir.path(), &branch_scope);
-        assert_eq!(stamp, scope_stamp(dir.path(), &branch_scope), "分支没动，指纹不变");
+        assert_eq!(
+            stamp,
+            scope_stamp(dir.path(), &branch_scope),
+            "分支没动，指纹不变"
+        );
         commit(dir.path(), "b.txt", "feat: 二");
         git_in(dir.path(), &["branch", "-f", "side", "HEAD"]);
         assert_ne!(

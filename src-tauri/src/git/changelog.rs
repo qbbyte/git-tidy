@@ -568,7 +568,8 @@ mod tests {
             ..Spec::default()
         };
         let dir = repo_with(&["feat: 一", "chore: 整理依赖"]);
-        let changelog = build(dir.path(), &spec, &Range::default(), &Options::default()).expect("build");
+        let changelog =
+            build(dir.path(), &spec, &Range::default(), &Options::default()).expect("build");
         let headings: Vec<&str> = changelog
             .sections
             .iter()
@@ -616,9 +617,13 @@ mod tests {
             ],
         );
 
-        let changelog =
-            build(dir.path(), &Spec::default(), &Range::default(), &Options::default())
-                .expect("build");
+        let changelog = build(
+            dir.path(),
+            &Spec::default(),
+            &Range::default(),
+            &Options::default(),
+        )
+        .expect("build");
         assert_eq!(changelog.skipped.merges, 1);
         assert!(
             !changelog.markdown.contains("Merge branch"),
@@ -633,9 +638,13 @@ mod tests {
     #[test]
     fn an_empty_range_renders_a_statement_rather_than_an_empty_file() {
         let dir = repo_with(&["随手写的标题"]);
-        let changelog =
-            build(dir.path(), &Spec::default(), &Range::default(), &Options::default())
-                .expect("build");
+        let changelog = build(
+            dir.path(),
+            &Spec::default(),
+            &Range::default(),
+            &Options::default(),
+        )
+        .expect("build");
         assert_eq!(changelog.included, 0);
         assert!(changelog.markdown.contains("没有可收录的规范提交"));
     }

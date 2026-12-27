@@ -680,6 +680,9 @@ mod tests {
             Some("origin"),
             "不存在的远程名要回退，而不是拿它去跑 git fetch"
         );
-        assert_eq!(resolve_remote(&work, Some("origin")).as_deref(), Some("origin"));
+        assert_eq!(
+            resolve_remote(&work, Some("origin")).as_deref(),
+            Some("origin")
+        );
     }
 }

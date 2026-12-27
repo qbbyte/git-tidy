@@ -866,7 +866,9 @@ mod tests {
             .expect_success()
             .expect("init");
 
-        assert!(history(dir.path(), false).expect("空仓库不该报错").is_empty());
+        assert!(history(dir.path(), false)
+            .expect("空仓库不该报错")
+            .is_empty());
     }
 
     /// 真 git 仓库上跑一遍：合并提交的父子指针、`--topo-order` 的实际顺序都只能在这里验。

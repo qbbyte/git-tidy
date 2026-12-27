@@ -422,12 +422,18 @@ pub fn resolve(repo: &Path, path: &str, how: Resolution) -> Result<(), GitError>
 /// 双改名的收尾：留下选中一侧的新路径（写入那一版正文），删掉另一侧的新路径与
 /// 原来的老路径，最后对三个路径一起 `git add -A`，把三条 unmerged 记录一次清干净。
 fn resolve_rename_rename(repo: &Path, card: &Conflict, how: Resolution) -> Result<(), GitError> {
-    let other = card.other_path.as_deref().ok_or_else(|| GitError::NotClean {
-        detail: "这张双改名卡片缺少对端路径，无法自动收尾".into(),
-    })?;
-    let from = card.rename_from.as_deref().ok_or_else(|| GitError::NotClean {
-        detail: "这张双改名卡片缺少原路径，无法自动收尾".into(),
-    })?;
+    let other = card
+        .other_path
+        .as_deref()
+        .ok_or_else(|| GitError::NotClean {
+            detail: "这张双改名卡片缺少对端路径，无法自动收尾".into(),
+        })?;
+    let from = card
+        .rename_from
+        .as_deref()
+        .ok_or_else(|| GitError::NotClean {
+            detail: "这张双改名卡片缺少原路径，无法自动收尾".into(),
+        })?;
     let (keep, keep_stage, drop) = match how {
         Resolution::Ours => (card.path.as_str(), 2u8, other),
         Resolution::Theirs => (other, 3u8, card.path.as_str()),
@@ -967,7 +973,11 @@ pub struct MergeBlock {
 /// 自己手写 LCS 容易在空文件、末尾无换行这些边界上出错，交给 git 的 diff 更稳。
 /// `ignore_whitespace` 为真时，diff 会忽略空白差异（`git diff -w`）：
 /// 只改缩进 / 空格的改动不再单独成块，也不会被算成冲突。
-pub fn blocks(repo: &Path, path: &str, ignore_whitespace: bool) -> Result<Vec<MergeBlock>, GitError> {
+pub fn blocks(
+    repo: &Path,
+    path: &str,
+    ignore_whitespace: bool,
+) -> Result<Vec<MergeBlock>, GitError> {
     let base = stage_text(repo, path, 1)?;
     let ours = stage_text(repo, path, 2)?;
     let theirs = stage_text(repo, path, 3)?;
@@ -1104,8 +1114,12 @@ pub fn undo_resolved(repo: &Path, path: &str) -> Result<(), GitError> {
             entry.mode, entry.oid, entry.stage
         ));
     }
-    process::run_bytes(Some(repo), &["update-index", "--index-info"], input.as_bytes())?
-        .expect_success()?;
+    process::run_bytes(
+        Some(repo),
+        &["update-index", "--index-info"],
+        input.as_bytes(),
+    )?
+    .expect_success()?;
     // 子模块是 gitlink（工作区里是目录），没有可重写的冲突草稿
     let gitlink = snapshot
         .entries
@@ -1135,7 +1149,8 @@ fn stage_text(repo: &Path, path: &str, stage: u8) -> Result<String, GitError> {
             detail: format!("{path} 缺少第 {stage} 版，不能逐块合并"),
         });
     }
-    let bytes = process::run_bytes(Some(repo), &["cat-file", "blob", &spec], &[])?.expect_success()?;
+    let bytes =
+        process::run_bytes(Some(repo), &["cat-file", "blob", &spec], &[])?.expect_success()?;
     if bytes[..bytes.len().min(8192)].contains(&0) {
         return Err(GitError::NotClean {
             detail: format!("{path} 的某一方是二进制，只能整份选一边"),
@@ -1161,7 +1176,8 @@ fn split_lines(text: &str) -> Vec<&str> {
     text.split_inclusive('\n').collect()
 }
 
-/// 不忽略空白的默认三分合并；单测与旧调用方用这个。
+/// 不忽略空白的默认三分合并；只给单测用（生产路径都显式传 `ignore_whitespace`）。
+#[cfg(test)]
 fn merge_blocks(base: &str, ours: &str, theirs: &str) -> Result<Vec<MergeBlock>, GitError> {
     merge_blocks_with(base, ours, theirs, false)
 }
@@ -1439,7 +1455,8 @@ fn push_refined_conflict(
     let ours_map = side_base_map(a_cluster, o_pos, o_pos + ours_count, base_start);
     for piece in &mut pieces {
         if piece.kind == BlockKind::Unchanged {
-            piece.raw_base = common_base_range(&ours_map, piece.ours_from, piece.ours_to, base_start);
+            piece.raw_base =
+                common_base_range(&ours_map, piece.ours_from, piece.ours_to, base_start);
         }
     }
 
@@ -2293,8 +2310,7 @@ mod tests {
 
     #[test]
     fn non_overlapping_changes_from_both_sides_stay_separate() {
-        let blocks =
-            merge_blocks("a\nb\nc\nd\n", "a\nB\nc\nd\n", "a\nb\nc\nD\n").expect("合并块");
+        let blocks = merge_blocks("a\nb\nc\nd\n", "a\nB\nc\nd\n", "a\nb\nc\nD\n").expect("合并块");
         let kinds: Vec<BlockKind> = blocks.iter().map(|b| b.kind).collect();
         assert_eq!(
             kinds,
@@ -2348,8 +2364,8 @@ mod tests {
             "不开忽略空白时应当是冲突：{strict:?}"
         );
 
-        let loose = merge_blocks_with("one two\n", "one  two\n", "one three\n", true)
-            .expect("合并块");
+        let loose =
+            merge_blocks_with("one two\n", "one  two\n", "one three\n", true).expect("合并块");
         let changed: Vec<&MergeBlock> = loose
             .iter()
             .filter(|b| b.kind != BlockKind::Unchanged)
@@ -2357,10 +2373,7 @@ mod tests {
         assert_eq!(changed.len(), 1, "空白改动被忽略后只剩一个块：{loose:?}");
         assert_eq!(changed[0].kind, BlockKind::Theirs);
         assert_eq!(changed[0].theirs, "one three\n");
-        assert_eq!(
-            changed[0].ours, "one two\n",
-            "被忽略的空白差异保留基准文本"
-        );
+        assert_eq!(changed[0].ours, "one two\n", "被忽略的空白差异保留基准文本");
     }
 
     #[test]
@@ -2400,7 +2413,11 @@ mod tests {
         // 行号连续
         let (mut o, mut t) = (0usize, 0usize);
         for b in &blocks {
-            assert_eq!((b.ours_start, b.ours_end), (o, b.ours_end), "我方行号要连续：{b:?}");
+            assert_eq!(
+                (b.ours_start, b.ours_end),
+                (o, b.ours_end),
+                "我方行号要连续：{b:?}"
+            );
             assert_eq!(
                 (b.theirs_start, b.theirs_end),
                 (t, b.theirs_end),
@@ -2479,12 +2496,28 @@ mod tests {
     fn undo_resolved_restores_index_stages_and_conflict_draft() {
         let (_dir, path) = content_conflict();
         let before = list(&path).expect("列表");
-        let ours = before[0].sides.ours.as_ref().and_then(|s| s.text.clone()).expect("ours");
-        let theirs = before[0].sides.theirs.as_ref().and_then(|s| s.text.clone()).expect("theirs");
+        let ours = before[0]
+            .sides
+            .ours
+            .as_ref()
+            .and_then(|s| s.text.clone())
+            .expect("ours");
+        let theirs = before[0]
+            .sides
+            .theirs
+            .as_ref()
+            .and_then(|s| s.text.clone())
+            .expect("theirs");
 
         resolve(&path, "a.txt", Resolution::Ours).expect("采用我方");
-        assert!(list(&path).expect("列表").is_empty(), "解决后不再有未合并条目");
-        assert_eq!(std::fs::read_to_string(path.join("a.txt")).expect("读回"), ours);
+        assert!(
+            list(&path).expect("列表").is_empty(),
+            "解决后不再有未合并条目"
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.join("a.txt")).expect("读回"),
+            ours
+        );
 
         undo_resolved(&path, "a.txt").expect("撤销解决");
         let cards = list(&path).expect("列表");
@@ -2492,18 +2525,31 @@ mod tests {
         assert_eq!(cards[0].path, "a.txt");
         assert_eq!(cards[0].kind, ConflictKind::Content);
         assert_eq!(
-            cards[0].sides.ours.as_ref().and_then(|s| s.text.clone()).expect("ours"),
+            cards[0]
+                .sides
+                .ours
+                .as_ref()
+                .and_then(|s| s.text.clone())
+                .expect("ours"),
             ours,
             "三个 stage 都要原样恢复"
         );
         assert_eq!(
-            cards[0].sides.theirs.as_ref().and_then(|s| s.text.clone()).expect("theirs"),
+            cards[0]
+                .sides
+                .theirs
+                .as_ref()
+                .and_then(|s| s.text.clone())
+                .expect("theirs"),
             theirs
         );
         let draft = std::fs::read_to_string(path.join("a.txt")).expect("读回");
         assert!(draft.contains("<<<<<<<"), "工作区应重新有冲突标记：{draft}");
 
-        assert!(undo_resolved(&path, "a.txt").is_err(), "重复撤销要报错而不是弄乱索引");
+        assert!(
+            undo_resolved(&path, "a.txt").is_err(),
+            "重复撤销要报错而不是弄乱索引"
+        );
     }
 
     #[test]
@@ -2581,7 +2627,11 @@ mod tests {
                 "三条 unmerged 记录都要一次清掉"
             );
             assert_eq!(
-                (path.join("b.txt").exists(), path.join("c.txt").exists(), path.join("a.txt").exists()),
+                (
+                    path.join("b.txt").exists(),
+                    path.join("c.txt").exists(),
+                    path.join("a.txt").exists()
+                ),
                 if keep_ours {
                     (true, false, false)
                 } else {
@@ -2600,7 +2650,9 @@ mod tests {
     #[test]
     fn worktree_snapshot_tracks_external_edits() {
         let (_dir, path) = content_conflict();
-        let before = worktree_hash(&path, "a.txt").expect("哈希").expect("文件在");
+        let before = worktree_hash(&path, "a.txt")
+            .expect("哈希")
+            .expect("文件在");
         assert_eq!(
             worktree_content(&path, "a.txt").expect("读内容").as_deref(),
             Some("第一行\n<<<<<<< HEAD\n主线\n=======\n并入\n>>>>>>> side\n第三行\n"),
@@ -2608,12 +2660,18 @@ mod tests {
         );
 
         // 同内容再算一次：哈希稳定
-        assert_eq!(worktree_hash(&path, "a.txt").expect("哈希"), Some(before.clone()));
+        assert_eq!(
+            worktree_hash(&path, "a.txt").expect("哈希"),
+            Some(before.clone())
+        );
 
         // 外部改了文件：哈希变了
         write(&path, "a.txt", "外部改过\n");
         let after = worktree_hash(&path, "a.txt").expect("哈希");
-        assert!(after.is_some() && after != Some(before.clone()), "外部修改要能被发现");
+        assert!(
+            after.is_some() && after != Some(before.clone()),
+            "外部修改要能被发现"
+        );
 
         // 外部把文件删了：None，同样算变化
         std::fs::remove_file(path.join("a.txt")).expect("删掉");

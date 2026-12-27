@@ -71,7 +71,8 @@ pub fn run_with_timeout(
     extra_env: &[(&str, &str)],
 ) -> Result<GitOutput, GitError> {
     let call = call_log::begin(repo, args);
-    let output = match build(repo, args, extra_env).and_then(|cmd| exec_with_timeout(cmd, timeout)) {
+    let output = match build(repo, args, extra_env).and_then(|cmd| exec_with_timeout(cmd, timeout))
+    {
         Ok(output) => output,
         Err(err) => {
             call.failed(&format!("{err:?}"));
