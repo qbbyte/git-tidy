@@ -78,6 +78,8 @@ const REF_ATOMS: &[&str] = &[
     "%(*objectname)",
     "%(upstream)",
     "%(upstream:track)",
+    // 符号引用（refs/remotes/origin/HEAD）不是真分支，靠它判掉
+    "%(symref)",
 ];
 const ATOM_SEP: &str = "%1f";
 
@@ -102,8 +104,18 @@ pub fn list(repo: &Path) -> Result<Vec<Ref>, GitError> {
     stdout
         .lines()
         .filter(|line| !line.is_empty())
+        .filter(|line| !is_symbolic(line))
         .map(parse_ref)
         .collect()
+}
+
+/// 符号引用（`refs/remotes/origin/HEAD -> refs/remotes/origin/main`）不是真分支。
+/// 不判掉的话引用面板会多出一条 `origin/HEAD` 并带「删远程」按钮，提交徽标也会多挂一个
+/// 和默认分支重复的标签。
+fn is_symbolic(line: &str) -> bool {
+    line.splitn(REF_ATOMS.len(), FIELD_SEP)
+        .nth(REF_ATOMS.len() - 1)
+        .is_some_and(|symref| !symref.is_empty())
 }
 
 fn parse_ref(line: &str) -> Result<Ref, GitError> {
@@ -457,6 +469,33 @@ mod tests {
         assert_eq!(find(&refs, "ann-tag").target, head);
         assert_eq!(find(&refs, "lw-tag").target, head);
         assert_eq!(find(&refs, "main").full_name, "refs/heads/main");
+    }
+
+    #[test]
+    fn symbolic_remote_head_is_not_listed_as_a_branch() {
+        let dir = repo();
+        let head = commit(dir.path(), "a.txt", "feat: 基线");
+        git_in(
+            dir.path(),
+            &["update-ref", "refs/remotes/origin/main", &head],
+        );
+        // clone 出来的仓库都会带这一条符号引用，它指向 origin/main，不是独立分支
+        git_in(
+            dir.path(),
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+
+        let refs = list(dir.path()).expect("读引用");
+        assert!(refs.iter().any(|row| row.name == "origin/main"));
+        assert!(
+            refs.iter().all(|row| row.name != "origin/HEAD"),
+            "符号引用不能进引用列表，实际：{:?}",
+            names(&refs)
+        );
     }
 
     #[test]
