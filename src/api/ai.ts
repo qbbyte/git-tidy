@@ -88,6 +88,16 @@ interface TokenUsage {
   completionTokens: number;
 }
 
+/**
+ * 服务端正常回了响应（甚至回了 usage）但没有任何正文。
+ * 带上 usage 抛出，失败记录才能把已计费的 token 记进去。
+ */
+class EmptyReplyError extends Error {
+  constructor(public readonly usage: TokenUsage | null) {
+    super("AI 返回为空，或响应不是 OpenAI 兼容格式，请检查 Base URL 与模型名");
+  }
+}
+
 
 /**
  * 真正发请求的唯一出口。校验、取 key、超时、错误脱敏都在这里，
@@ -149,7 +159,16 @@ async function chat(
       }
     }
   } catch (err) {
-    recordUsage(config, purpose, messages, "", null, startedAt, err);
+    // 正常回了响应却正文为空时，服务端可能已经计费（带了 usage），随失败记录一起保留
+    recordUsage(
+      config,
+      purpose,
+      messages,
+      "",
+      err instanceof EmptyReplyError ? err.usage : null,
+      startedAt,
+      err,
+    );
     throw err;
   }
   recordUsage(config, purpose, messages, output, usage, startedAt, null);
@@ -157,10 +176,31 @@ async function chat(
 }
 
 /**
+ * 最近一次用量记录写入失败的原因：写入失败不能打断生成，但也不能完全无声，
+ * 设置页的用量卡片会把它显示出来。由 `dismissUsageWriteError` 手动消掉。
+ */
+let usageWriteError: string | null = null;
+/** 写入序号：并发记录时只有"最近一次发起"的成败决定警告状态，旧失败不盖新成功 */
+let usageWriteSeq = 0;
+let usageWriteOkSeq = 0;
+let usageWriteFailSeq = 0;
+
+export function getUsageWriteError(): string | null {
+  return usageWriteError;
+}
+
+export function dismissUsageWriteError(): void {
+  usageWriteError = null;
+  usageWriteOkSeq = usageWriteSeq;
+}
+
+/**
  * 把一次逻辑调用的结果记到本机用量表里。
  *
  * 服务端回了 `usage` 就记准确值；没回（老网关 / 部分本地模型）就按字符估算并标 `estimated`，
- * 界面上会把估算值单独标出来。记录失败只吞掉——用量统计不该让一次已经成功的生成报错。
+ * 界面上会把估算值单独标出来。失败请求默认不记 token，只留次数、耗时和原因；
+ * 但服务端明确回了 usage 的失败（如正文为空）说明实际已计费，此时 `billed = true` 保留 token。
+ * 记录失败只吞掉——用量统计不该让一次已经成功的生成报错。
  */
 function recordUsage(
   config: AiConfig,
@@ -172,20 +212,52 @@ function recordUsage(
   error: unknown,
 ): void {
   const ok = error === null;
+  const billed = !ok && usage !== null;
   const message = ok ? "" : error instanceof Error ? error.message : String(error);
+  const ts = Date.now();
   const record: AiUsageRecord = {
-    ts: Date.now(),
+    ts,
+    day: usageDayOf(ts),
     purpose,
     model: config.model.trim(),
     endpointHost: endpointHostOf(config.endpoint),
-    promptTokens: usage ? usage.promptTokens : estimatePromptTokens(messages),
-    completionTokens: usage ? usage.completionTokens : ok ? estimateTokens(output) : 0,
-    estimated: usage === null,
+    promptTokens: ok || billed ? (usage ? usage.promptTokens : estimatePromptTokens(messages)) : 0,
+    completionTokens: ok || billed ? (usage ? usage.completionTokens : estimateTokens(output)) : 0,
+    estimated: ok && usage === null,
+    billed,
     durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
     ok,
     error: ok ? null : message.slice(0, 300),
   };
-  void aiUsageRecord(record).catch(() => undefined);
+  const seq = ++usageWriteSeq;
+  void aiUsageRecord(record).then(
+    () => {
+      if (seq > usageWriteOkSeq) usageWriteOkSeq = seq;
+      if (usageWriteOkSeq > usageWriteFailSeq) usageWriteError = null;
+    },
+    (err) => {
+      const reason =
+        err instanceof Error
+          ? err.message
+          : typeof err === "object" && err !== null && "message" in err
+            ? String((err as { message: unknown }).message)
+            : String(err);
+      if (seq > usageWriteOkSeq) {
+        usageWriteFailSeq = Math.max(usageWriteFailSeq, seq);
+      }
+      // 更新的写入已经成功，或已有更晚发起的失败在显示：旧失败不覆盖当前状态
+      if (seq >= usageWriteFailSeq && seq > usageWriteOkSeq) {
+        usageWriteError = `AI 用量记录写入失败：${reason}`;
+      }
+    },
+  );
+}
+
+/** 本地日期 `YYYY-MM-DD`：按天汇总用本地日历日，跨零点归属用户眼里的"今天" */
+function usageDayOf(ts: number): string {
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 /** 只留主机名与端口：完整 URL 的查询串里可能带着 token，不该进用量文件 */
@@ -309,7 +381,8 @@ async function post(
     // content 在 OpenAI 规范里是 string，但 tool-call 类响应里会是数组（甚至对象）；
     // 不判类型直接 .trim() 会抛 "content.trim is not a function"，盖掉下面的友好文案。
     if (!content) {
-      throw new Error("AI 返回为空，或响应不是 OpenAI 兼容格式，请检查 Base URL 与模型名");
+      // 把已解析出的 usage 一并带出去：响应为空不代表没产生计费
+      throw new EmptyReplyError(usage);
     }
     return { content, usage };
   } finally {
