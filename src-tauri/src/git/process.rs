@@ -61,6 +61,32 @@ pub fn run(repo: Option<&Path>, args: &[&str]) -> Result<GitOutput, GitError> {
     })
 }
 
+/// 带自定义超时与环境变量的调用。给后台静默 fetch 这类"可能比普通命令久、
+/// 但又不该无限等"的场景用：普通 `run` 的 30 秒对首次大仓库抓取不够，
+/// 而流式执行没有超时，后台线程不能无限挂着。
+pub fn run_with_timeout(
+    repo: Option<&Path>,
+    args: &[&str],
+    timeout: Duration,
+    extra_env: &[(&str, &str)],
+) -> Result<GitOutput, GitError> {
+    let call = call_log::begin(repo, args);
+    let output = match build(repo, args, extra_env).and_then(|cmd| exec_with_timeout(cmd, timeout)) {
+        Ok(output) => output,
+        Err(err) => {
+            call.failed(&format!("{err:?}"));
+            return Err(err);
+        }
+    };
+    let stderr = lossy(&output.stderr);
+    call.finish(output.status.code(), output.status.success(), &stderr);
+    Ok(GitOutput {
+        stdout: lossy(&output.stdout),
+        stderr,
+        success: output.status.success(),
+    })
+}
+
 /// 真正起进程。抽出来是为了让上面几个入口的"失败"都走同一条记录路径。
 fn exec(cmd: Command) -> Result<Output, GitError> {
     exec_with_timeout(cmd, COMMAND_TIMEOUT)
