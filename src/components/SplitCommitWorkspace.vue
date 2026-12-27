@@ -29,7 +29,7 @@ import {
   type SplitReport,
 } from "@/api/split";
 import type { WorkingFile } from "@/api/status";
-import { requestCommitGroups, type GeneratedGroup } from "@/api/ai";
+import { AiCancelled, requestCommitGroups, type GeneratedGroup } from "@/api/ai";
 import { GROUP_MAX_DIFF_CHARS, shrinkDiff, type ShrunkDiff } from "@/lib/ai";
 import { usePrefsStore } from "@/stores/prefs";
 
@@ -148,6 +148,8 @@ const groups = ref<EditableGroup[]>([]);
 const checks = ref<Record<number, { conformant: boolean; violations: Violation[] }>>({});
 const error = ref<GitTidyError | null>(null);
 const aiError = ref<string | null>(null);
+/** 流式生成的累计正文：等待分组时显示，让人看见模型正在输出而不是干等 */
+const aiStream = ref("");
 const shrink = ref<ShrunkDiff | null>(null);
 const success = ref<SplitReport | null>(null);
 const unknownFromAi = ref<string[]>([]);
@@ -206,6 +208,8 @@ let checkErrorShown = false;
 let session = 0;
 /** 每次发起 / 取消 AI 分组自增：取消只作废在途这一次请求，不影响已加载的 context 与现有卡片 */
 let aiTask = 0;
+/** 在途分组请求的中断器：取消时真的断掉连接，而不只是丢弃结果继续烧 token */
+let aiAbort: AbortController | null = null;
 
 const typeOptions = computed(() =>
   (props.spec?.types ?? []).map((value) => ({ label: value, value })),
@@ -1028,6 +1032,9 @@ function resetState() {
   leftoverCount.value = null;
   checkedSigs.clear();
   // 上一轮的请求可能还在路上；它回来时会被 session 挡掉，就不会再复位这几个标志
+  aiAbort?.abort();
+  aiAbort = null;
+  aiStream.value = "";
   loading.value = false;
   aiLoading.value = false;
   checking.value = false;
@@ -1090,6 +1097,10 @@ async function generate(loaded: SplitContext, seq: number) {
   const task = ++aiTask;
   aiLoading.value = true;
   aiError.value = null;
+  aiStream.value = "";
+  const controller = new AbortController();
+  aiAbort?.abort();
+  aiAbort = controller;
   try {
     const files = loaded.files.map((file) => ({
       path: file.path,
@@ -1104,18 +1115,29 @@ async function generate(loaded: SplitContext, seq: number) {
       loaded.diff,
       props.spec?.types ?? [],
       loaded.omitted,
+      props.scopes,
+      {
+        signal: controller.signal,
+        onDelta: (text) => {
+          if (task === aiTask) aiStream.value = text;
+        },
+      },
     );
     if (seq !== session || task !== aiTask) return;
     shrink.value = shrinkDiff(loaded.diff, GROUP_MAX_DIFF_CHARS);
     applyGenerated(generated.groups, loaded.files);
   } catch (err) {
-    if (seq === session && task === aiTask) {
+    // 用户点了「停止等待」：cancelGenerate 已经收好尾，这里静默退出
+    if (err instanceof AiCancelled || task !== aiTask) return;
+    if (seq === session) {
       aiError.value = err instanceof Error ? err.message : String(err);
       finishWithoutGroups();
     }
   } finally {
+    if (aiAbort === controller) aiAbort = null;
     if (seq === session && task === aiTask) {
       aiLoading.value = false;
+      aiStream.value = "";
       scheduleChecks();
     }
   }
@@ -1128,6 +1150,10 @@ async function generate(loaded: SplitContext, seq: number) {
 function cancelGenerate() {
   if (!aiLoading.value) return;
   aiTask++;
+  // 真的中断请求，而不只是丢弃结果：否则连接还挂着继续吐 token
+  aiAbort?.abort();
+  aiAbort = null;
+  aiStream.value = "";
   aiLoading.value = false;
   // 留在当前页签（可能是空的分组页，要继续手动加组）；只保证右侧选中一个文件可看
   ensureSelected();
@@ -1999,6 +2025,10 @@ watch(
                       停止等待
                     </n-button>
                   </div>
+                  <pre
+                    v-if="aiLoading && groups.length === 0 && aiStream"
+                    class="ai-stream"
+                  >{{ aiStream }}</pre>
                   <div v-else-if="aiLoading && groups.length > 0" class="ai-pending">
                     <n-spin size="small" />
                     <span>AI 正在重新分组，完成后会替换下面这些卡片；当前内容先留着可看</span>
@@ -2729,6 +2759,21 @@ watch(
   flex: none;
   align-self: flex-start;
   margin-left: auto;
+}
+
+/* 等待分组时的流式预览：模型输出的是分组 JSON，只用来证明还在吐字 */
+.ai-stream {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  max-height: 160px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-3);
 }
 
 .ai-off {
