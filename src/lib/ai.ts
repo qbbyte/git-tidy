@@ -137,6 +137,50 @@ export function buildRetryPrompt(previous: string, problem: string): string {
   ].join("\n");
 }
 
+/** 结果不理想时的两个常见方向：太长、太笼统 */
+export type RefineKind = "shorter" | "detailed";
+
+/**
+ * 微调提示词。接在上一轮对话后面发出去，所以 diff 不用重发——
+ * 模型自己看得到首轮的用户消息。比"重新生成"更可控：它只改被点名的那个毛病，
+ * 不会把已经写对的部分也重新摇一遍。
+ */
+export function buildRefinePrompt(kind: RefineKind): string {
+  if (kind === "shorter") {
+    return [
+      "上面这条提交信息太长了，请改得更简短。",
+      "要求：保留核心行为与关键对象，header 尽量控制在 30 个字符以内；正文能省就省，最多留一条；",
+      "不要改变 type 的含义，不要新增 diff 里没有的内容。只输出提交信息本身，不要解释。",
+    ].join("\n");
+  }
+  return [
+    "上面这条提交信息太笼统了，请写得更具体。",
+    "要求：点明改了哪个模块 / 哪个行为、带来了什么效果或修掉了什么场景下的问题；",
+    "只使用 diff 与概览里确实有的信息，不要编造；header 仍不超过 50 个字符。只输出提交信息本身，不要解释。",
+  ].join("\n");
+}
+
+/**
+ * 从 `commit.template` 里抽出固定脚注行（Signed-off-by / Refs / Closes / Fixes / BREAKING CHANGE）。
+ *
+ * 模板里的这些行是仓库要求必须带的固定文本（签名、关联单号），模型不该去改写或编造，
+ * 所以在提示词里让模型别写，由表单在填入时原样补进脚注框。
+ * 判定规则与 CommitForm 的「载入模板」保持一致：遇到第一条脚注行后，其后非空行都算脚注。
+ */
+export function templateFooters(template: string): string {
+  const lines = template.replace(/\r\n/g, "\n").split("\n");
+  const footers: string[] = [];
+  let inFooter = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^(Refs|BREAKING CHANGE|Closes|Fixes|Signed-off-by):/.test(trimmed)) {
+      inFooter = true;
+    }
+    if (inFooter && trimmed) footers.push(trimmed);
+  }
+  return footers.join("\n");
+}
+
 /** 校验三件套是否填全。返回错误文案，OK 时返回 null。 */
 export function validateConfig(config: AiConfig): string | null {
   if (!config.endpoint.trim()) return "AI 未配置：请先在设置里填写 Base URL";
@@ -637,23 +681,38 @@ function buildManifest(diff: string): string {
  * 语气和粒度得靠仓库自己的既有写法：同一个项目里「修复登录态丢失」和
  * 「fix(auth): 修复 token 过期后仍复用旧缓存的问题」是两种粒度，规则说不清哪个对。
  */
+/** 提示词的额外素材：都来自仓库本身，让模型贴合这个仓库的习惯而不是凭空发挥 */
+export interface CommitPromptOptions {
+  /** 仓库历史用过的 scope（来自 commit_scopes），模型优先复用，减少自造新 scope */
+  scopes?: string[];
+  /** 仓库 commit.template 的原文，只作结构参考 */
+  template?: string;
+}
+
 export function buildPrompt(
   diff: string,
   allowedTypes: string[],
   styleSamples: string[] = [],
   budget: number = MAX_DIFF_CHARS,
+  options: CommitPromptOptions = {},
 ): string {
   const allowed =
     allowedTypes.length > 0 ? allowedTypes.join("、") : "（本仓库未限制，按惯例选）";
   const { text, truncated } = shrinkDiff(diff, budget);
   const manifest = buildManifest(diff);
+  const scopes = (options.scopes ?? []).map((item) => item.trim()).filter((item) => item !== "");
+  const template = (options.template ?? "").trim().slice(0, 800);
+  const scopeRule =
+    scopes.length > 0
+      ? `- scope 只填一个模块名，优先从本仓库用过的 scope 里选：${scopes.join("、")}；都不合适时再按概览里的目录新起一个短名；拿不准就整个括号都不写；`
+      : "- scope 只填一个模块名（从概览里的目录判断）；拿不准就整个括号都不写；";
   return [
     "你是一个 Git 提交信息助手。根据本次改动写一条 Conventional Commits 风格的提交信息。",
     "",
     "格式：",
     "- 第一行是 header，形如 `<type>(<scope 可选>): <描述>`，整行**不超过 50 个字符**（一个汉字算 1 个字符，即约 25 个汉字；再长会在 git log 里被截断）；",
     `- type 必须且只能从下面列表里选一个，不要自创：${allowed}`,
-    "- scope 只填一个模块名（从概览里的目录判断）；拿不准就整个括号都不写；",
+    scopeRule,
     "",
     "内容：",
     "- 描述这次改动让项目多出了什么能力、或修掉了什么问题，而不是「改了哪几个文件」；",
@@ -680,6 +739,16 @@ export function buildPrompt(
           "",
           "本仓库最近的提交信息（照这个语气与粒度写，不要照抄内容）：",
           ...styleSamples.map((sample) => `- ${sample}`),
+        ]
+      : []),
+    ...(template
+      ? [
+          "",
+          "本仓库配置了提交模板，输出结构请尽量与它一致（第一行仍写成上面的 header 格式，不要照抄模板里的提示文字）：",
+          "模板里的固定脚注行（如 Signed-off-by / Refs / Closes / Fixes）由表单自动补上，输出时不要重复写脚注。",
+          "```",
+          template,
+          "```",
         ]
       : []),
     ...(manifest ? ["", manifest] : []),
@@ -759,9 +828,15 @@ export function buildGroupPrompt(
   diff: string,
   allowedTypes: string[],
   omitted: string[] = [],
+  scopes: string[] = [],
 ): string {
   const allowed =
     allowedTypes.length > 0 ? allowedTypes.join("、") : "（本仓库未限制，按惯例选）";
+  const scopeWords = scopes.map((item) => item.trim()).filter((item) => item !== "");
+  const scopeRule =
+    scopeWords.length > 0
+      ? `scope 可选、只填单个模块名，优先从本仓库用过的 scope 里选：${scopeWords.join("、")}；都不合适时再按目录新起一个短名；`
+      : "scope 可选、只填单个模块名；";
   const { text, truncated } = shrinkDiff(diff, GROUP_MAX_DIFF_CHARS);
   const fileLines = files.map((file) => `- ${file.path}（${describeFile(file)}）`);
   return [
@@ -774,7 +849,7 @@ export function buildGroupPrompt(
     "- 按功能点分组：新功能、修复、重构、文档、测试各自独立；同一个功能点涉及的文件放进同一组；",
     "- 一个文件里混了多个功能点也只能整文件归入一组（当前按文件拆分，不做行级拆分）；",
     "- 组的顺序就是提交顺序：被依赖的改动放前面，纯文档 / 测试跟在其服务的改动后面；",
-    "- 每组给一条 Conventional Commits 信息：type 从白名单选；scope 可选、只填单个模块名；header 不超过 50 个字符；描述写这组改动多出了什么能力，不要写「改了哪些文件」，也不要「优化代码」这类空话；",
+    `- 每组给一条 Conventional Commits 信息：type 从白名单选；${scopeRule}header 不超过 50 个字符；描述写这组改动多出了什么能力，不要写「改了哪些文件」，也不要「优化代码」这类空话；`,
     "- body 只在有多个独立改动时写，用有序列表分条（1. 2.），每条不超过 40 个字符，最多 3 条；否则给空字符串；",
     "- 组数尽量少，但不要把互不相干的功能点硬塞在一起。",
     "",
@@ -1030,4 +1105,25 @@ export function buildReleaseNotesPrompt(input: ReleaseNotesInput): string {
   lines.push("5. 不要加 emoji，不要写「由 AI 生成」之类的说明文字。");
   lines.push("6. 全部用中文，措辞粒度与清单里的描述保持一致。");
   return lines.join("\n");
+}
+
+/**
+ * 发布说明的微调提示词。接在首轮对话后面发，变更清单不用重发——
+ * 和提交信息的微调同一个思路：只改被点名的毛病，已写对的部分不重新摇。
+ */
+export function buildNotesRefinePrompt(kind: RefineKind): string {
+  if (kind === "shorter") {
+    return [
+      "上面这份发布说明太长了，请压缩得更简短。",
+      "要求：保留开头的概述与全部破坏性变更，各分组只留最有代表性的条目；",
+      "不要删除分组、不要新增清单里没有的内容、不要改变原有措辞的准确性。",
+      "只输出发布说明正文，不要解释。",
+    ].join("\n");
+  }
+  return [
+    "上面这份发布说明太笼统了，请写得更具体。",
+    "要求：点明每个条目具体改了哪个模块 / 哪个行为、解决了什么场景下的问题；",
+    "只使用变更清单里确实有的信息，不要编造数据或影响面；",
+    "仍然保持 `### 分组名` 与 `- ` 条目的 Markdown 结构，只输出发布说明正文，不要解释。",
+  ].join("\n");
 }

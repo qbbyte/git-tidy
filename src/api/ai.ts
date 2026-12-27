@@ -2,7 +2,9 @@ import { commitDiff } from "@/api/diff";
 import {
   budgetOf,
   buildGroupPrompt,
+  buildNotesRefinePrompt,
   buildPrompt,
+  buildRefinePrompt,
   buildReleaseNotesPrompt,
   buildRetryPrompt,
   normalizeEndpoint,
@@ -16,6 +18,7 @@ import {
   type GeneratedCommit,
   type GeneratedGroups,
   type GroupPromptFile,
+  type RefineKind,
   type ReleaseNotesInput,
 } from "@/lib/ai";
 import { aiApiKeyGet } from "@/api/prefs";
@@ -27,6 +30,7 @@ export type {
   GeneratedGroup,
   GeneratedGroups,
   GroupPromptFile,
+  RefineKind,
   ReleaseNotesInput,
 } from "@/lib/ai";
 
@@ -98,6 +102,62 @@ class EmptyReplyError extends Error {
   }
 }
 
+/** 调用方可选的钩子：流式增量与取消信号 */
+export interface ChatHooks {
+  /** 每收到一段增量回调一次，参数是**截至目前**的累计正文（不是这一片的增量） */
+  onDelta?: (text: string) => void;
+  /** 用户主动取消：触发后请求中断，以 AiCancelled 结束，且不计入失败用量 */
+  signal?: AbortSignal;
+}
+
+/** 用户主动取消生成（不是故障）：调用方应当静默处理，不弹报错 */
+export class AiCancelled extends Error {
+  constructor() {
+    super("已取消生成");
+    this.name = "AiCancelled";
+  }
+}
+
+/**
+ * 瞬时故障（限流 / 5xx / 网络抖动）：值得原样再试一次。
+ * 鉴权失败、400、超时不算——重试只会把真正的原因盖住，或者再白等一轮。
+ */
+class TransientError extends Error {
+  constructor(
+    message: string,
+    public readonly retryAfterMs = 0,
+  ) {
+    super(message);
+  }
+}
+
+const RETRY_DELAY_MS = 700;
+const MAX_RETRY_DELAY_MS = 5_000;
+
+/** 429 可能带 Retry-After（秒）；按它等，但夹在 0.7–5 秒之间，别把界面卡太久 */
+function retryDelayOf(err: TransientError): number {
+  return Math.min(MAX_RETRY_DELAY_MS, Math.max(RETRY_DELAY_MS, err.retryAfterMs));
+}
+
+/** 可被取消打断的等待 */
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new AiCancelled());
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new AiCancelled());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 
 /**
  * 真正发请求的唯一出口。校验、取 key、超时、错误脱敏都在这里，
@@ -112,6 +172,7 @@ async function chat(
   temperature: number,
   timeoutMs: number,
   purpose: AiUsagePurpose,
+  hooks?: ChatHooks,
 ): Promise<string> {
   // API key 不在通用偏好里，单独从 Rust 侧取——减少 key 在 IPC / 日志中的暴露面。
   // prefs_get 返回的 ai.apiKey 恒为空串，校验必须带上刚读到的那一份，
@@ -140,25 +201,53 @@ async function chat(
   const startedAt = performance.now();
   let output = "";
   let usage: TokenUsage | null = null;
+  let retried = false;
+  // 本次尝试已经流出的累计正文：取消时要按它估算已产生的 token
+  let partial = "";
+  const sink: ChatHooks = {
+    signal: hooks?.signal,
+    onDelta: (text) => {
+      partial = text;
+      hooks?.onDelta?.(text);
+    },
+  };
   try {
     for (;;) {
       try {
-        const res = await post(config, apiKey, payload, timeoutMs);
+        partial = "";
+        const res = await post(config, apiKey, payload, timeoutMs, sink);
         output = res.content;
         usage = res.usage;
         break;
       } catch (err) {
-        if (!(err instanceof UnknownParameter)) throw err;
-        // 只删服务端明确点名不认识的参数，每次重试删一个；两个都删了还报就照常抛
-        if (err.param in payload) {
-          delete payload[err.param];
+        if (hooks?.signal?.aborted || err instanceof AiCancelled) throw new AiCancelled();
+        if (err instanceof UnknownParameter) {
+          // 只删服务端明确点名不认识的参数，每次重试删一个；两个都删了还报就照常抛
+          if (err.param in payload) {
+            delete payload[err.param];
+            continue;
+          }
+          // 参数已经删过一次还报不认识：按普通 400 错误抛，别让内部异常类型漏到界面
+          throw new Error(`AI 返回 400：${err.message}`);
+        }
+        // 瞬时故障原样重试一次：429 / 5xx / 网络抖动重试一次通常就过去了
+        if (err instanceof TransientError && !retried) {
+          retried = true;
+          await pause(retryDelayOf(err), hooks?.signal);
           continue;
         }
-        // 参数已经删过一次还报不认识：按普通 400 错误抛，别让内部异常类型漏到界面
-        throw new Error(`AI 返回 400：${err.message}`);
+        throw err;
       }
     }
   } catch (err) {
+    if (err instanceof AiCancelled) {
+      // 取消时流里可能已经输出了一部分正文：服务端通常按已生成的 token 计费，
+      // 按估算记一条失败记录（界面会标「估算」），否则统计会少算；一点没出就不记，免得刷空记录
+      if (partial.trim()) {
+        recordUsage(config, purpose, messages, partial, null, startedAt, err);
+      }
+      throw err;
+    }
     // 正常回了响应却正文为空时，服务端可能已经计费（带了 usage），随失败记录一起保留
     recordUsage(
       config,
@@ -212,7 +301,9 @@ function recordUsage(
   error: unknown,
 ): void {
   const ok = error === null;
-  const billed = !ok && usage !== null;
+  // 取消时已经流出的正文同样按估算计费（服务端多半已按已生成 token 扣费）
+  const partialCancel = error instanceof AiCancelled && output.trim() !== "";
+  const billed = (!ok && usage !== null) || partialCancel;
   const message = ok ? "" : error instanceof Error ? error.message : String(error);
   const ts = Date.now();
   const record: AiUsageRecord = {
@@ -223,7 +314,7 @@ function recordUsage(
     endpointHost: endpointHostOf(config.endpoint),
     promptTokens: ok || billed ? (usage ? usage.promptTokens : estimatePromptTokens(messages)) : 0,
     completionTokens: ok || billed ? (usage ? usage.completionTokens : estimateTokens(output)) : 0,
-    estimated: ok && usage === null,
+    estimated: (ok || partialCancel) && usage === null,
     billed,
     durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
     ok,
@@ -312,8 +403,14 @@ async function post(
   apiKey: string,
   body: Record<string, unknown>,
   timeoutMs: number,
+  hooks?: ChatHooks,
 ): Promise<PostResult> {
   const controller = new AbortController();
+  const external = hooks?.signal;
+  if (external?.aborted) throw new AiCancelled();
+  const onExternalAbort = () => controller.abort();
+  external?.addEventListener("abort", onExternalAbort, { once: true });
+
   let timer: ReturnType<typeof setTimeout> | undefined;
   const restart = () => {
     if (timer !== undefined) clearTimeout(timer);
@@ -322,6 +419,7 @@ async function post(
   restart();
 
   const failure = (err: unknown) => {
+    if (external?.aborted || err instanceof AiCancelled) return new AiCancelled();
     if (err instanceof DOMException && err.name === "AbortError") {
       return new Error(`AI 请求超时（${timeoutMs / 1000} 秒没有收到新数据）`);
     }
@@ -342,7 +440,13 @@ async function post(
         body: JSON.stringify(body),
       });
     } catch (err) {
-      throw failure(err);
+      if (external?.aborted) throw new AiCancelled();
+      // 超时不重试（再等一轮只是白等）；连接层失败（连不上、DNS、连接被重置）多半是抖动
+      if (err instanceof DOMException && err.name === "AbortError") {
+        throw failure(err);
+      }
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new TransientError(`调用 AI 失败：${redactKey(reason, { ...config, apiKey })}`);
     }
 
     if (!response.ok) {
@@ -357,7 +461,14 @@ async function post(
           throw new UnknownParameter("stream_options", redacted);
         }
       }
-      throw new Error(`AI 返回 ${response.status}：${redacted}`);
+      const message = `AI 返回 ${response.status}：${redacted}`;
+      // 限流与网关 / 服务端临时故障值得原样再试一次
+      if (response.status === 429 || response.status >= 500) {
+        const header = response.headers.get("retry-after") ?? "";
+        const seconds = /^\d+$/.test(header.trim()) ? Number(header.trim()) : 0;
+        throw new TransientError(message, seconds * 1000);
+      }
+      throw new Error(message);
     }
 
     const streamed =
@@ -366,13 +477,14 @@ async function post(
     let usage: TokenUsage | null = null;
     try {
       if (streamed) {
-        const got = await readEventStream(response, restart);
+        const got = await readEventStream(response, restart, hooks?.onDelta);
         content = got.content;
         usage = got.usage;
       } else {
         const data = await response.json().catch(() => null);
         content = contentOf(data);
         usage = usageOf(data);
+        if (content) hooks?.onDelta?.(content);
       }
     } catch (err) {
       throw failure(err);
@@ -387,6 +499,7 @@ async function post(
     return { content, usage };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+    external?.removeEventListener("abort", onExternalAbort);
   }
 }
 
@@ -426,6 +539,7 @@ const DONE = Symbol("done");
 async function readEventStream(
   response: Response,
   restart: () => void,
+  onDelta?: (text: string) => void,
 ): Promise<{ content: string; usage: TokenUsage | null }> {
   const reader = response.body!.getReader();
   const decoder = new TextDecoder();
@@ -442,26 +556,34 @@ async function readEventStream(
       // 事件之间以空行分隔；一个事件可能横跨多个数据块，所以按空行切而不是按行切
       const events = buffer.split(/\r?\n\r?\n/);
       buffer = events.pop() ?? "";
+      let progressed = false;
       for (const event of events) {
         const piece = readEvent(event);
         if (piece === DONE) {
           finished = true;
           break;
         }
-        content += piece.text;
+        if (piece.text) {
+          content += piece.text;
+          progressed = true;
+        }
         if (piece.usage) usage = piece.usage;
       }
+      if (progressed) onDelta?.(content);
     }
     // 最后一个事件后面可能没有空行
     if (!finished && buffer.trim()) {
       const piece = readEvent(buffer);
       if (piece !== DONE) {
-        content += piece.text;
+        if (piece.text) {
+          content += piece.text;
+          onDelta?.(content);
+        }
         if (piece.usage) usage = piece.usage;
       }
     }
   } finally {
-    // 提前遇到 [DONE] 时 cancel 掉连接；已经读完则是个空操作
+    // 提前遇到 [DONE] 或取消时 cancel 掉连接；已经读完则是个空操作
     await reader.cancel().catch(() => undefined);
   }
   return { content: content.trim(), usage };
@@ -494,6 +616,28 @@ function readEvent(event: string): { text: string; usage: TokenUsage | null } | 
 }
 
 /**
+ * 一次生成留下的对话现场：首轮提示词 + 模型回答。
+ * 「更短 / 更具体」微调接在后面发，diff 不必重发，模型也记得自己刚才写了什么。
+ */
+export interface CommitConversation {
+  messages: ChatMessage[];
+  allowedTypes: string[];
+}
+
+export interface CommitGeneration {
+  result: GeneratedCommit;
+  conversation: CommitConversation;
+}
+
+export interface CommitRequestOptions {
+  /** 仓库历史用过的 scope，喂给提示词优先复用 */
+  scopes?: string[];
+  /** 仓库 commit.template 原文，只作结构参考 */
+  template?: string;
+  hooks?: ChatHooks;
+}
+
+/**
  * 单条提交信息：带上 diff 与 type 白名单，返回可直接填进表单的一组字段。
  *
  * `styleSamples` 是这个仓库最近的几条合规 subject，只作为语气与粒度的参照：
@@ -505,42 +649,94 @@ export async function requestCommitMessage(
   diff: string,
   allowedTypes: string[],
   styleSamples: string[] = [],
-): Promise<GeneratedCommit> {
+  options: CommitRequestOptions = {},
+): Promise<CommitGeneration> {
+  const { hooks } = options;
   const messages: ChatMessage[] = [
     {
       role: "user",
-      content: buildPrompt(diff, allowedTypes, styleSamples, budgetOf(config)),
+      content: buildPrompt(diff, allowedTypes, styleSamples, budgetOf(config), {
+        scopes: options.scopes,
+        template: options.template,
+      }),
     },
   ];
-  const first = settle(
-    parseCommitMessage(await chat(config, messages, 0.2, REQUEST_TIMEOUT_MS, "commit")),
+  const firstRaw = await chat(config, messages, 0.2, REQUEST_TIMEOUT_MS, "commit", hooks);
+  const first = settle(parseCommitMessage(firstRaw), allowedTypes);
+  const conversation: CommitConversation = {
+    messages: [...messages, { role: "assistant", content: firstRaw }],
     allowedTypes,
-  );
+  };
 
   const problem = reviewCommit(first);
-  if (problem === null) return first;
+  if (problem === null) return { result: first, conversation };
 
   // 只重试一次：连「照着示例写」都做不到的模型，问第三遍也只是多花一次钱。
   // 重试把上一轮的回答一起带回去——只发「你写得不对」，模型无从对照，只能瞎猜。
   try {
-    const again = await chat(
-      config,
-      [
-        ...messages,
-        { role: "assistant", content: first.raw },
-        { role: "user", content: buildRetryPrompt(first.raw, problem) },
-      ],
-      0.2,
-      REQUEST_TIMEOUT_MS,
-      "commit",
-    );
+    const retryMessages: ChatMessage[] = [
+      ...conversation.messages,
+      { role: "user", content: buildRetryPrompt(first.raw, problem) },
+    ];
+    const again = await chat(config, retryMessages, 0.2, REQUEST_TIMEOUT_MS, "commit", hooks);
     const second = settle(parseCommitMessage(again), allowedTypes);
     // 重写出来还是不成句，就退回第一版：重试是为了更好，不是为了走个流程
-    return second.type !== null && second.description !== "" ? second : first;
-  } catch {
+    const result = second.type !== null && second.description !== "" ? second : first;
+    return {
+      result,
+      conversation: {
+        messages: [...retryMessages, { role: "assistant", content: again }],
+        allowedTypes,
+      },
+    };
+  } catch (err) {
+    // 用户主动取消就把取消传出去，别把已经取消的结果当成功返回
+    if (err instanceof AiCancelled) throw err;
     // 重试失败不该把已经拿到的那一条一起扔掉
-    return first;
+    return { result: first, conversation };
   }
+}
+
+/**
+ * 连续微调时最多保留最近几条历史消息（不含首轮提示词）。
+ * 每轮都重发全部对话会让 token 随点击次数线性上涨，而超过两轮的上下文对「改短一点」已无帮助。
+ * 取奇数：`messages` 总长是偶数，去掉首轮后是 [assistant, user, assistant, ...] 的奇数长序列，
+ * 从尾部取奇数条仍然以 assistant 开头、以 assistant 结尾，接上新 user 消息后不会出现连续两条 user。
+ */
+const MAX_REFINE_HISTORY = 5;
+
+/**
+ * 保留首轮提示词（diff 在里面）和最近两轮问答。
+ */
+function trimHistory(messages: ChatMessage[]): ChatMessage[] {
+  if (messages.length <= MAX_REFINE_HISTORY + 1) return messages;
+  const [first, ...rest] = messages;
+  return [first, ...rest.slice(-MAX_REFINE_HISTORY)];
+}
+
+/**
+ * 基于上一轮结果做定向微调（更短 / 更具体）。复用对话现场而不是重新生成：
+ * 只改被点名的毛病，已经写对的部分不会被重摇一遍。
+ */
+export async function refineCommitMessage(
+  config: AiConfig,
+  conversation: CommitConversation,
+  kind: RefineKind,
+  hooks?: ChatHooks,
+): Promise<CommitGeneration> {
+  const messages: ChatMessage[] = [
+    ...trimHistory(conversation.messages),
+    { role: "user", content: buildRefinePrompt(kind) },
+  ];
+  const raw = await chat(config, messages, 0.2, REQUEST_TIMEOUT_MS, "commit", hooks);
+  const result = settle(parseCommitMessage(raw), conversation.allowedTypes);
+  return {
+    result,
+    conversation: {
+      messages: [...messages, { role: "assistant", content: raw }],
+      allowedTypes: conversation.allowedTypes,
+    },
+  };
 }
 
 /** 解析之后统一把 type 收敛进白名单。首次与重试共用，免得两边规则走岔 */
@@ -558,13 +754,16 @@ export async function requestCommitGroups(
   diff: string,
   allowedTypes: string[],
   omitted: string[] = [],
+  scopes: string[] = [],
+  hooks?: ChatHooks,
 ): Promise<GeneratedGroups> {
   const content = await chat(
     config,
-    [{ role: "user", content: buildGroupPrompt(files, diff, allowedTypes, omitted) }],
+    [{ role: "user", content: buildGroupPrompt(files, diff, allowedTypes, omitted, scopes) }],
     0.1,
     GROUP_TIMEOUT_MS,
     "split",
+    hooks,
   );
   const parsed = parseCommitGroups(content);
   if (parsed.groups.length === 0) {
@@ -582,6 +781,19 @@ export async function requestCommitGroups(
 }
 
 /**
+ * 一次发布说明生成留下的对话现场：首轮提示词（含变更清单）+ 模型回答。
+ * 「更短 / 更具体」微调接在后面发，清单不必重发。
+ */
+export interface ReleaseNotesConversation {
+  messages: ChatMessage[];
+}
+
+export interface ReleaseNotesGeneration {
+  text: string;
+  conversation: ReleaseNotesConversation;
+}
+
+/**
  * 让模型把结构化变更清单写成一份发布说明（用作附注标签的正文 / Release 说明）。
  *
  * 输入是**已经分好组、已经过滤掉不合规提交**的清单，不是整份 changelog 的 Markdown：
@@ -591,19 +803,43 @@ export async function requestCommitGroups(
 export async function requestReleaseNotes(
   config: AiConfig,
   input: ReleaseNotesInput,
-): Promise<string> {
-  const content = await chat(
-    config,
-    [{ role: "user", content: buildReleaseNotesPrompt(input) }],
-    0.3,
-    REQUEST_TIMEOUT_MS,
-    "release",
-  );
+  hooks?: ChatHooks,
+): Promise<ReleaseNotesGeneration> {
+  const messages: ChatMessage[] = [{ role: "user", content: buildReleaseNotesPrompt(input) }];
+  const content = await chat(config, messages, 0.3, REQUEST_TIMEOUT_MS, "release", hooks);
   const text = stripFence(content).trim();
   if (!text) {
     throw new Error("AI 没有返回内容，请重试或换一个模型");
   }
-  return text;
+  return {
+    text,
+    conversation: { messages: [...messages, { role: "assistant", content: text }] },
+  };
+}
+
+/**
+ * 发布说明的定向微调（更短 / 更具体）。复用上一轮对话，只改被点名的毛病，
+ * 不会把整份说明重新摇一遍。
+ */
+export async function refineReleaseNotes(
+  config: AiConfig,
+  conversation: ReleaseNotesConversation,
+  kind: RefineKind,
+  hooks?: ChatHooks,
+): Promise<ReleaseNotesGeneration> {
+  const messages: ChatMessage[] = [
+    ...trimHistory(conversation.messages),
+    { role: "user", content: buildNotesRefinePrompt(kind) },
+  ];
+  const raw = await chat(config, messages, 0.3, REQUEST_TIMEOUT_MS, "release", hooks);
+  const text = stripFence(raw).trim();
+  if (!text) {
+    throw new Error("AI 没有返回内容，请重试或换一个模型");
+  }
+  return {
+    text,
+    conversation: { messages: [...messages, { role: "assistant", content: text }] },
+  };
 }
 
 /** 模型爱把整段包进 ```markdown 围栏里；填进标签说明时那三个反引号是噪音 */
@@ -624,4 +860,53 @@ export async function stagedDiff(repoId: number): Promise<string> {
     throw new Error("暂存区没有改动：先 git add 要提交的文件，再让 AI 生成");
   }
   return diff;
+}
+
+/** 「测试连接」只发一句话，超时给短一点，别让人对着转圈等一分钟 */
+const PROBE_TIMEOUT_MS = 20_000;
+
+export interface AiProbeResult {
+  /** 往返耗时（毫秒） */
+  ms: number;
+  /** 模型实际回的内容（截断后用于界面显示） */
+  reply: string;
+}
+
+/**
+ * 「测试连接」：发一条最小的非流式对话，验证 Base URL、API Key 与模型名是否都通。
+ *
+ * 不写用量统计：这不是真实生成，不该在用量表里占一条记录。
+ * 参数退化（服务端不认 `enable_thinking`）与错误脱敏仍走与正式请求同一条 `post`。
+ */
+export async function probeAiConfig(config: AiConfig): Promise<AiProbeResult> {
+  const apiKey = (await aiApiKeyGet()).trim();
+  const invalid = validateConfig({ ...config, apiKey });
+  if (invalid) throw new Error(invalid);
+
+  const payload: Record<string, unknown> = {
+    model: config.model.trim(),
+    temperature: 0,
+    messages: [{ role: "user", content: "只回复 OK 两个字母，不要解释。" }],
+    stream: false,
+    enable_thinking: false,
+  };
+  const startedAt = performance.now();
+  for (;;) {
+    try {
+      const res = await post(config, apiKey, payload, PROBE_TIMEOUT_MS);
+      return {
+        ms: Math.round(performance.now() - startedAt),
+        reply: res.content.trim().replace(/\s+/g, " ").slice(0, 40),
+      };
+    } catch (err) {
+      if (err instanceof UnknownParameter) {
+        if (err.param in payload) {
+          delete payload[err.param];
+          continue;
+        }
+        throw new Error(`AI 返回 400：${err.message}`);
+      }
+      throw err;
+    }
+  }
 }
