@@ -6,7 +6,7 @@ use tauri::{AppHandle, Manager, State};
 use crate::error::GitError;
 use crate::store::paths::{self, Storage, StorageSource};
 use crate::store::prefs::{Preferences, Prefs};
-use crate::store::usage::{Usage, UsageRecord};
+use crate::store::usage::{Usage, UsageRecord, UsageTotals};
 
 /// 读个人偏好（需求 6.7 的第二层）。纯读，界面每次进设置页都能调。
 #[tauri::command]
@@ -127,6 +127,12 @@ pub async fn ai_usage_list(state: State<'_, Arc<Usage>>) -> Result<Vec<UsageReco
     Ok(state.inner().list())
 }
 
+/// 全部历史的累计用量：明细超过上限被裁剪后，累计仍从这里读。
+#[tauri::command]
+pub async fn ai_usage_totals(state: State<'_, Arc<Usage>>) -> Result<UsageTotals, GitError> {
+    Ok(state.inner().totals())
+}
+
 /// 记一条 AI 请求用量。请求由前端发出，所以由前端在拿到结果（或失败）后回调这里。
 #[tauri::command]
 pub async fn ai_usage_record(
@@ -139,13 +145,36 @@ pub async fn ai_usage_record(
         .map_err(GitError::internal)?
 }
 
-/// 清空本机 AI 用量记录。
+/// 清空本机 AI 用量记录（明细与累计一起清）。
 #[tauri::command]
 pub async fn ai_usage_clear(state: State<'_, Arc<Usage>>) -> Result<(), GitError> {
     let usage = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || usage.clear())
         .await
         .map_err(GitError::internal)?
+}
+
+/// 把界面生成的 CSV 写到用户用保存对话框选定的路径。
+/// 内容由前端按当前记录拼好；这里只负责校验路径并落盘，不碰仓库。
+#[tauri::command]
+pub async fn ai_usage_export(path: String, content: String) -> Result<(), GitError> {
+    let target = PathBuf::from(path.trim());
+    if target.as_os_str().is_empty() {
+        return Err(GitError::Internal("没有选择导出路径".into()));
+    }
+    if target.is_dir() {
+        return Err(GitError::Internal("选中的是一个目录，不是文件".into()));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(dir) = target.parent() {
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir).map_err(GitError::internal)?;
+            }
+        }
+        std::fs::write(&target, content.as_bytes()).map_err(GitError::internal)
+    })
+    .await
+    .map_err(GitError::internal)?
 }
 
 #[cfg(test)]

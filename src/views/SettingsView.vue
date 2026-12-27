@@ -19,8 +19,17 @@ import {
   type StorageSource,
   type ThemeMode,
 } from "@/api/prefs";
-import { aiUsageClear, aiUsageList, type AiUsagePurpose, type AiUsageRecord } from "@/api/usage";
+import {
+  aiUsageClear,
+  aiUsageExport,
+  aiUsageList,
+  aiUsageTotals,
+  type AiUsagePurpose,
+  type AiUsageRecord,
+  type AiUsageTotals,
+} from "@/api/usage";
 import { wrapError } from "@/api/client";
+import { dismissUsageWriteError, getUsageWriteError } from "@/api/ai";
 import { signConfigure, signStatus, type SignStatus } from "@/api/sign";
 import { useReposStore } from "@/stores/repos";
 import { MAX_DIFF_CHARS, validateConfig } from "@/lib/ai";
@@ -28,7 +37,7 @@ import { usePrefsStore } from "@/stores/prefs";
 import { checkForUpdate, updateEndpoint, type CheckResult } from "@/api/update";
 import { THEME_LABELS } from "@/composables/useTheme";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { SHORTCUTS, TAB_SHORTCUTS, formatKeys } from "@/shortcuts";
 import ArrowLeft from "@vicons/tabler/es/ArrowLeft";
 import Download from "@vicons/tabler/es/Download";
@@ -541,19 +550,39 @@ const aiKeyPath = computed(() => {
 /* ---------------- AI 用量统计 ---------------- */
 
 const usageRecords = ref<AiUsageRecord[]>([]);
+/** 全部历史累计（来自后端；明细超过上限被裁剪后累计也不缩水） */
+const usageTotals = ref<AiUsageTotals | null>(null);
 const usageLoading = ref(false);
 const usageClearing = ref(false);
+const usageExporting = ref(false);
+const usageCopied = ref(false);
 const usageError = ref<string | null>(null);
+const usageNotice = ref<string | null>(null);
+const usageWriteWarn = ref<string | null>(null);
+const usageShowAll = ref(false);
+/** 定时推进的"当前时间"：跨零点时「今日」窗口才会自己翻页 */
+const usageNow = ref(Date.now());
+let usageClockTimer: ReturnType<typeof setInterval> | undefined;
+let usageNoticeTimer: ReturnType<typeof setTimeout> | undefined;
+/** 读取序号：快速切页/清空时，慢的旧响应不能覆盖新状态 */
+let usageSeq = 0;
 
 async function loadUsage() {
+  const seq = ++usageSeq;
   usageLoading.value = true;
   usageError.value = null;
   try {
-    usageRecords.value = await aiUsageList();
+    const [records, totals] = await Promise.all([aiUsageList(), aiUsageTotals()]);
+    if (seq !== usageSeq) return;
+    usageRecords.value = records;
+    usageTotals.value = totals;
+    usageWriteWarn.value = getUsageWriteError();
+    usageNow.value = Date.now();
   } catch (err) {
+    if (seq !== usageSeq) return;
     usageError.value = `读取用量失败：${wrapError(err).message}`;
   } finally {
-    usageLoading.value = false;
+    if (seq === usageSeq) usageLoading.value = false;
   }
 }
 
@@ -565,17 +594,38 @@ watch(
   { immediate: true },
 );
 
+function showUsageNotice(text: string) {
+  usageNotice.value = text;
+  if (usageNoticeTimer !== undefined) clearTimeout(usageNoticeTimer);
+  usageNoticeTimer = setTimeout(() => {
+    usageNotice.value = null;
+    usageCopied.value = false;
+  }, 3000);
+}
+
 async function clearUsage() {
+  if (usageClearing.value) return;
+  // 作废还在路上的读取：清空后不能被旧响应把列表又填回来
+  usageSeq += 1;
+  usageLoading.value = false;
   usageClearing.value = true;
   usageError.value = null;
   try {
     await aiUsageClear();
     usageRecords.value = [];
+    usageTotals.value = null;
+    usageShowAll.value = false;
+    showUsageNotice("已清空本机用量记录");
   } catch (err) {
     usageError.value = `清空用量失败：${wrapError(err).message}`;
   } finally {
     usageClearing.value = false;
   }
+}
+
+function dismissUsageWarn() {
+  dismissUsageWriteError();
+  usageWriteWarn.value = null;
 }
 
 const USAGE_PURPOSE_LABELS: Record<AiUsagePurpose, string> = {
@@ -590,7 +640,8 @@ function purposeLabel(purpose: string): string {
 
 /** token 数展示：上万后缩写成 k/M，完整数字放 title 里 */
 function formatTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  // 999_950 起 k 四舍五入后会变成 "1000.0k"，提前进位到 M 显示成 1.00M
+  if (n >= 999_950) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 10_000) return `${(n / 1000).toFixed(1)}k`;
   return n.toLocaleString("zh-CN");
 }
@@ -598,31 +649,62 @@ function formatTokens(n: number): string {
 /**
  * 单价（每百万 token）只影响前端的费用估算，不必落进偏好文件：
  * 存 localStorage，货币单位随用户自己填，界面只显示 ≈ 数值。
+ * 结构是 `{ default, models }`；老版本的 `{ input, output }` 读进来当默认单价。
  */
 const PRICE_KEY = "git-tidy:ai-usage-price";
 
-function readPriceDraft(): { input: string; output: string } {
+interface PricePair {
+  input: string;
+  output: string;
+}
+
+interface PriceStore {
+  default: PricePair;
+  models: Record<string, PricePair>;
+}
+
+function normalizePricePair(raw: unknown): PricePair {
+  const obj = (raw && typeof raw === "object" ? raw : {}) as { input?: unknown; output?: unknown };
+  return {
+    input: typeof obj.input === "string" ? obj.input : "",
+    output: typeof obj.output === "string" ? obj.output : "",
+  };
+}
+
+function readPriceStore(): PriceStore {
+  const empty: PriceStore = { default: { input: "", output: "" }, models: {} };
   try {
-    const raw = JSON.parse(localStorage.getItem(PRICE_KEY) ?? "null") as {
-      input?: unknown;
-      output?: unknown;
-    } | null;
-    return {
-      input: typeof raw?.input === "string" ? raw.input : "",
-      output: typeof raw?.output === "string" ? raw.output : "",
-    };
+    const raw = JSON.parse(localStorage.getItem(PRICE_KEY) ?? "null") as Record<string, unknown> | null;
+    if (!raw || typeof raw !== "object") return empty;
+    // 老格式 { input, output }：当默认单价继续用
+    if ("input" in raw || "output" in raw) {
+      return { default: normalizePricePair(raw), models: {} };
+    }
+    const models: Record<string, PricePair> = {};
+    const rawModels = raw.models;
+    if (rawModels && typeof rawModels === "object") {
+      for (const [model, pair] of Object.entries(rawModels as Record<string, unknown>)) {
+        models[model] = normalizePricePair(pair);
+      }
+    }
+    return { default: normalizePricePair(raw.default), models };
   } catch {
-    return { input: "", output: "" };
+    return empty;
   }
 }
 
-const priceDraft = ref(readPriceDraft());
+const priceStore = ref<PriceStore>(readPriceStore());
 
 watch(
-  priceDraft,
+  priceStore,
   (value) => {
     try {
-      localStorage.setItem(PRICE_KEY, JSON.stringify(value));
+      // 两格都空的模型条目不存，读回来会沿用默认单价
+      const models: Record<string, PricePair> = {};
+      for (const [model, pair] of Object.entries(value.models)) {
+        if (pair.input.trim() || pair.output.trim()) models[model] = pair;
+      }
+      localStorage.setItem(PRICE_KEY, JSON.stringify({ default: value.default, models }));
     } catch {
       // 配额满 / 禁用存储：单价只是本页的估算辅助，存不下就算了
     }
@@ -637,56 +719,222 @@ function priceNumber(raw: string): number | null {
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
-const usagePrice = computed(() => ({
-  input: priceNumber(priceDraft.value.input),
-  output: priceNumber(priceDraft.value.output),
-}));
+/** 填了内容但不是合法数字（负数 / 字母 / 溢出）：输入框标红，不静默当空白 */
+function priceInvalid(raw: string): boolean {
+  return raw.trim() !== "" && priceNumber(raw) === null;
+}
 
-function summarizeUsage(records: AiUsageRecord[]) {
-  const price = usagePrice.value;
-  let failed = 0;
-  let estimated = 0;
-  let promptTokens = 0;
-  let completionTokens = 0;
-  for (const record of records) {
-    if (!record.ok) failed += 1;
-    if (record.estimated) estimated += 1;
-    promptTokens += record.promptTokens;
-    completionTokens += record.completionTokens;
-  }
-  const priced = price.input !== null || price.output !== null;
-  const cost = priced
-    ? (promptTokens / 1_000_000) * (price.input ?? 0) +
-      (completionTokens / 1_000_000) * (price.output ?? 0)
-    : null;
+function priceStatus(raw: string): "error" | undefined {
+  return priceInvalid(raw) ? "error" : undefined;
+}
+
+interface PriceNumbers {
+  input: number | null;
+  output: number | null;
+}
+
+function pairNumbers(pair: PricePair | undefined): PriceNumbers {
   return {
-    requests: records.length,
-    failed,
-    estimated,
-    promptTokens,
-    completionTokens,
-    cost,
+    input: pair ? priceNumber(pair.input) : null,
+    output: pair ? priceNumber(pair.output) : null,
   };
 }
 
+const defaultPrice = computed<PriceNumbers>(() => pairNumbers(priceStore.value.default));
+
+function pricePriced(price: PriceNumbers): boolean {
+  return price.input !== null || price.output !== null;
+}
+
+/** 模型自己的单价优先，按字段回退：只填了输出时输入仍沿用默认单价，不会按 0 算 */
+function priceForModel(model: string): PriceNumbers {
+  const own = pairNumbers(priceStore.value.models[model]);
+  return {
+    input: own.input ?? defaultPrice.value.input,
+    output: own.output ?? defaultPrice.value.output,
+  };
+}
+
+function costOf(promptTokens: number, completionTokens: number, price: PriceNumbers): number | null {
+  if (!pricePriced(price)) return null;
+  return (
+    (promptTokens / 1_000_000) * (price.input ?? 0) +
+    (completionTokens / 1_000_000) * (price.output ?? 0)
+  );
+}
+
+function setModelPrice(model: string, field: keyof PricePair, value: string) {
+  const current = priceStore.value.models[model] ?? { input: "", output: "" };
+  priceStore.value.models[model] = { ...current, [field]: value };
+}
+
+function hasModelPrice(model: string): boolean {
+  return pricePriced(pairNumbers(priceStore.value.models[model]));
+}
+
+function removeModelPrice(model: string) {
+  delete priceStore.value.models[model];
+}
+
+/** 出现过请求的模型 + 已经填过单价的模型，供分模型单价行使用 */
+const usageModelOptions = computed(() => {
+  const names = new Set<string>();
+  for (const record of usageRecords.value) {
+    if (record.model) names.add(record.model);
+  }
+  if (usageTotals.value) {
+    for (const name of Object.keys(usageTotals.value.byModel)) {
+      if (name) names.add(name);
+    }
+  }
+  for (const name of Object.keys(priceStore.value.models)) {
+    if (name) names.add(name);
+  }
+  return [...names].sort((a, b) => a.localeCompare(b));
+});
+
+const USAGE_RECENT_PREVIEW = 10;
+
+interface UsageSummary {
+  requests: number;
+  failed: number;
+  estimated: number;
+  promptTokens: number;
+  completionTokens: number;
+  cost: number | null;
+  unpriced: number;
+}
+
+function emptySummary(): UsageSummary {
+  return {
+    requests: 0,
+    failed: 0,
+    estimated: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    cost: null,
+    unpriced: 0,
+  };
+}
+
+function summarizeUsage(records: AiUsageRecord[]): UsageSummary {
+  const out = emptySummary();
+  for (const record of records) {
+    out.requests += 1;
+    if (!record.ok) out.failed += 1;
+    // 失败且服务端没给 usage 的请求不消耗 token；billed 的失败请求按服务端 usage 计
+    if (!record.ok && !record.billed) continue;
+    if (record.estimated) out.estimated += 1;
+    out.promptTokens += record.promptTokens;
+    out.completionTokens += record.completionTokens;
+    const price = priceForModel(record.model);
+    const part = costOf(record.promptTokens, record.completionTokens, price);
+    if (part === null) out.unpriced += 1;
+    else out.cost = (out.cost ?? 0) + part;
+  }
+  return out;
+}
+
+/** 后端累计结构（总计 / 单日 / 全部历史）都转成同一份摘要，费用按模型分桶分别算 */
+function summaryFromTotals(totals: AiUsageTotals): UsageSummary {
+  const out = emptySummary();
+  out.requests = totals.requests;
+  out.failed = totals.failed;
+  out.estimated = totals.estimated;
+  out.promptTokens = totals.promptTokens;
+  out.completionTokens = totals.completionTokens;
+  for (const [model, bucket] of Object.entries(totals.byModel)) {
+    const okRequests = Math.max(0, bucket.requests - bucket.failed);
+    if (okRequests === 0 && bucket.promptTokens + bucket.completionTokens === 0) continue;
+    const part = costOf(bucket.promptTokens, bucket.completionTokens, priceForModel(model));
+    if (part === null) {
+      if (okRequests > 0) out.unpriced += okRequests;
+    } else {
+      out.cost = (out.cost ?? 0) + part;
+    }
+  }
+  return out;
+}
+
+function mergeSummary(a: UsageSummary, b: UsageSummary): UsageSummary {
+  return {
+    requests: a.requests + b.requests,
+    failed: a.failed + b.failed,
+    estimated: a.estimated + b.estimated,
+    promptTokens: a.promptTokens + b.promptTokens,
+    completionTokens: a.completionTokens + b.completionTokens,
+    cost: a.cost === null ? b.cost : b.cost === null ? a.cost : a.cost + b.cost,
+    unpriced: a.unpriced + b.unpriced,
+  };
+}
+
+function usageDayKey(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+/** 以今天为最后一天，往前数 count 个本地日历日（含今天） */
+function usageWindow(count: number, today: Date): { keys: string[]; fromTs: number } {
+  const start = new Date(today);
+  start.setDate(start.getDate() - (count - 1));
+  const keys: string[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const d = new Date(start);
+    d.setDate(start.getDate() + i);
+    keys.push(usageDayKey(d));
+  }
+  return { keys, fromTs: start.getTime() };
+}
+
 const usagePeriods = computed(() => {
-  const now = Date.now();
-  const startOfDay = new Date(now);
-  startOfDay.setHours(0, 0, 0, 0);
-  const windows = [
-    { key: "today", label: "今日", from: startOfDay.getTime() },
-    { key: "week", label: "近 7 天", from: now - 7 * 24 * 60 * 60 * 1000 },
-    { key: "month", label: "近 30 天", from: now - 30 * 24 * 60 * 60 * 1000 },
-    { key: "all", label: "累计", from: 0 },
+  const today = new Date(usageNow.value);
+  today.setHours(0, 0, 0, 0);
+  const records = usageRecords.value;
+  const totals = usageTotals.value;
+  const byDay = totals?.byDay ?? {};
+
+  /**
+   * 周期统计走后端按天分桶（不受明细 2000 条上限影响）。
+   * 按天汇总上线前的旧明细没有 day 字段，它们不在 byDay 里，按时间单独补进来，不会重复算。
+   */
+  const windowSummary = (count: number): UsageSummary => {
+    const { keys, fromTs } = usageWindow(count, today);
+    if (!totals) return summarizeUsage(records.filter((record) => record.ts >= fromTs));
+    let acc = emptySummary();
+    for (const key of keys) {
+      const day = byDay[key];
+      if (day) acc = mergeSummary(acc, summaryFromTotals(day));
+    }
+    const legacy = records.filter((record) => !record.day && record.ts >= fromTs);
+    if (legacy.length) acc = mergeSummary(acc, summarizeUsage(legacy));
+    return acc;
+  };
+
+  return [
+    { key: "today", label: "今日", ...windowSummary(1) },
+    { key: "week", label: "近 7 天", ...windowSummary(7) },
+    { key: "month", label: "近 30 天", ...windowSummary(30) },
+    {
+      key: "all",
+      label: "累计",
+      ...(totals ? summaryFromTotals(totals) : summarizeUsage(records)),
+    },
   ];
-  return windows.map((window) => ({
-    key: window.key,
-    label: window.label,
-    ...summarizeUsage(usageRecords.value.filter((record) => record.ts >= window.from)),
-  }));
 });
 
 const usageByPurpose = computed(() => {
+  const totals = usageTotals.value;
+  if (totals) {
+    return Object.entries(totals.byPurpose)
+      .map(([key, bucket]) => ({
+        key,
+        label: purposeLabel(key),
+        requests: bucket.requests,
+        failed: bucket.failed,
+        tokens: bucket.promptTokens + bucket.completionTokens,
+      }))
+      .sort((a, b) => b.requests - a.requests || a.key.localeCompare(b.key));
+  }
   const buckets = new Map<
     string,
     { key: string; label: string; requests: number; failed: number; tokens: number }
@@ -702,29 +950,70 @@ const usageByPurpose = computed(() => {
     };
     bucket.requests += 1;
     if (!record.ok) bucket.failed += 1;
-    bucket.tokens += record.promptTokens + record.completionTokens;
+    if (record.ok || record.billed) {
+      bucket.tokens += record.promptTokens + record.completionTokens;
+    }
     buckets.set(key, bucket);
   }
   return [...buckets.values()].sort((a, b) => b.requests - a.requests);
 });
 
 const usageByModel = computed(() => {
-  const buckets = new Map<
-    string,
-    { model: string; requests: number; failed: number; tokens: number }
-  >();
-  for (const record of usageRecords.value) {
-    const model = record.model || "（未填模型名）";
-    const bucket = buckets.get(model) ?? { model, requests: 0, failed: 0, tokens: 0 };
-    bucket.requests += 1;
-    if (!record.ok) bucket.failed += 1;
-    bucket.tokens += record.promptTokens + record.completionTokens;
-    buckets.set(model, bucket);
+  const totals = usageTotals.value;
+  const rows: {
+    model: string;
+    rawModel: string;
+    requests: number;
+    failed: number;
+    promptTokens: number;
+    completionTokens: number;
+  }[] = [];
+  if (totals) {
+    for (const [rawModel, bucket] of Object.entries(totals.byModel)) {
+      rows.push({
+        model: rawModel || "（未填模型名）",
+        rawModel,
+        requests: bucket.requests,
+        failed: bucket.failed,
+        promptTokens: bucket.promptTokens,
+        completionTokens: bucket.completionTokens,
+      });
+    }
+  } else {
+    const buckets = new Map<string, (typeof rows)[number]>();
+    for (const record of usageRecords.value) {
+      const rawModel = record.model;
+      const bucket = buckets.get(rawModel) ?? {
+        model: rawModel || "（未填模型名）",
+        rawModel,
+        requests: 0,
+        failed: 0,
+        promptTokens: 0,
+        completionTokens: 0,
+      };
+      bucket.requests += 1;
+      if (!record.ok) bucket.failed += 1;
+      if (record.ok || record.billed) {
+        bucket.promptTokens += record.promptTokens;
+        bucket.completionTokens += record.completionTokens;
+      }
+      buckets.set(rawModel, bucket);
+    }
+    rows.push(...buckets.values());
   }
-  return [...buckets.values()].sort((a, b) => b.tokens - a.tokens || b.requests - a.requests);
+  return rows
+    .map((row) => ({
+      ...row,
+      tokens: row.promptTokens + row.completionTokens,
+      cost: costOf(row.promptTokens, row.completionTokens, priceForModel(row.rawModel)),
+    }))
+    .sort((a, b) => b.tokens - a.tokens || b.requests - a.requests);
 });
 
-const usageRecent = computed(() => usageRecords.value.slice(-10).reverse());
+const usageRecent = computed(() => {
+  const all = [...usageRecords.value].reverse();
+  return usageShowAll.value ? all : all.slice(0, USAGE_RECENT_PREVIEW);
+});
 
 function formatCost(value: number): string {
   if (value === 0) return "0";
@@ -739,7 +1028,7 @@ function formatDuration(ms: number): string {
 
 function formatUsageTime(ts: number): string {
   const d = new Date(ts);
-  const now = new Date();
+  const now = new Date(usageNow.value);
   const hh = String(d.getHours()).padStart(2, "0");
   const mm = String(d.getMinutes()).padStart(2, "0");
   const sameDay =
@@ -749,14 +1038,132 @@ function formatUsageTime(ts: number): string {
   return sameDay ? `${hh}:${mm}` : `${d.getMonth() + 1}-${d.getDate()} ${hh}:${mm}`;
 }
 
+function formatUsageDateTime(ts: number): string {
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 function recordTokens(record: AiUsageRecord): string {
-  if (!record.ok) return "—";
+  if (!record.ok && !record.billed) return "—";
   const total = record.promptTokens + record.completionTokens;
   return `${record.estimated ? "≈" : ""}${formatTokens(total)}`;
 }
 
 function recordTokensTitle(record: AiUsageRecord): string {
-  return `输入 ${record.promptTokens.toLocaleString("zh-CN")} · 输出 ${record.completionTokens.toLocaleString("zh-CN")} token${record.estimated ? "（估算）" : ""}`;
+  if (!record.ok && !record.billed) return "失败请求不计 token";
+  const base = `输入 ${record.promptTokens.toLocaleString("zh-CN")} · 输出 ${record.completionTokens.toLocaleString("zh-CN")} token${record.estimated ? "（估算）" : ""}`;
+  return record.ok ? base : `服务端已返回 usage，token 仍计入（${base}）`;
+}
+
+function recordTitle(record: AiUsageRecord): string {
+  const lines = [recordTokensTitle(record)];
+  lines.push(`端点：${record.endpointHost || "（未记录）"}`);
+  if (!record.ok && record.error) lines.push(`错误：${record.error}`);
+  return lines.join("\n");
+}
+
+function csvCell(value: unknown): string {
+  const text = value === null || value === undefined ? "" : String(value);
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function buildUsageCsv(): string {
+  const header = [
+    "时间",
+    "用途",
+    "模型",
+    "端点",
+    "输入token",
+    "输出token",
+    "估算",
+    "耗时ms",
+    "结果",
+    "费用估算",
+    "错误",
+  ];
+  const rows = usageRecords.value.map((record) => {
+    const cost =
+      record.ok || record.billed
+        ? costOf(record.promptTokens, record.completionTokens, priceForModel(record.model))
+        : null;
+    const status = record.ok ? "成功" : record.billed ? "失败（已计费）" : "失败";
+    return [
+      formatUsageDateTime(record.ts),
+      purposeLabel(record.purpose),
+      record.model,
+      record.endpointHost,
+      record.promptTokens,
+      record.completionTokens,
+      record.estimated ? "是" : "否",
+      record.durationMs,
+      status,
+      cost === null ? "" : formatCost(cost),
+      record.error ?? "",
+    ];
+  });
+  const lines = [header, ...rows].map((row) => row.map(csvCell).join(","));
+  // 明细只保留最近 2000 条，累计与周期统计来自后端按天/历史汇总，一并附在文件尾部
+  lines.push("");
+  lines.push(["汇总范围", "请求次数", "失败次数", "输入token", "输出token", "估算费用"].map(csvCell).join(","));
+  for (const period of usagePeriods.value) {
+    lines.push(
+      [
+        period.label,
+        period.requests,
+        period.failed,
+        period.promptTokens,
+        period.completionTokens,
+        period.cost === null ? "" : formatCost(period.cost),
+      ]
+        .map(csvCell)
+        .join(","),
+    );
+  }
+  return lines.join("\r\n");
+}
+
+async function copyUsageCsv() {
+  if (!usageRecords.value.length) return;
+  usageError.value = null;
+  try {
+    await navigator.clipboard.writeText(buildUsageCsv());
+    usageCopied.value = true;
+    showUsageNotice(`已复制 ${usageRecords.value.length} 条记录的 CSV`);
+  } catch (err) {
+    usageError.value = `复制 CSV 失败：${wrapError(err).message}`;
+  }
+}
+
+function usageCsvFileName(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `ai-usage-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}.csv`;
+}
+
+async function exportUsageCsv() {
+  if (!usageRecords.value.length || usageExporting.value) return;
+  // 先置忙再弹保存框：对话框打开期间连点不会弹出多个；内容也在点击时定格
+  usageExporting.value = true;
+  usageError.value = null;
+  const content = `\ufeff${buildUsageCsv()}`;
+  try {
+    const picked = await save({
+      defaultPath: usageCsvFileName(),
+      filters: [{ name: "CSV", extensions: ["csv"] }],
+    });
+    if (!picked) return;
+    await aiUsageExport(picked, content);
+    showUsageNotice(`已导出到 ${picked}`);
+  } catch (err) {
+    usageError.value = `导出 CSV 失败：${wrapError(err).message}`;
+  } finally {
+    usageExporting.value = false;
+  }
+}
+
+function tickUsageClock() {
+  usageNow.value = Date.now();
 }
 
 const storage = ref<StorageInfo | null>(null);
@@ -836,10 +1243,19 @@ onMounted(async () => {
   void ensureReleasesPage();
   void loadStorage();
   void loadSshConfigPath();
+  // 跨零点时「今日」统计要自己翻页：每分钟与窗口重新获得焦点时推进一次当前时间
+  tickUsageClock();
+  usageClockTimer = setInterval(tickUsageClock, 60_000);
+  window.addEventListener("focus", tickUsageClock);
+  document.addEventListener("visibilitychange", tickUsageClock);
 });
 
 onBeforeUnmount(() => {
   if (aiTimer !== undefined) saveAi();
+  if (usageClockTimer !== undefined) clearInterval(usageClockTimer);
+  if (usageNoticeTimer !== undefined) clearTimeout(usageNoticeTimer);
+  window.removeEventListener("focus", tickUsageClock);
+  document.removeEventListener("visibilitychange", tickUsageClock);
 });
 </script>
 
@@ -1445,27 +1861,55 @@ onBeforeUnmount(() => {
                   <n-button size="tiny" quaternary :loading="usageLoading" @click="loadUsage">
                     刷新
                   </n-button>
+                  <n-button
+                    size="tiny"
+                    quaternary
+                    :disabled="!usageRecords.length"
+                    @click="copyUsageCsv"
+                  >
+                    {{ usageCopied ? "已复制" : "复制 CSV" }}
+                  </n-button>
+                  <n-button
+                    size="tiny"
+                    quaternary
+                    :disabled="!usageRecords.length"
+                    :loading="usageExporting"
+                    @click="exportUsageCsv"
+                  >
+                    导出 CSV
+                  </n-button>
                   <n-popconfirm
                     positive-text="清空"
                     negative-text="取消"
-                    :disabled="usageRecords.length === 0"
+                    :disabled="!usageRecords.length && !usageTotals"
                     @positive-click="clearUsage"
                   >
                     <template #trigger>
                       <n-button
                         size="tiny"
                         quaternary
-                        :disabled="usageRecords.length === 0"
+                        :disabled="!usageRecords.length && !usageTotals"
                         :loading="usageClearing"
                       >
                         清空
                       </n-button>
                     </template>
-                    清空本机记录的全部 AI 请求用量？这一步没有撤销。
+                    清空本机记录的全部 AI 用量（明细与累计一起归零）？无法恢复，建议先导出 CSV。
                   </n-popconfirm>
                 </div>
               </div>
 
+              <div v-if="usageNotice" class="usage-notice">{{ usageNotice }}</div>
+
+              <n-alert
+                v-if="usageWriteWarn"
+                type="warning"
+                closable
+                class="usage-alert"
+                @close="dismissUsageWarn"
+              >
+                {{ usageWriteWarn }}
+              </n-alert>
               <n-alert v-if="usageError" type="warning" :bordered="false" class="usage-alert">
                 {{ usageError }}
               </n-alert>
@@ -1486,34 +1930,97 @@ onBeforeUnmount(() => {
                   <div class="up-meta">
                     <span v-if="period.failed">失败 {{ period.failed }}</span>
                     <span v-if="period.estimated">含估算</span>
-                    <span v-if="period.cost !== null">≈ {{ formatCost(period.cost) }}</span>
+                    <span
+                      v-if="period.cost !== null"
+                      :title="
+                        period.unpriced
+                          ? `有 ${period.unpriced} 条成功请求的模型未填单价，未计入费用`
+                          : '按单价估算'
+                      "
+                    >
+                      ≈ {{ formatCost(period.cost) }}
+                    </span>
                   </div>
                 </div>
               </div>
 
               <div class="usage-price">
-                <div class="up-label">单价（每百万 token，留空则不算费用）</div>
+                <div class="up-label">默认单价（每百万 token，留空则不算费用）</div>
                 <div class="usage-price-inputs">
                   <span class="price-tag">输入</span>
                   <n-input
-                    v-model:value="priceDraft.input"
+                    v-model:value="priceStore.default.input"
                     size="tiny"
                     placeholder="如 2"
                     class="price-input"
+                    :status="priceStatus(priceStore.default.input)"
+                    :title="priceInvalid(priceStore.default.input) ? '请输入非负数字，留空则不计这一项' : undefined"
                   />
                   <span class="price-tag">输出</span>
                   <n-input
-                    v-model:value="priceDraft.output"
+                    v-model:value="priceStore.default.output"
                     size="tiny"
                     placeholder="如 8"
                     class="price-input"
+                    :status="priceStatus(priceStore.default.output)"
+                    :title="priceInvalid(priceStore.default.output) ? '请输入非负数字，留空则不计这一项' : undefined"
                   />
+                </div>
+              </div>
+
+              <div v-if="usageModelOptions.length" class="usage-model-prices">
+                <div class="up-label">分模型单价（留空沿用默认）</div>
+                <div v-for="model in usageModelOptions" :key="model" class="model-price-row">
+                  <span class="split-name" :title="model">{{ model }}</span>
+                  <div class="usage-price-inputs">
+                    <span class="price-tag">输入</span>
+                    <n-input
+                      size="tiny"
+                      placeholder="默认"
+                      class="price-input"
+                      :value="priceStore.models[model]?.input ?? ''"
+                      :status="priceStatus(priceStore.models[model]?.input ?? '')"
+                      :title="
+                        priceInvalid(priceStore.models[model]?.input ?? '')
+                          ? '请输入非负数字，留空沿用默认单价'
+                          : undefined
+                      "
+                      @update:value="
+                        (value: string) => setModelPrice(model, 'input', value)
+                      "
+                    />
+                    <span class="price-tag">输出</span>
+                    <n-input
+                      size="tiny"
+                      placeholder="默认"
+                      class="price-input"
+                      :value="priceStore.models[model]?.output ?? ''"
+                      :status="priceStatus(priceStore.models[model]?.output ?? '')"
+                      :title="
+                        priceInvalid(priceStore.models[model]?.output ?? '')
+                          ? '请输入非负数字，留空沿用默认单价'
+                          : undefined
+                      "
+                      @update:value="
+                        (value: string) => setModelPrice(model, 'output', value)
+                      "
+                    />
+                    <n-button
+                      v-if="hasModelPrice(model)"
+                      size="tiny"
+                      quaternary
+                      class="price-reset"
+                      @click="removeModelPrice(model)"
+                    >
+                      清空
+                    </n-button>
+                  </div>
                 </div>
               </div>
 
               <div v-if="usageByPurpose.length || usageByModel.length" class="usage-split">
                 <div v-if="usageByPurpose.length" class="usage-split-col">
-                  <div class="up-label">按用途</div>
+                  <div class="up-label">按用途（全部历史）</div>
                   <div v-for="row in usageByPurpose" :key="row.key" class="split-row">
                     <span class="split-name">{{ row.label }}</span>
                     <span class="split-val">
@@ -1526,11 +2033,19 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
                 <div v-if="usageByModel.length" class="usage-split-col">
-                  <div class="up-label">按模型</div>
-                  <div v-for="row in usageByModel" :key="row.model" class="split-row">
-                    <span class="split-name" :title="row.model">{{ row.model }}</span>
-                    <span class="split-val">
-                      {{ row.requests }} 次 · {{ formatTokens(row.tokens) }} token
+                  <div class="up-label">按模型（全部历史）</div>
+                  <div v-for="row in usageByModel" :key="row.rawModel" class="split-row">
+                    <span class="split-name" :title="row.rawModel">{{ row.model }}</span>
+                    <span
+                      class="split-val"
+                      :title="`输入 ${row.promptTokens.toLocaleString('zh-CN')} · 输出 ${row.completionTokens.toLocaleString('zh-CN')} token${row.failed ? ` · 失败 ${row.failed}` : ''}${row.cost === null ? ' · 未填单价' : ''}`"
+                    >
+                      {{ row.requests }} 次<template v-if="row.failed">
+                        · 失败 {{ row.failed }}</template
+                      >
+                      · {{ formatTokens(row.tokens) }} token<template v-if="row.cost !== null">
+                        · ≈ {{ formatCost(row.cost) }}</template
+                      >
                     </span>
                   </div>
                 </div>
@@ -1547,9 +2062,10 @@ onBeforeUnmount(() => {
                 </div>
                 <div
                   v-for="(record, index) in usageRecent"
-                  :key="index"
+                  :key="`${record.ts}-${index}`"
                   class="recent-row"
                   :class="{ failed: !record.ok }"
+                  :title="recordTitle(record)"
                 >
                   <span class="recent-time">{{ formatUsageTime(record.ts) }}</span>
                   <span class="recent-purpose">{{ purposeLabel(record.purpose) }}</span>
@@ -1562,12 +2078,22 @@ onBeforeUnmount(() => {
                     {{ record.ok ? "成功" : "失败" }}
                   </span>
                 </div>
+                <button
+                  v-if="usageRecords.length > USAGE_RECENT_PREVIEW"
+                  type="button"
+                  class="usage-more"
+                  @click="usageShowAll = !usageShowAll"
+                >
+                  {{ usageShowAll ? "收起" : `展开全部（${usageRecords.length} 条）` }}
+                </button>
               </div>
 
               <div class="card-note">
                 只统计本机这个工具发出的请求（提交信息、拆分分组、发布说明），不含同一个 Key
-                在别处的消耗。记录存在数据目录下的 <code>ai_usage.jsonl</code>；token
-                优先取服务端返回的 usage，拿不到时按字符估算并标 ≈；单价只在本机换算展示。
+                在别处的消耗。明细存在数据目录下的 <code>ai_usage.jsonl</code>（最近 2000 条），
+                全部历史累计与按天汇总另存在 <code>ai_usage_totals.json</code>；失败请求只记次数、耗时与原因，不计
+                token（服务端已返回 usage 的仍按该数值计入）；token
+                优先取服务端返回的 usage，拿不到时按字符估算并标 ≈；单价只在本机换算展示，CSV 导出含明细与汇总。
               </div>
             </section>
           </template>
@@ -1955,13 +2481,23 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
 }
 
 .usage-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 4px;
+}
+
+.usage-notice {
+  margin: 2px 0 8px;
+  font-size: 11px;
+  color: var(--text-2);
+  word-break: break-all;
 }
 
 .usage-alert {
@@ -2044,6 +2580,38 @@ onBeforeUnmount(() => {
 .usage-price-inputs :deep(.price-input) {
   width: 78px;
   flex: none;
+}
+
+.usage-model-prices {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 0 12px;
+  border-top: 1px solid var(--border-soft);
+  padding-top: 10px;
+}
+
+.model-price-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 12px;
+}
+
+.model-price-row .split-name {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.model-price-row .usage-price-inputs {
+  flex: none;
+}
+
+.price-reset {
+  flex: none;
+  margin-left: -2px;
 }
 
 .usage-split {
@@ -2139,6 +2707,21 @@ onBeforeUnmount(() => {
 
 .recent-row.failed .recent-status {
   color: var(--warn-text);
+}
+
+.usage-more {
+  margin-top: 6px;
+  padding: 2px 0;
+  border: none;
+  background: none;
+  font: inherit;
+  font-size: 11px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.usage-more:hover {
+  color: var(--text-1);
 }
 
 @media (max-width: 1100px) {
