@@ -35,6 +35,7 @@ pub fn run() {
             // 校正到跟设置一致。写不进去不该拦着启动，设置页里会再报
             let _ = git::auth::sync_system(&prefs.get().ssh);
             app.manage(Arc::new(prefs));
+            app.manage(Arc::new(store::usage::Usage::load(&storage.data_dir)));
             app.manage(storage);
             // 提交图的泳道分配结果（§6.3）。纯内存、以 HEAD 的 sha 为键，
             // 提交/amend/reset 之后键自己就变了，丢了只是慢一次，不会画错
@@ -122,6 +123,9 @@ pub fn run() {
             commands::prefs::storage_clear_data_dir,
             commands::prefs::ai_api_key_get,
             commands::prefs::ai_api_key_set,
+            commands::prefs::ai_usage_list,
+            commands::prefs::ai_usage_record,
+            commands::prefs::ai_usage_clear,
             commands::auth::ssh_probe,
             commands::auth::ssh_config_path,
             commands::shell::shell_open_terminal,

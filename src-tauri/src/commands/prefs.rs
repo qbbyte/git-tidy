@@ -6,6 +6,7 @@ use tauri::{AppHandle, Manager, State};
 use crate::error::GitError;
 use crate::store::paths::{self, Storage, StorageSource};
 use crate::store::prefs::{Preferences, Prefs};
+use crate::store::usage::{Usage, UsageRecord};
 
 /// 读个人偏好（需求 6.7 的第二层）。纯读，界面每次进设置页都能调。
 #[tauri::command]
@@ -116,6 +117,33 @@ pub async fn ai_api_key_get(state: State<'_, Arc<Prefs>>) -> Result<String, GitE
 pub async fn ai_api_key_set(state: State<'_, Arc<Prefs>>, key: String) -> Result<(), GitError> {
     let prefs = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || prefs.set_api_key(&key))
+        .await
+        .map_err(GitError::internal)?
+}
+
+/// 本机 AI 用量记录，按时间从旧到新返回（最多 2000 条）。
+#[tauri::command]
+pub async fn ai_usage_list(state: State<'_, Arc<Usage>>) -> Result<Vec<UsageRecord>, GitError> {
+    Ok(state.inner().list())
+}
+
+/// 记一条 AI 请求用量。请求由前端发出，所以由前端在拿到结果（或失败）后回调这里。
+#[tauri::command]
+pub async fn ai_usage_record(
+    state: State<'_, Arc<Usage>>,
+    record: UsageRecord,
+) -> Result<(), GitError> {
+    let usage = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || usage.record(record))
+        .await
+        .map_err(GitError::internal)?
+}
+
+/// 清空本机 AI 用量记录。
+#[tauri::command]
+pub async fn ai_usage_clear(state: State<'_, Arc<Usage>>) -> Result<(), GitError> {
+    let usage = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || usage.clear())
         .await
         .map_err(GitError::internal)?
 }
