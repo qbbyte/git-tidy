@@ -19,6 +19,7 @@ import {
   type ReleaseNotesInput,
 } from "@/lib/ai";
 import { aiApiKeyGet } from "@/api/prefs";
+import { aiUsageRecord, type AiUsagePurpose, type AiUsageRecord } from "@/api/usage";
 
 export type {
   AiConfig,
@@ -54,18 +55,39 @@ const REQUEST_TIMEOUT_MS = 60_000;
 const GROUP_TIMEOUT_MS = 90_000;
 
 /**
- * 服务端明确不接受 `enable_thinking` 时用它跳出，由 `chat` 去掉这个参数重试一次。
- * 不并进普通错误：只有"参数不认识"才值得退化，限流 / 鉴权重试只会把真正的原因盖住。
+ * 服务端明确不接受某个可选参数（`enable_thinking` / `stream_options`）时用它跳出，
+ * 由 `chat` 去掉那个参数重试一次。不并进普通错误：只有"参数不认识"才值得退化，
+ * 限流 / 鉴权重试只会把真正的原因盖住。
  */
-class UnknownParameter extends Error {}
+type OptionalParam = "enable_thinking" | "stream_options";
+
+class UnknownParameter extends Error {
+  constructor(
+    public readonly param: OptionalParam,
+    detail: string,
+  ) {
+    super(detail);
+  }
+}
 
 /** 400 响应里同时出现参数名与"不认识"之类的措辞，才认作该参数不被支持 */
 const REJECTED_WORD =
-  "unknown|unrecogni\\w*|unsupported|unexpected|invalid|not supported|不支持|未知|无效";
-const PARAM_REJECTED = new RegExp(
-  `enable_thinking[^。.]{0,60}(?:${REJECTED_WORD})|(?:${REJECTED_WORD})[^。.]{0,60}enable_thinking`,
-  "i",
-);
+  "unknown|unrecogni\\w*|unsupported|unexpected|invalid|not supported|not permitted|extra input\\w*|extra field\\w*|additional propert\\w*|不支持|未知|无效|多余";
+function parmRejected(param: string): RegExp {
+  return new RegExp(
+    `(?:${param})[^。.]{0,60}(?:${REJECTED_WORD})|(?:${REJECTED_WORD})[^。.]{0,60}(?:${param})`,
+    "i",
+  );
+}
+const THINKING_REJECTED = parmRejected("enable_thinking");
+const STREAM_OPTIONS_REJECTED = parmRejected("stream_options|include_usage");
+
+/** 服务端返回的 token 计数。字段名各家兼容写法略有差异，解析时都认 */
+interface TokenUsage {
+  promptTokens: number;
+  completionTokens: number;
+}
+
 
 /**
  * 真正发请求的唯一出口。校验、取 key、超时、错误脱敏都在这里，
@@ -79,6 +101,7 @@ async function chat(
   messages: ChatMessage[],
   temperature: number,
   timeoutMs: number,
+  purpose: AiUsagePurpose,
 ): Promise<string> {
   // API key 不在通用偏好里，单独从 Rust 侧取——减少 key 在 IPC / 日志中的暴露面。
   // prefs_get 返回的 ai.apiKey 恒为空串，校验必须带上刚读到的那一份，
@@ -90,22 +113,115 @@ async function chat(
   const invalid = validateConfig({ ...config, apiKey });
   if (invalid) throw new Error(invalid);
 
-  const payload = {
+  const payload: Record<string, unknown> = {
     model: config.model.trim(),
     temperature,
     messages,
     stream: true,
+    // 让网关在流结束时补一块 usage（choices 为空）；不认这个参数的网关会在 400 里点名，
+    // 那时由下面的循环删掉再发一次，不拿"用量统计"去换一次原本能成功的请求
+    stream_options: { include_usage: true },
+    // 关闭思考模式：百炼等混合思考模型（deepseek-v4 系列、qwen3 系列）默认先吐一大段
+    // 思维链，长 diff 下光思考就能吃掉几十秒，把"写一条提交信息"这种格式化任务的等待
+    // 拖到超时。这是百炼的扩展参数；不认它的服务会在 400 里点名，那时去掉再发一次。
+    enable_thinking: false,
   };
 
-  // 关闭思考模式：百炼等混合思考模型（deepseek-v4 系列、qwen3 系列）默认先吐一大段
-  // 思维链，长 diff 下光思考就能吃掉几十秒，把"写一条提交信息"这种格式化任务的等待
-  // 拖到超时。这是百炼的扩展参数；不认它的服务会在 400 里点名，那时去掉再发一次。
+  const startedAt = performance.now();
+  let output = "";
+  let usage: TokenUsage | null = null;
   try {
-    return await post(config, apiKey, { ...payload, enable_thinking: false }, timeoutMs);
+    for (;;) {
+      try {
+        const res = await post(config, apiKey, payload, timeoutMs);
+        output = res.content;
+        usage = res.usage;
+        break;
+      } catch (err) {
+        if (!(err instanceof UnknownParameter)) throw err;
+        // 只删服务端明确点名不认识的参数，每次重试删一个；两个都删了还报就照常抛
+        if (err.param in payload) {
+          delete payload[err.param];
+          continue;
+        }
+        // 参数已经删过一次还报不认识：按普通 400 错误抛，别让内部异常类型漏到界面
+        throw new Error(`AI 返回 400：${err.message}`);
+      }
+    }
   } catch (err) {
-    if (!(err instanceof UnknownParameter)) throw err;
-    return await post(config, apiKey, payload, timeoutMs);
+    recordUsage(config, purpose, messages, "", null, startedAt, err);
+    throw err;
   }
+  recordUsage(config, purpose, messages, output, usage, startedAt, null);
+  return output;
+}
+
+/**
+ * 把一次逻辑调用的结果记到本机用量表里。
+ *
+ * 服务端回了 `usage` 就记准确值；没回（老网关 / 部分本地模型）就按字符估算并标 `estimated`，
+ * 界面上会把估算值单独标出来。记录失败只吞掉——用量统计不该让一次已经成功的生成报错。
+ */
+function recordUsage(
+  config: AiConfig,
+  purpose: AiUsagePurpose,
+  messages: ChatMessage[],
+  output: string,
+  usage: TokenUsage | null,
+  startedAt: number,
+  error: unknown,
+): void {
+  const ok = error === null;
+  const message = ok ? "" : error instanceof Error ? error.message : String(error);
+  const record: AiUsageRecord = {
+    ts: Date.now(),
+    purpose,
+    model: config.model.trim(),
+    endpointHost: endpointHostOf(config.endpoint),
+    promptTokens: usage ? usage.promptTokens : estimatePromptTokens(messages),
+    completionTokens: usage ? usage.completionTokens : ok ? estimateTokens(output) : 0,
+    estimated: usage === null,
+    durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+    ok,
+    error: ok ? null : message.slice(0, 300),
+  };
+  void aiUsageRecord(record).catch(() => undefined);
+}
+
+/** 只留主机名与端口：完整 URL 的查询串里可能带着 token，不该进用量文件 */
+function endpointHostOf(endpoint: string): string {
+  try {
+    return new URL(normalizeEndpoint(endpoint)).host;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * 粗略估算 token 数：汉字约 0.7 token/字，其它字符约 4 字符/token。
+ * 只在服务端没给 usage 时兜底，精度够看趋势，不适合用于对账。
+ */
+function estimateTokens(text: string): number {
+  let cjk = 0;
+  let other = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (
+      (code >= 0x2e80 && code <= 0x9fff) ||
+      (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0xff00 && code <= 0xffef)
+    ) {
+      cjk += 1;
+    } else {
+      other += 1;
+    }
+  }
+  return Math.ceil(cjk * 0.7 + other / 4);
+}
+
+function estimatePromptTokens(messages: ChatMessage[]): number {
+  // 每条消息按 OpenAI 的格式额外加几枚角色/分隔符 token
+  return messages.reduce((sum, message) => sum + estimateTokens(message.content) + 4, 2);
 }
 
 /**
@@ -114,12 +230,17 @@ async function chat(
  * 优先按 SSE 流读：只有服务端回 `text/event-stream` 才走流式，否则按普通 JSON 处理
  * （有的网关忽略 `stream: true`）。流式下每收到一块数据就重置空闲计时，总时长不设死。
  */
+interface PostResult {
+  content: string;
+  usage: TokenUsage | null;
+}
+
 async function post(
   config: AiConfig,
   apiKey: string,
   body: Record<string, unknown>,
   timeoutMs: number,
-): Promise<string> {
+): Promise<PostResult> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const restart = () => {
@@ -156,8 +277,13 @@ async function post(
       // 错误响应体多半很小，读完整再脱敏：网关经常把请求头（含 key）原样回显
       const detail = await response.text().catch(() => "");
       const redacted = redactKey(detail, { ...config, apiKey }).slice(0, 200);
-      if (response.status === 400 && PARAM_REJECTED.test(detail)) {
-        throw new UnknownParameter(redacted);
+      if (response.status === 400) {
+        if (THINKING_REJECTED.test(detail)) {
+          throw new UnknownParameter("enable_thinking", redacted);
+        }
+        if (STREAM_OPTIONS_REJECTED.test(detail)) {
+          throw new UnknownParameter("stream_options", redacted);
+        }
       }
       throw new Error(`AI 返回 ${response.status}：${redacted}`);
     }
@@ -165,11 +291,16 @@ async function post(
     const streamed =
       !!response.body && (response.headers.get("content-type") ?? "").includes("text/event-stream");
     let content: string;
+    let usage: TokenUsage | null = null;
     try {
       if (streamed) {
-        content = await readEventStream(response, restart);
+        const got = await readEventStream(response, restart);
+        content = got.content;
+        usage = got.usage;
       } else {
-        content = contentOf(await response.json().catch(() => null));
+        const data = await response.json().catch(() => null);
+        content = contentOf(data);
+        usage = usageOf(data);
       }
     } catch (err) {
       throw failure(err);
@@ -180,7 +311,7 @@ async function post(
     if (!content) {
       throw new Error("AI 返回为空，或响应不是 OpenAI 兼容格式，请检查 Base URL 与模型名");
     }
-    return content;
+    return { content, usage };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
@@ -193,6 +324,23 @@ function contentOf(data: unknown): string {
   return typeof raw === "string" ? raw.trim() : "";
 }
 
+/**
+ * 从响应（非流式整包或 SSE 的一块）里取 `usage`。
+ *
+ * OpenAI 兼容规范是 prompt_tokens / completion_tokens，部分网关用 input_tokens /
+ * output_tokens；两种都认，取不到返回 null（交给估算兜底）。
+ */
+function usageOf(data: unknown): TokenUsage | null {
+  const raw = (data as { usage?: Record<string, unknown> } | null)?.usage;
+  if (!raw || typeof raw !== "object") return null;
+  const count = (value: unknown): number | null =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : null;
+  const prompt = count(raw.prompt_tokens ?? raw.input_tokens);
+  const completion = count(raw.completion_tokens ?? raw.output_tokens);
+  if (prompt === null && completion === null) return null;
+  return { promptTokens: prompt ?? 0, completionTokens: completion ?? 0 };
+}
+
 /** SSE 的结束标记，用来和"这一段没有正文"（空串）区分开 */
 const DONE = Symbol("done");
 
@@ -202,11 +350,15 @@ const DONE = Symbol("done");
  * 每收到一块数据就重置空闲计时（`restart`）：首包晚到没关系，只要还在吐字就不该
  * abort。`reasoning_content`（思考过程）与心跳注释一律忽略——提交信息只要最终答案。
  */
-async function readEventStream(response: Response, restart: () => void): Promise<string> {
+async function readEventStream(
+  response: Response,
+  restart: () => void,
+): Promise<{ content: string; usage: TokenUsage | null }> {
   const reader = response.body!.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
   let content = "";
+  let usage: TokenUsage | null = null;
   let finished = false;
   try {
     while (!finished) {
@@ -223,24 +375,29 @@ async function readEventStream(response: Response, restart: () => void): Promise
           finished = true;
           break;
         }
-        content += piece;
+        content += piece.text;
+        if (piece.usage) usage = piece.usage;
       }
     }
     // 最后一个事件后面可能没有空行
     if (!finished && buffer.trim()) {
       const piece = readEvent(buffer);
-      if (piece !== DONE) content += piece;
+      if (piece !== DONE) {
+        content += piece.text;
+        if (piece.usage) usage = piece.usage;
+      }
     }
   } finally {
     // 提前遇到 [DONE] 时 cancel 掉连接；已经读完则是个空操作
     await reader.cancel().catch(() => undefined);
   }
-  return content.trim();
+  return { content: content.trim(), usage };
 }
 
-/** 解析一个 SSE 事件里的所有 `data:` 行，返回增量正文 / DONE / 空串。 */
-function readEvent(event: string): string | typeof DONE {
+/** 解析一个 SSE 事件里的所有 `data:` 行，返回增量正文与（可能出现的）usage。 */
+function readEvent(event: string): { text: string; usage: TokenUsage | null } | typeof DONE {
   let text = "";
+  let usage: TokenUsage | null = null;
   for (const line of event.split(/\r?\n/)) {
     if (!line.startsWith("data:")) continue; // 注释(:)、event:、id: 都不关心
     const data = line.slice(5).trim();
@@ -249,14 +406,18 @@ function readEvent(event: string): string | typeof DONE {
     try {
       const payload = JSON.parse(data) as {
         choices?: { delta?: { content?: unknown } }[];
+        usage?: unknown;
       };
       const delta = payload.choices?.[0]?.delta?.content;
       if (typeof delta === "string") text += delta;
+      // include_usage 的结束块通常 choices 为空、只带 usage，单独收下来
+      const got = usageOf(payload);
+      if (got) usage = got;
     } catch {
       // 半截 JSON / 网关自定义心跳：跳过这一行，别让一行坏数据打断整段流
     }
   }
-  return text;
+  return { text, usage };
 }
 
 /**
@@ -278,7 +439,10 @@ export async function requestCommitMessage(
       content: buildPrompt(diff, allowedTypes, styleSamples, budgetOf(config)),
     },
   ];
-  const first = settle(parseCommitMessage(await chat(config, messages, 0.2, REQUEST_TIMEOUT_MS)), allowedTypes);
+  const first = settle(
+    parseCommitMessage(await chat(config, messages, 0.2, REQUEST_TIMEOUT_MS, "commit")),
+    allowedTypes,
+  );
 
   const problem = reviewCommit(first);
   if (problem === null) return first;
@@ -295,6 +459,7 @@ export async function requestCommitMessage(
       ],
       0.2,
       REQUEST_TIMEOUT_MS,
+      "commit",
     );
     const second = settle(parseCommitMessage(again), allowedTypes);
     // 重写出来还是不成句，就退回第一版：重试是为了更好，不是为了走个流程
@@ -326,6 +491,7 @@ export async function requestCommitGroups(
     [{ role: "user", content: buildGroupPrompt(files, diff, allowedTypes, omitted) }],
     0.1,
     GROUP_TIMEOUT_MS,
+    "split",
   );
   const parsed = parseCommitGroups(content);
   if (parsed.groups.length === 0) {
@@ -358,6 +524,7 @@ export async function requestReleaseNotes(
     [{ role: "user", content: buildReleaseNotesPrompt(input) }],
     0.3,
     REQUEST_TIMEOUT_MS,
+    "release",
   );
   const text = stripFence(content).trim();
   if (!text) {
