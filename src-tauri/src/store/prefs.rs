@@ -369,6 +369,21 @@ impl Prefs {
     }
 }
 
+/// 主题模式。默认跟随系统。
+///
+/// `Sepia` 是第四个档位「羊皮纸」——暖黄的纸面色，前端在 `styles/tokens.ts` 里铺。
+/// 它和 `Light` 都走 Naive UI 的浅色 theme，区别只在 CSS 变量那层，所以这里必须是个
+/// 独立的值：解析成 palette 的逻辑在前端，Rust 只管把它原样存回去。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+    Sepia,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,19 +607,4 @@ mod tests {
         first.replace(next).expect("write");
         assert_eq!(first.get().fetch_interval_min, MAX_FETCH_INTERVAL_MIN);
     }
-}
-
-/// 主题模式。默认跟随系统。
-///
-/// `Sepia` 是第四个档位「羊皮纸」——暖黄的纸面色，前端在 `styles/tokens.ts` 里铺。
-/// 它和 `Light` 都走 Naive UI 的浅色 theme，区别只在 CSS 变量那层，所以这里必须是个
-/// 独立的值：解析成 palette 的逻辑在前端，Rust 只管把它原样存回去。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThemeMode {
-    #[default]
-    System,
-    Light,
-    Dark,
-    Sepia,
 }

@@ -26,10 +26,9 @@ pub fn base_from_remote(remote: &str) -> Option<Base> {
         Cow::Borrowed(s)
     } else if let Some(s) = raw.strip_prefix("ssh://") {
         Cow::Borrowed(s)
-    } else if let Some(s) = raw.strip_prefix("git://") {
-        Cow::Borrowed(s)
     } else {
-        return None;
+        let s = raw.strip_prefix("git://")?;
+        Cow::Borrowed(s)
     };
     let rest = rest.as_ref();
     let rest = rest.rsplit_once('@').map(|(_, tail)| tail).unwrap_or(rest);
