@@ -49,6 +49,28 @@ jobs:
           node-version: "24"
           cache: npm
 
+      # 版本号从 tag 同步：tag 是 v0.2.1，Cargo.toml / tauri.conf.json 里要写 0.2.1。
+      # 不同步的话安装包文件名与应用内 current_version() 会停在旧版本，检查更新会一直提示"有新版"
+      - name: Sync version from tag
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const version = process.env.TAG.replace(/^v/, "");
+            const edit = (file, pattern) => {
+              const text = fs.readFileSync(file, "utf8");
+              const next = text.replace(pattern, (_, a, b) => a + version + b);
+              if (next === text && !text.includes(version)) {
+                throw new Error("no version field in " + file);
+              }
+              fs.writeFileSync(file, next);
+            };
+            edit("src-tauri/Cargo.toml", /^(version\s*=\s*")[^"]+(")/m);
+            edit("src-tauri/tauri.conf.json", /("version"\s*:\s*")[^"]+(")/);
+          '
+
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
@@ -64,7 +86,9 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: "Git Tidy ${{ github.ref_name }}"
           releaseDraft: false
-          prerelease: true
+          # 必须是正式版：prerelease 会被 GitHub 排除在 /releases/latest 之外，
+          # 检查更新接口直接 404，每次发完都得手动改 Release label
+          prerelease: false
 
       # 绿色版：安装器解包后跑的就是这个 exe，构建完它已经在 target/release 里，
       # 不必再编译一次。打成 zip 是为了下载时保留文件名，也避免裸 exe 直接被
