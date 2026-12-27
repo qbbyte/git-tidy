@@ -29,7 +29,7 @@ import {
   type AiUsageTotals,
 } from "@/api/usage";
 import { wrapError } from "@/api/client";
-import { dismissUsageWriteError, getUsageWriteError } from "@/api/ai";
+import { dismissUsageWriteError, getUsageWriteError, probeAiConfig } from "@/api/ai";
 import { signConfigure, signStatus, type SignStatus } from "@/api/sign";
 import { useReposStore } from "@/stores/repos";
 import { MAX_DIFF_CHARS, validateConfig } from "@/lib/ai";
@@ -495,7 +495,7 @@ watch(
 /** key 落盘的失败单独一条：它不在 `prefsStore.error` 那条链上 */
 const aiKeyError = ref<string | null>(null);
 
-function saveAi() {
+async function saveAi() {
   if (aiTimer !== undefined) {
     clearTimeout(aiTimer);
     aiTimer = undefined;
@@ -512,11 +512,49 @@ function saveAi() {
   }));
   aiKeyError.value = null;
   // 草稿填齐不等于磁盘上写成功了：写失败必须出声，否则要到提交页发请求才暴露
-  aiApiKeySet(aiDraft.value.apiKey).catch((err: unknown) => {
+  try {
+    await aiApiKeySet(aiDraft.value.apiKey);
+  } catch (err: unknown) {
     const e = wrapError(err);
     aiKeyError.value = `API Key 没能写进磁盘：${e.message}（${e.code}）`;
-  });
+  }
 }
+
+/** 测试连接的最近一次结果；草稿一改就作废，免得拿旧结果当新配置的结论 */
+const aiProbeBusy = ref(false);
+const aiProbeResult = ref<{ ok: boolean; title: string; detail?: string } | null>(null);
+
+async function runAiProbe() {
+  if (aiProbeBusy.value) return;
+  aiProbeResult.value = null;
+  // 先把草稿落盘：测试读的是磁盘上的 key，刚敲完还没失焦时不能拿旧 key 去测
+  await saveAi();
+  aiProbeBusy.value = true;
+  try {
+    const got = await probeAiConfig(aiDraft.value);
+    aiProbeResult.value = {
+      ok: true,
+      title: `连接成功（${got.ms} ms）`,
+      detail: got.reply ? `模型回复：${got.reply}` : undefined,
+    };
+  } catch (err) {
+    aiProbeResult.value = {
+      ok: false,
+      title: "连接失败",
+      detail: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    aiProbeBusy.value = false;
+  }
+}
+
+watch(
+  aiDraft,
+  () => {
+    aiProbeResult.value = null;
+  },
+  { deep: true },
+);
 
 function setAi(field: keyof AiConfig, value: string) {
   aiDraft.value = { ...aiDraft.value, [field]: value };
@@ -1952,6 +1990,33 @@ onBeforeUnmount(() => {
                   />
                 </div>
               </div>
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">测试连接</div>
+                  <div class="row-desc">
+                    发一条最小请求，验证地址、Key 与模型名是否都通；不计入用量统计。
+                  </div>
+                </div>
+                <div class="row-control wide">
+                  <n-button
+                    size="small"
+                    :loading="aiProbeBusy"
+                    :disabled="!prefs"
+                    @click="runAiProbe"
+                  >
+                    测试连接
+                  </n-button>
+                </div>
+              </div>
+              <n-alert
+                v-if="aiProbeResult"
+                :type="aiProbeResult.ok ? 'success' : 'error'"
+                :bordered="false"
+                :title="aiProbeResult.title"
+                class="probe-alert"
+              >
+                <pre v-if="aiProbeResult.detail" class="probe-msg">{{ aiProbeResult.detail }}</pre>
+              </n-alert>
               <div class="result">
                 <n-alert v-if="aiKeyError" type="error" :bordered="false">{{ aiKeyError }}</n-alert>
                 <n-alert v-else-if="aiIssue" type="warning" :bordered="false">{{ aiIssue }}</n-alert>
