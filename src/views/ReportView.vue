@@ -228,36 +228,47 @@ function when(unixSeconds: number) {
   return dayjs(unixSeconds * 1000).format("YYYY-MM-DD HH:mm");
 }
 
-async function load() {
-  if (repoId.value === null) return;
+/** 三份数据各自一个序号：快速切仓库/改口径时，旧请求的慢响应不许盖掉新数据 */
+let loadSeq = 0;
+let activitySeq = 0;
+let heatSeq = 0;
+
+/** 返回是否成功：失败时不写 key，切走再切回还能自动重试 */
+async function load(): Promise<boolean> {
+  if (repoId.value === null) return false;
+  const mine = ++loadSeq;
   loading.value = true;
   error.value = null;
   try {
     const got = await complianceReport(repoId.value, rev.value);
-    if (repoId.value === null) return;
+    if (mine !== loadSeq) return false;
     report.value = got;
     reasonFilter.value = null;
+    return true;
   } catch (err) {
-    error.value = asError(err);
+    if (mine === loadSeq) error.value = asError(err);
+    return false;
   } finally {
-    loading.value = false;
+    if (mine === loadSeq) loading.value = false;
   }
 }
 
-async function loadActivity() {
-  if (repoId.value === null) return;
+async function loadActivity(): Promise<boolean> {
+  if (repoId.value === null) return false;
+  const mine = ++activitySeq;
   activityLoading.value = true;
   activityError.value = null;
   const since = SINCE_PRESET[activityPreset.value];
   try {
     const got = await commitActivity(repoId.value, rev.value, since || undefined);
-    // 期间切了仓库就把结果丢掉，否则统计会挂在错的仓库上
-    if (repoId.value === null) return;
+    if (mine !== activitySeq) return false;
     activity.value = got;
+    return true;
   } catch (err) {
-    activityError.value = asError(err);
+    if (mine === activitySeq) activityError.value = asError(err);
+    return false;
   } finally {
-    activityLoading.value = false;
+    if (mine === activitySeq) activityLoading.value = false;
   }
 }
 
@@ -265,18 +276,21 @@ async function loadActivity() {
  * 热力图单独拉一次"近一年"的数据，和左侧预设解耦（见上方注释）。
  * `"1 year ago"` 是 git 自己的口语，与历史页的 `--since` 同源，两边不会各算各的。
  */
-async function loadHeat() {
-  if (repoId.value === null) return;
+async function loadHeat(): Promise<boolean> {
+  if (repoId.value === null) return false;
+  const mine = ++heatSeq;
   heatLoading.value = true;
   heatError.value = null;
   try {
     const got = await commitActivity(repoId.value, rev.value, "1 year ago");
-    if (repoId.value === null) return;
+    if (mine !== heatSeq) return false;
     heat.value = got;
+    return true;
   } catch (err) {
-    heatError.value = asError(err);
+    if (mine === heatSeq) heatError.value = asError(err);
+    return false;
   } finally {
-    heatLoading.value = false;
+    if (mine === heatSeq) heatLoading.value = false;
   }
 }
 
@@ -297,8 +311,9 @@ function loadComplianceIfNeeded() {
   const k = scopeKey();
   if (complianceKey.value === k) return;
   void (async () => {
-    await load();
-    complianceKey.value = repoId.value === null ? null : k;
+    const ok = await load();
+    // 失败不写 key：切走再切回来能自动重试；期间切了仓库也别把旧口径的 key 写进来
+    if (ok && scopeKey() === k) complianceKey.value = k;
   })();
 }
 
@@ -306,8 +321,8 @@ function loadActivityIfNeeded() {
   const k = `${scopeKey()}|${activityPreset.value}`;
   if (activityKey.value === k) return;
   void (async () => {
-    await loadActivity();
-    activityKey.value = repoId.value === null ? null : k;
+    const ok = await loadActivity();
+    if (ok && `${scopeKey()}|${activityPreset.value}` === k) activityKey.value = k;
   })();
 }
 
@@ -315,8 +330,8 @@ function loadHeatIfNeeded() {
   const k = scopeKey();
   if (heatKey.value === k) return;
   void (async () => {
-    await loadHeat();
-    heatKey.value = repoId.value === null ? null : k;
+    const ok = await loadHeat();
+    if (ok && scopeKey() === k) heatKey.value = k;
   })();
 }
 
@@ -358,9 +373,12 @@ function asError(err: unknown) {
 }
 
 onMounted(async () => {
-  if (repoId.value === null) return;
+  const id = repoId.value;
+  if (id === null) return;
   try {
-    revisions.value = await complianceRevisions(repoId.value);
+    const got = await complianceRevisions(id);
+    // 候选区间回来时已经切了仓库就别套到新仓库的头上
+    if (repoId.value === id) revisions.value = got;
   } catch {
     // 候选区间取不到不是错误：默认 HEAD 照样能统计
   }
@@ -373,6 +391,19 @@ watch([repoId, rev], () => {
   activityKey.value = null;
   heatKey.value = null;
   ensureViewLoaded();
+});
+
+// 切仓库：候选区间与当前 rev 都属于上一个仓库，回到 HEAD 并重取候选
+watch(repoId, async (id) => {
+  revisions.value = ["HEAD"];
+  if (rev.value !== "HEAD") rev.value = "HEAD";
+  if (id === null) return;
+  try {
+    const got = await complianceRevisions(id);
+    if (repoId.value === id) revisions.value = got;
+  } catch {
+    // 候选区间取不到不是错误：默认 HEAD 照样能统计
+  }
 });
 
 // 切 tab：只补取「当前视图还没取过」的那份，已经有的不重复拉
