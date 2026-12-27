@@ -11,9 +11,10 @@
 //! 全部标记完成之后才 `git add`，续跑按中断态分派（§7.13「收尾」）：
 //! merge 用 `-c core.editor=true git commit`，rebase/cherry-pick 用 `--continue`。
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::process;
 use super::refs::Interrupt;
@@ -400,6 +401,9 @@ pub fn resolve(repo: &Path, path: &str, how: Resolution) -> Result<(), GitError>
     }) {
         return resolve_rename_rename(repo, &card, how);
     }
+    // 先把未合并条目留一份快照：`git add` 之后索引里就没有 stage 了，
+    // 想在操作收尾前退回未解决只能靠它
+    remember_unmerged(repo, path);
     // 子模块指针不能走"写文件 + add"：它在工作区里是个目录（或根本不存在），
     // `:3:sub` 这种取法对 gitlink 也不成立。只能直接改索引里的那一条。
     if let Some(resolved) = resolve_gitlink(repo, path, &how)? {
@@ -503,6 +507,7 @@ fn resolve_gitlink(repo: &Path, path: &str, how: &Resolution) -> Result<Option<(
 /// 这样解决完之后 `status` 与手搓 git 的结果完全一致。
 pub fn accept_deletion(repo: &Path, path: &str) -> Result<(), GitError> {
     let target = absolute(repo, path)?;
+    remember_unmerged(repo, path);
     // Windows 上文件可能被别的进程占着，删不掉就说清楚，别把索引先改了留下不一致
     if target.exists() {
         std::fs::remove_file(&target)
@@ -981,7 +986,136 @@ pub fn save_draft(repo: &Path, path: &str, text: &str) -> Result<(), GitError> {
 /// JS 字符串回传反而有换行符被规整掉的风险。
 pub fn mark_resolved(repo: &Path, path: &str) -> Result<(), GitError> {
     absolute(repo, path)?;
+    remember_unmerged(repo, path);
     process::run(Some(repo), &["add", "-A", "--", path])?.expect_success()?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- 撤销已解决的冲突
+
+/// 解决前索引里的未合并条目。`git add` 之后它们就从索引里消失了，
+/// 想在操作还没收尾前把文件退回"未解决"，只能靠当时留下的这份快照。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SnapshotEntry {
+    mode: String,
+    oid: String,
+    stage: u8,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ConflictSnapshot {
+    entries: Vec<SnapshotEntry>,
+}
+
+/// 快照放在 git 目录下：跟着仓库走、不污染工作区，也不进版本库。
+const SNAPSHOT_FILE: &str = "git-tidy/conflict-snapshots.json";
+
+fn snapshot_path(repo: &Path) -> Result<std::path::PathBuf, GitError> {
+    let out = process::run(Some(repo), &["rev-parse", "--absolute-git-dir"])?.expect_success()?;
+    Ok(Path::new(out.trim()).join(SNAPSHOT_FILE))
+}
+
+fn read_snapshots(repo: &Path) -> BTreeMap<String, ConflictSnapshot> {
+    snapshot_path(repo)
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_snapshots(repo: &Path, map: &BTreeMap<String, ConflictSnapshot>) -> Result<(), GitError> {
+    let path = snapshot_path(repo)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(GitError::internal)?;
+    }
+    let body = serde_json::to_string(map).map_err(GitError::internal)?;
+    std::fs::write(&path, body).map_err(GitError::internal)
+}
+
+/// 操作收尾或中止后清掉全部快照：它们只对当次中断有效，
+/// 留着会在下一次合并里被当成可撤销的记录误用。
+pub fn clear_snapshots(repo: &Path) {
+    if let Ok(path) = snapshot_path(repo) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// 在 `git add` 之前记下这个路径的未合并条目。快照只是撤销用的辅助信息，
+/// 写不进去不该挡住解决本身，所以这里不返回错误。
+fn remember_unmerged(repo: &Path, path: &str) {
+    let Ok(out) = process::run(Some(repo), &["ls-files", "-u", "-z", "--", path]) else {
+        return;
+    };
+    if !out.success {
+        return;
+    }
+    let Ok(entries) = parse_unmerged(&out.stdout) else {
+        return;
+    };
+    if entries.is_empty() {
+        return;
+    }
+    let snapshot = ConflictSnapshot {
+        entries: entries
+            .into_iter()
+            .map(|entry| SnapshotEntry {
+                mode: entry.mode,
+                oid: entry.oid,
+                stage: entry.stage,
+            })
+            .collect(),
+    };
+    let mut map = read_snapshots(repo);
+    map.insert(path.to_string(), snapshot);
+    let _ = write_snapshots(repo, &map);
+}
+
+/// 把一个已经解决（`git add` 过）的文件退回未解决状态：写回索引里的 stage 条目，
+/// 再按三方内容重建工作区里的冲突草稿。
+///
+/// 只在中断态还在时可用——操作收尾后再把文件拉回未合并，仓库会停在一个 git 自己不认的状态。
+/// 双改名（一张卡片三个路径）解决前没留快照，这里会明确拒绝而不是恢复一半。
+pub fn undo_resolved(repo: &Path, path: &str) -> Result<(), GitError> {
+    absolute(repo, path)?;
+    let mut map = read_snapshots(repo);
+    let Some(snapshot) = map.get(path).cloned() else {
+        return Err(GitError::NotClean {
+            detail: format!("{path} 没有可撤销的解决记录（可能已经撤销，或是在别处解决的）"),
+        });
+    };
+    if super::refs::interrupt(repo)?.kind == Interrupt::None {
+        return Err(GitError::NotClean {
+            detail: "当前没有进行中的合并 / 变基操作，不能再把文件退回未解决状态".into(),
+        });
+    }
+    let current =
+        process::run(Some(repo), &["ls-files", "-u", "-z", "--", path])?.expect_success()?;
+    if !parse_unmerged(&current)?.is_empty() {
+        return Err(GitError::NotClean {
+            detail: format!("{path} 目前已经是未解决状态，不需要恢复"),
+        });
+    }
+
+    let zero = "0".repeat(40);
+    let mut input = format!("0 {zero}\t{path}\n");
+    for entry in &snapshot.entries {
+        input.push_str(&format!(
+            "{} {} {}\t{path}\n",
+            entry.mode, entry.oid, entry.stage
+        ));
+    }
+    process::run_bytes(Some(repo), &["update-index", "--index-info"], input.as_bytes())?
+        .expect_success()?;
+    // 子模块是 gitlink（工作区里是目录），没有可重写的冲突草稿
+    let gitlink = snapshot
+        .entries
+        .iter()
+        .any(|entry| entry.mode == SUBMODULE_MODE);
+    if !gitlink {
+        process::run(Some(repo), &["checkout", "-m", "--", path])?.expect_success()?;
+    }
+    map.remove(path);
+    let _ = write_snapshots(repo, &map);
     Ok(())
 }
 
@@ -2339,6 +2473,53 @@ mod tests {
             "第一行\n收尾\n第三行\n",
             "标记已解决不改写正文"
         );
+    }
+
+    #[test]
+    fn undo_resolved_restores_index_stages_and_conflict_draft() {
+        let (_dir, path) = content_conflict();
+        let before = list(&path).expect("列表");
+        let ours = before[0].sides.ours.as_ref().and_then(|s| s.text.clone()).expect("ours");
+        let theirs = before[0].sides.theirs.as_ref().and_then(|s| s.text.clone()).expect("theirs");
+
+        resolve(&path, "a.txt", Resolution::Ours).expect("采用我方");
+        assert!(list(&path).expect("列表").is_empty(), "解决后不再有未合并条目");
+        assert_eq!(std::fs::read_to_string(path.join("a.txt")).expect("读回"), ours);
+
+        undo_resolved(&path, "a.txt").expect("撤销解决");
+        let cards = list(&path).expect("列表");
+        assert_eq!(cards.len(), 1, "文件应回到未解决状态");
+        assert_eq!(cards[0].path, "a.txt");
+        assert_eq!(cards[0].kind, ConflictKind::Content);
+        assert_eq!(
+            cards[0].sides.ours.as_ref().and_then(|s| s.text.clone()).expect("ours"),
+            ours,
+            "三个 stage 都要原样恢复"
+        );
+        assert_eq!(
+            cards[0].sides.theirs.as_ref().and_then(|s| s.text.clone()).expect("theirs"),
+            theirs
+        );
+        let draft = std::fs::read_to_string(path.join("a.txt")).expect("读回");
+        assert!(draft.contains("<<<<<<<"), "工作区应重新有冲突标记：{draft}");
+
+        assert!(undo_resolved(&path, "a.txt").is_err(), "重复撤销要报错而不是弄乱索引");
+    }
+
+    #[test]
+    fn undo_resolved_works_for_mark_resolved_and_rejects_unknown_paths() {
+        let (_dir, path) = content_conflict();
+        save_draft(&path, "a.txt", "第一行\n手改\n第三行\n").expect("写草稿");
+        mark_resolved(&path, "a.txt").expect("标记已解决");
+        assert!(list(&path).expect("列表").is_empty());
+
+        undo_resolved(&path, "a.txt").expect("撤销标记");
+        assert_eq!(list(&path).expect("列表").len(), 1);
+        let draft = std::fs::read_to_string(path.join("a.txt")).expect("读回");
+        assert!(draft.contains("<<<<<<<"), "撤销后恢复冲突草稿：{draft}");
+
+        let err = undo_resolved(&path, "never-resolved.txt").expect_err("没有快照要报错");
+        assert!(format!("{err:?}").contains("没有可撤销"), "{err:?}");
     }
 
     fn rename_rename_conflict() -> (tempfile::TempDir, std::path::PathBuf) {

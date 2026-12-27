@@ -124,10 +124,33 @@ function onRowDblClick(c: Conflict) {
 // ---------------------------------------------------------------- 合并工具态
 
 type BlockChoice = "ours" | "theirs" | "both";
+type Side = "ours" | "theirs";
+/** 冲突块内按行取舍：side 侧的 [from, to) 行（块内 0-based 行号） */
+interface LinePick {
+  side: Side;
+  from: number;
+  to: number;
+}
 
 const mergePath = ref<string | null>(null);
 const mergeBlocks = ref<MergeBlock[]>([]);
 const choices = reactive(new Map<number, BlockChoice>());
+/** 冲突块的行级部分取舍：存在时优先于 choices，两者互斥 */
+const partials = reactive(new Map<number, LinePick[]>());
+/** 手动展开行级勾选框的冲突块 id；还没决定的冲突块默认就是展开的 */
+const lineMode = reactive(new Set<number>());
+
+/** 侧栏行选区：块 id、哪一侧、锚点与活动端（块内 0-based 行号） */
+interface LineRange {
+  blockId: number;
+  side: Side;
+  anchor: number;
+  head: number;
+}
+/** 已松开鼠标、等待确认的选区；x / y 是浮动操作条的位置（视口坐标） */
+const sideSelection = ref<(LineRange & { x: number; y: number }) | null>(null);
+/** 正在拖选中的选区（还没松开） */
+const dragSelect = ref<LineRange | null>(null);
 const mergeLoading = ref(false);
 const mergeError = ref<GitTidyError | null>(null);
 const applying = ref(false);
@@ -149,6 +172,10 @@ interface SavedDraft {
   signature: string;
   ignoreWhitespace: boolean;
   choices: [number, BlockChoice][];
+  /** 行级部分取舍（按块 id）；旧草稿没有这个字段 */
+  partials?: [number, LinePick[]][];
+  /** 保存时正展开行级勾选框的冲突块 id */
+  lineMode?: number[];
   manualMode: boolean;
   manualText: string;
   manualBase: string;
@@ -458,6 +485,42 @@ function clearHistory() {
   });
 }
 
+function removeHistoryRecord(record: ResolvedRecord) {
+  const id = repoId.value;
+  if (id === null) return;
+  const key = String(id);
+  const list = historyStore.value[key] ?? [];
+  const index = list.indexOf(record);
+  if (index < 0) return;
+  historyStore.value = {
+    ...historyStore.value,
+    [key]: [...list.slice(0, index), ...list.slice(index + 1)],
+  };
+  persistHistory();
+}
+
+function undoResolvedHistory(record: ResolvedRecord) {
+  if (writes.busy) return;
+  dialog.warning({
+    title: "恢复为未解决？",
+    content: `会把「${record.path}」从已解决退回未解决：恢复索引里的三方版本，并在工作区重新写入冲突标记。仅当前合并 / 变基还在进行时可用。`,
+    positiveText: "恢复",
+    negativeText: "取消",
+    onPositiveClick: async () => {
+      const done = await writes.undoResolvedConflict(record.path);
+      if (!done) {
+        message.error(writes.error?.message ?? "恢复失败");
+        return;
+      }
+      removeHistoryRecord(record);
+      message.success("已恢复为未解决");
+      if (mode.value === "merge" && mergePath.value === record.path) {
+        await loadBlocks(record.path);
+      }
+    },
+  });
+}
+
 const oursScroll = ref<HTMLElement | null>(null);
 const theirsScroll = ref<HTMLElement | null>(null);
 const resultScroll = ref<HTMLElement | null>(null);
@@ -751,6 +814,9 @@ watch([foldMin, foldContext], () => {
   if ((activeBlock.value ?? 0) < 0) activeBlock.value = null;
 });
 
+// 左侧切到「基准」后行号不再对应我方，选区失效
+watch(leftView, () => clearSideSelection());
+
 function setFoldMin(value: number | null) {
   foldMin.value = clampInt(value, foldMin.value, 4, 500);
 }
@@ -865,7 +931,7 @@ function blockRowCount(block: DisplayBlock): number {
   const left = leftBlockLines(block).length;
   const right = sideBlockLines(block, "theirs").length;
   let result: number;
-  if (block.kind === "conflict" && !choices.get(block.id)) {
+  if (block.kind === "conflict" && pickerOpen(block)) {
     result = splitLines(block.ours).length + splitLines(block.theirs).length + 3;
   } else {
     result = splitLines(resolvedText(block) ?? "").length;
@@ -894,6 +960,8 @@ function onBlockClick(block: DisplayBlock) {
     expandFold(block);
     return;
   }
+  // 侧栏拖选结束时浏览器会把 click 派发到块的公共祖先上；别把刚选好的选区滚掉
+  if (sideSelection.value) return;
   focusBlock(block.id, true);
 }
 
@@ -914,16 +982,120 @@ function joinBoth(ours: string, theirs: string): string {
   return ours.endsWith("\n") ? ours + theirs : `${ours}\n${theirs}`;
 }
 
+/** 这个块是否已经有决定：整块取舍或行级取舍都算（未决定的冲突块在结果栏显示冲突标记） */
+function isDecided(block: MergeBlock): boolean {
+  return choices.has(block.id) || partials.has(block.id);
+}
+
+/** 结果栏是否展开行级勾选框：手动打开过的，或者还没决定的冲突块 */
+function pickerOpen(block: MergeBlock): boolean {
+  return block.kind === "conflict" && (lineMode.has(block.id) || !isDecided(block));
+}
+
+function hasPicks(block: MergeBlock): boolean {
+  return (partials.get(block.id)?.length ?? 0) > 0;
+}
+
+function pickedCount(block: MergeBlock): number {
+  return (partials.get(block.id) ?? []).reduce((sum, pick) => sum + (pick.to - pick.from), 0);
+}
+
+function linePicked(block: MergeBlock, side: Side, index: number): boolean {
+  const picks = partials.get(block.id);
+  if (!picks) return false;
+  return picks.some((p) => p.side === side && index >= p.from && index < p.to);
+}
+
+/** 草稿 / 重新读取时校验行号范围是否还落在块内 */
+function picksFit(block: MergeBlock, picks: unknown): picks is LinePick[] {
+  if (!Array.isArray(picks)) return false;
+  const oursCount = splitLines(block.ours).length;
+  const theirsCount = splitLines(block.theirs).length;
+  return picks.every((p) => {
+    if (!p || typeof p !== "object") return false;
+    const pick = p as Partial<LinePick>;
+    if (pick.side !== "ours" && pick.side !== "theirs") return false;
+    const max = pick.side === "ours" ? oursCount : theirsCount;
+    return (
+      typeof pick.from === "number" &&
+      typeof pick.to === "number" &&
+      Number.isInteger(pick.from) &&
+      Number.isInteger(pick.to) &&
+      pick.from >= 0 &&
+      pick.to > pick.from &&
+      pick.to <= max
+    );
+  });
+}
+
+/** 整块取舍换算成行级取舍的初始状态（点「按行调整」时用） */
+function picksFromChoice(block: MergeBlock, choice: BlockChoice): LinePick[] {
+  const oursCount = splitLines(block.ours).length;
+  const theirsCount = splitLines(block.theirs).length;
+  const ours: LinePick[] = oursCount ? [{ side: "ours", from: 0, to: oursCount }] : [];
+  const theirs: LinePick[] = theirsCount ? [{ side: "theirs", from: 0, to: theirsCount }] : [];
+  if (choice === "ours") return ours;
+  if (choice === "theirs") return theirs;
+  return [...ours, ...theirs];
+}
+
+/** 合并同一侧相邻 / 重叠的行区间，固定按「先我方、后对方」排 */
+function normalizePicks(picks: LinePick[]): LinePick[] {
+  const out: LinePick[] = [];
+  for (const side of ["ours", "theirs"] as const) {
+    const ranges = picks
+      .filter((p) => p.side === side && p.to > p.from)
+      .map((p) => ({ ...p }))
+      .sort((a, b) => a.from - b.from);
+    let current: LinePick | null = null;
+    for (const range of ranges) {
+      if (current && range.from <= current.to) {
+        current.to = Math.max(current.to, range.to);
+      } else {
+        if (current) out.push(current);
+        current = range;
+      }
+    }
+    if (current) out.push(current);
+  }
+  return out;
+}
+
+/** 按行取舍拼出某一侧被选中的行；行尾换行跟着原块走（非末行一定有换行） */
+function selectedSideText(text: string, picks: LinePick[], side: Side): string {
+  const lines = splitLines(text);
+  if (!lines.length) return "";
+  const trailing = text.endsWith("\n");
+  const chosen = new Set<number>();
+  for (const pick of picks) {
+    if (pick.side !== side) continue;
+    for (let i = Math.max(0, pick.from); i < Math.min(lines.length, pick.to); i += 1) {
+      chosen.add(i);
+    }
+  }
+  if (!chosen.size) return "";
+  return [...chosen]
+    .sort((a, b) => a - b)
+    .map((i) => lines[i] + (i < lines.length - 1 || trailing ? "\n" : ""))
+    .join("");
+}
+
 /** 这个块最终写什么。未解决的冲突块返回 null（模板画成带标记的草稿） */
 function resolvedText(block: MergeBlock): string | null {
-  const picked = choices.get(block.id);
   if (block.kind === "conflict") {
+    const picks = partials.get(block.id);
+    if (picks) {
+      const ours = selectedSideText(block.ours, picks, "ours");
+      const theirs = selectedSideText(block.theirs, picks, "theirs");
+      return joinBoth(ours, theirs);
+    }
+    const picked = choices.get(block.id);
     if (!picked) return null;
     if (picked === "ours") return block.ours;
     if (picked === "theirs") return block.theirs;
     return joinBoth(block.ours, block.theirs);
   }
-  const side = picked ?? defaultChoice(block);
+  const side = choices.get(block.id) ?? defaultChoice(block);
   return side === "theirs" ? block.theirs : block.ours;
 }
 
@@ -984,7 +1156,7 @@ function stepConflict(delta: number) {
   focusBlock(block.id, true);
 }
 const unresolved = computed(() =>
-  mergeBlocks.value.filter((block) => block.kind === "conflict" && !choices.get(block.id)),
+  mergeBlocks.value.filter((block) => block.kind === "conflict" && !isDecided(block)),
 );
 
 const applyBlocked = computed(() =>
@@ -1012,9 +1184,9 @@ const showApplyTip = computed(
 const dirty = computed(() => {
   if (manualMode.value) return manualText.value !== manualBase.value;
   return mergeBlocks.value.some((block) => {
+    if (block.kind === "conflict") return isDecided(block);
     const picked = choices.get(block.id);
     if (picked === undefined) return false;
-    if (block.kind === "conflict") return true;
     return picked !== defaultChoice(block);
   });
 });
@@ -1079,6 +1251,8 @@ function topBlockId(el: HTMLElement): number | null {
 const paneSyncExpected = new WeakMap<HTMLElement, number>();
 
 function onPaneScroll(side: PaneSide) {
+  // 滚动后选区的位置对不上了，直接取消（浮动操作条是按视口坐标定位的）
+  if (sideSelection.value || dragSelect.value) clearSideSelection();
   if (!syncScroll.value || mergeLoading.value) return;
   const source = paneEl(side);
   if (!source) return;
@@ -1113,6 +1287,9 @@ async function loadBlocks(path: string, opts: { restoreDraft?: boolean } = {}) {
   mergeLoading.value = true;
   mergeError.value = null;
   choices.clear();
+  partials.clear();
+  lineMode.clear();
+  clearSideSelection();
   draftSaved.value = false;
   resetManual();
   leftView.value = "ours";
@@ -1139,6 +1316,21 @@ async function loadBlocks(path: string, opts: { restoreDraft?: boolean } = {}) {
       ) {
         for (const [blockId, choice] of saved.choices) {
           if (got.some((b) => b.id === blockId)) choices.set(blockId, choice);
+        }
+        if (saved.partials) {
+          for (const [blockId, picks] of saved.partials) {
+            const block = got.find((b) => b.id === blockId);
+            if (block && block.kind === "conflict" && picksFit(block, picks)) {
+              partials.set(blockId, normalizePicks(picks));
+              choices.delete(blockId);
+            }
+          }
+        }
+        if (saved.lineMode) {
+          for (const blockId of saved.lineMode) {
+            const block = got.find((b) => b.id === blockId);
+            if (block && block.kind === "conflict") lineMode.add(blockId);
+          }
         }
         if (saved.manualMode) {
           manualMode.value = true;
@@ -1179,7 +1371,8 @@ async function reloadBlocksFromDisk() {
   if (dirty.value && !draftSaved.value) {
     dialog.warning({
       title: "重新读取？",
-      content: "会按索引里的三个版本重新划分块；当前面板里的取舍能对上的保留，对不上的会丢掉。",
+      content:
+        "会按索引里的三个版本重新划分块；当前面板里的取舍（含行级取舍）能对上的保留，对不上的会丢掉。",
       positiveText: "重新读取",
       negativeText: "取消",
       onPositiveClick: () => {
@@ -1195,19 +1388,32 @@ async function doReloadBlocks() {
   const path = mergePath.value;
   if (!path || mergeLoading.value || writes.busy) return;
   const kept = new Map<string, BlockChoice>();
+  const keptPartials = new Map<string, LinePick[]>();
+  const keptLineMode = new Set<string>();
   for (const block of mergeBlocks.value) {
     const picked = choices.get(block.id);
     if (picked !== undefined) kept.set(blockKey(block), picked);
+    const picks = partials.get(block.id);
+    if (picks?.length) keptPartials.set(blockKey(block), picks.map((p) => ({ ...p })));
+    if (lineMode.has(block.id)) keptLineMode.add(blockKey(block));
   }
   const wasManual = manualMode.value;
   const manualTextBefore = manualText.value;
   const manualBaseBefore = manualBase.value;
   await loadBlocks(path, { restoreDraft: false });
   if (mergePath.value !== path || mergeError.value) return;
-  if (kept.size) {
+  if (kept.size || keptPartials.size || keptLineMode.size) {
     for (const block of mergeBlocks.value) {
-      const picked = kept.get(blockKey(block));
-      if (picked !== undefined) choices.set(block.id, picked);
+      const key = blockKey(block);
+      const picks = keptPartials.get(key);
+      if (picks && block.kind === "conflict" && picksFit(block, picks)) {
+        partials.set(block.id, picks);
+        choices.delete(block.id);
+      } else {
+        const picked = kept.get(key);
+        if (picked !== undefined) choices.set(block.id, picked);
+      }
+      if (keptLineMode.has(key)) lineMode.add(block.id);
     }
   }
   if (wasManual) {
@@ -1327,6 +1533,9 @@ function clearMergeState() {
   mergeError.value = null;
   mergeLoading.value = false;
   choices.clear();
+  partials.clear();
+  lineMode.clear();
+  clearSideSelection();
   draftSaved.value = false;
   resetManual();
   wordMarksCache.clear();
@@ -1388,12 +1597,203 @@ onBeforeRouteLeave(() => {
 function setConflict(block: MergeBlock, choice: BlockChoice) {
   draftSaved.value = false;
   choices.set(block.id, choice);
+  partials.delete(block.id);
+  lineMode.delete(block.id);
+  clearSideSelection();
   focusBlock(block.id, true);
+}
+
+/** 从整块取舍切到按行勾选：以当前取舍为初始勾选，展开两侧行 */
+function startLinePick(block: MergeBlock) {
+  if (block.kind !== "conflict") return;
+  if (!partials.has(block.id)) {
+    const choice = choices.get(block.id);
+    const seeded = choice ? picksFromChoice(block, choice) : [];
+    choices.delete(block.id);
+    if (seeded.length) partials.set(block.id, seeded);
+  }
+  lineMode.add(block.id);
+  focusBlock(block.id, true);
+}
+
+/** 收起行级勾选框，结果栏改为显示拼好的结果（勾选保留） */
+function finishLinePick(block: MergeBlock) {
+  if (!hasPicks(block)) return;
+  lineMode.delete(block.id);
+}
+
+/** 勾选 / 取消勾选某一行：整块选择会转成部分取舍，全部取消则回到未解决 */
+function toggleLine(block: MergeBlock, side: Side, index: number) {
+  if (block.kind !== "conflict") return;
+  const lines = splitLines(side === "ours" ? block.ours : block.theirs);
+  if (index < 0 || index >= lines.length) return;
+  const choice = choices.get(block.id);
+  const current = partials.get(block.id) ?? (choice ? picksFromChoice(block, choice) : []);
+  const next: LinePick[] = [];
+  let removed = false;
+  for (const pick of current) {
+    if (pick.side !== side || index < pick.from || index >= pick.to) {
+      next.push({ ...pick });
+      continue;
+    }
+    removed = true;
+    if (index > pick.from) next.push({ side, from: pick.from, to: index });
+    if (index + 1 < pick.to) next.push({ side, from: index + 1, to: pick.to });
+  }
+  if (!removed) next.push({ side, from: index, to: index + 1 });
+  const normalized = normalizePicks(next);
+  draftSaved.value = false;
+  choices.delete(block.id);
+  if (!normalized.length) {
+    partials.delete(block.id);
+    lineMode.add(block.id);
+    return;
+  }
+  partials.set(block.id, normalized);
+  lineMode.add(block.id);
+}
+
+/* ---- 侧栏行选区：在左右栏的冲突块里拖选 / Shift 点选若干行，加入结果 ---- */
+
+function rangeBounds(range: { anchor: number; head: number }): [number, number] {
+  return range.anchor <= range.head ? [range.anchor, range.head] : [range.head, range.anchor];
+}
+
+function clearSideSelection() {
+  sideSelection.value = null;
+  dragSelect.value = null;
+}
+
+function lineSelectable(block: DisplayBlock, side: Side): boolean {
+  if (
+    block.kind !== "conflict" ||
+    block.fold ||
+    manualMode.value ||
+    mergeLoading.value ||
+    applying.value
+  ) {
+    return false;
+  }
+  // 左侧切到「基准」时行号是基准版本的，不能映射成我方的行
+  if (side === "ours" && leftView.value !== "ours") return false;
+  return true;
+}
+
+function isSideSelected(block: MergeBlock, side: Side, index: number): boolean {
+  const range = dragSelect.value ?? sideSelection.value;
+  if (!range || range.blockId !== block.id || range.side !== side) return false;
+  const [from, to] = rangeBounds(range);
+  return index >= from && index <= to;
+}
+
+function onLineMouseDown(block: MergeBlock, side: Side, index: number, event: MouseEvent) {
+  if (event.button !== 0 || !lineSelectable(block, side)) return;
+  const lines = side === "ours" ? splitLines(block.ours) : splitLines(block.theirs);
+  if (index < 0 || index >= lines.length) return;
+  event.preventDefault();
+  focusBlock(block.id, false);
+  if (event.shiftKey) {
+    dragSelect.value = null;
+    const current = sideSelection.value;
+    if (current && current.blockId === block.id && current.side === side) {
+      sideSelection.value = { ...current, head: index, x: event.clientX, y: event.clientY };
+    } else {
+      sideSelection.value = {
+        blockId: block.id,
+        side,
+        anchor: index,
+        head: index,
+        x: event.clientX,
+        y: event.clientY,
+      };
+    }
+    return;
+  }
+  sideSelection.value = null;
+  dragSelect.value = { blockId: block.id, side, anchor: index, head: index };
+}
+
+function onLineMouseEnter(block: MergeBlock, side: Side, index: number) {
+  const drag = dragSelect.value;
+  if (!drag || drag.blockId !== block.id || drag.side !== side) return;
+  const lines = side === "ours" ? splitLines(block.ours) : splitLines(block.theirs);
+  if (index < 0 || index >= lines.length) return;
+  if (drag.head !== index) drag.head = index;
+}
+
+function onLineClick(block: MergeBlock, side: Side, event: MouseEvent) {
+  if (!lineSelectable(block, side)) return;
+  // 可选行的点击不冒泡给块：块的点击会把三栏滚到块顶，可能把刚拖好的选区滚掉
+  event.stopPropagation();
+  focusBlock(block.id, false);
+}
+
+function onWindowMouseUp(event: MouseEvent) {
+  const drag = dragSelect.value;
+  if (!drag) return;
+  dragSelect.value = null;
+  // 没拖到别的行就是普通点击，不生成选区
+  if (drag.anchor === drag.head) return;
+  sideSelection.value = { ...drag, x: event.clientX, y: event.clientY };
+}
+
+function onWindowMouseDown(event: MouseEvent) {
+  if (!sideSelection.value) return;
+  const target = event.target;
+  if (target instanceof Element && target.closest(".sel-chip, .ln.selectable")) return;
+  clearSideSelection();
+}
+
+const selCount = computed(() => {
+  const sel = sideSelection.value;
+  if (!sel) return 0;
+  const [from, to] = rangeBounds(sel);
+  return to - from + 1;
+});
+
+const selChipStyle = computed<Record<string, string> | undefined>(() => {
+  const sel = sideSelection.value;
+  if (!sel) return undefined;
+  const x = Math.min(Math.max(8, sel.x + 10), Math.max(8, window.innerWidth - 190));
+  const y = Math.min(Math.max(8, sel.y + 14), Math.max(8, window.innerHeight - 44));
+  return { left: `${x}px`, top: `${y}px` };
+});
+
+/** 把侧栏选区并入该块的行级取舍（已有整块选择时先展开成行级） */
+function applySideSelection() {
+  const sel = sideSelection.value;
+  if (!sel || writes.busy || applying.value) return;
+  const block = mergeBlocks.value.find((b) => b.id === sel.blockId);
+  if (!block || block.kind !== "conflict") {
+    clearSideSelection();
+    return;
+  }
+  const count = splitLines(sel.side === "ours" ? block.ours : block.theirs).length;
+  const [from, to] = rangeBounds(sel);
+  const lo = Math.max(0, from);
+  const hi = Math.min(count - 1, to);
+  if (hi < lo) {
+    clearSideSelection();
+    return;
+  }
+  const choice = choices.get(block.id);
+  const current = partials.get(block.id) ?? (choice ? picksFromChoice(block, choice) : []);
+  const next = normalizePicks([
+    ...current.map((p) => ({ ...p })),
+    { side: sel.side, from: lo, to: hi + 1 },
+  ]);
+  clearSideSelection();
+  if (!next.length) return;
+  draftSaved.value = false;
+  choices.delete(block.id);
+  partials.set(block.id, next);
+  focusBlock(block.id, false);
 }
 
 function setNonConflict(block: MergeBlock, side: "ours" | "theirs") {
   draftSaved.value = false;
   choices.set(block.id, side);
+  clearSideSelection();
 }
 
 /** 应用两侧全部非冲突更改：清掉逐块的手动选择，回到各自默认侧 */
@@ -1431,13 +1831,18 @@ function onBatchSelect(key: string | number) {
     const side: BlockChoice = action === "all-ours" ? "ours" : "theirs";
     draftSaved.value = false;
     for (const block of mergeBlocks.value) {
-      if (block.kind === "conflict") choices.set(block.id, side);
+      if (block.kind !== "conflict") continue;
+      choices.set(block.id, side);
+      partials.delete(block.id);
+      lineMode.delete(block.id);
     }
     return;
   }
   if (action === "clear") {
     draftSaved.value = false;
     choices.clear();
+    partials.clear();
+    lineMode.clear();
   }
 }
 
@@ -1457,7 +1862,7 @@ function toggleIgnoreWhitespace() {
   dialog.warning({
     title: next ? "忽略空白差异？" : "恢复区分空白？",
     content:
-      "会按新的比较方式重新划分差异块，当前面板里的逐块取舍会清空（已经保存到工作区的草稿不受影响）。",
+      "会按新的比较方式重新划分差异块，当前面板里的逐块取舍与行级取舍会清空（已经保存到工作区的草稿不受影响）。",
     positiveText: "切换并重算",
     negativeText: "取消",
     onPositiveClick: () => {
@@ -1477,6 +1882,7 @@ function resetManual() {
 
 /** 进入手动编辑结果：以当前逐块拼出的文本为起点，切换回来时仍可保留块选择 */
 function enterManual() {
+  clearSideSelection();
   manualBase.value = resultText.value;
   manualText.value = resultText.value;
   manualScroll.top = 0;
@@ -1618,6 +2024,11 @@ async function saveDraft() {
       signature: blocksSignature(mergeBlocks.value),
       ignoreWhitespace: ignoreWhitespace.value,
       choices: [...choices.entries()],
+      partials: [...partials.entries()].map(([blockId, picks]) => [
+        blockId,
+        picks.map((p) => ({ ...p })),
+      ]),
+      lineMode: [...lineMode],
       manualMode: manualMode.value,
       manualText: manualText.value,
       manualBase: manualBase.value,
@@ -1770,6 +2181,11 @@ function onMergeKey(event: KeyboardEvent) {
     // 对话框开着时让对话框自己处理 Esc，别同时触发返回列表
     if (document.querySelector(".n-dialog")) return;
     event.preventDefault();
+    // 有侧栏选区时先取消选区，再按一次才返回列表
+    if (sideSelection.value || dragSelect.value) {
+      clearSideSelection();
+      return;
+    }
     if (!mergeLoading.value && !applying.value) backToList();
     return;
   }
@@ -1868,6 +2284,8 @@ onMounted(() => {
   window.addEventListener("keydown", onMergeKey);
   window.addEventListener("focus", checkWorktreeOnFocus);
   window.addEventListener("beforeunload", onBeforeUnload);
+  window.addEventListener("mouseup", onWindowMouseUp);
+  window.addEventListener("mousedown", onWindowMouseDown);
   document.addEventListener("visibilitychange", checkWorktreeOnFocus);
 });
 
@@ -1876,6 +2294,8 @@ onBeforeUnmount(() => {
   window.removeEventListener("keydown", onMergeKey);
   window.removeEventListener("focus", checkWorktreeOnFocus);
   window.removeEventListener("beforeunload", onBeforeUnload);
+  window.removeEventListener("mouseup", onWindowMouseUp);
+  window.removeEventListener("mousedown", onWindowMouseDown);
   document.removeEventListener("visibilitychange", checkWorktreeOnFocus);
 });
 </script>
@@ -1940,6 +2360,16 @@ onBeforeUnmount(() => {
                     @click="writeBackHistory(r)"
                   >
                     写回工作区
+                  </button>
+                </div>
+                <div v-if="repos.interrupted" class="hist-acts">
+                  <button
+                    class="hist-act"
+                    :disabled="writes.busy"
+                    title="把这份解决退回未解决状态（恢复索引三方版本与冲突草稿）"
+                    @click="undoResolvedHistory(r)"
+                  >
+                    恢复未解决
                   </button>
                 </div>
               </div>
@@ -2308,7 +2738,18 @@ onBeforeUnmount(() => {
                   <span>⋯ {{ b.fold }} 行未改动 ⋯</span>
                 </div>
                 <template v-else>
-                  <div v-for="(line, i) in leftBlockLines(b)" :key="i" class="ln">
+                  <div
+                    v-for="(line, i) in leftBlockLines(b)"
+                    :key="i"
+                    class="ln"
+                    :class="{
+                      selectable: lineSelectable(b, 'ours'),
+                      selected: leftView === 'ours' && isSideSelected(b, 'ours', i),
+                    }"
+                    @mousedown="onLineMouseDown(b, 'ours', i, $event)"
+                    @mouseenter="onLineMouseEnter(b, 'ours', i)"
+                    @click="onLineClick(b, 'ours', $event)"
+                  >
                     <span class="no">{{ leftBlockStart(b) + i + 1 }}</span>
                     <span class="code"><span
                         v-for="(seg, j) in leftSegments(b, line, i)"
@@ -2426,7 +2867,9 @@ onBeforeUnmount(() => {
                   `k-${b.kind}`,
                   {
                     active: activeBlock === b.id,
-                    unresolved: b.kind === 'conflict' && !choices.get(b.id),
+                    unresolved: b.kind === 'conflict' && !isDecided(b),
+                    partial: b.kind === 'conflict' && hasPicks(b),
+                    picking: pickerOpen(b),
                     folded: !!b.fold,
                   },
                 ]"
@@ -2437,28 +2880,73 @@ onBeforeUnmount(() => {
                 </div>
                 <template v-else>
                 <div v-if="b.kind === 'conflict'" class="blk-bar" @click.stop>
-                  <span class="bar-label">冲突</span>
-                  <button
-                    class="gbtn"
-                    :class="{ on: choices.get(b.id) === 'ours' }"
-                    @click="setConflict(b, 'ours')"
-                  >
-                    采用我方
-                  </button>
-                  <button
-                    class="gbtn"
-                    :class="{ on: choices.get(b.id) === 'theirs' }"
-                    @click="setConflict(b, 'theirs')"
-                  >
-                    采用对方
-                  </button>
-                  <button
-                    class="gbtn"
-                    :class="{ on: choices.get(b.id) === 'both' }"
-                    @click="setConflict(b, 'both')"
-                  >
-                    两边都保留
-                  </button>
+                  <template v-if="pickerOpen(b)">
+                    <span class="bar-label">{{
+                      hasPicks(b) ? `已选 ${pickedCount(b)} 行` : "按行取舍"
+                    }}</span>
+                    <button
+                      class="gbtn"
+                      :class="{ on: choices.get(b.id) === 'ours' }"
+                      @click="setConflict(b, 'ours')"
+                    >
+                      采用我方
+                    </button>
+                    <button
+                      class="gbtn"
+                      :class="{ on: choices.get(b.id) === 'theirs' }"
+                      @click="setConflict(b, 'theirs')"
+                    >
+                      采用对方
+                    </button>
+                    <button
+                      class="gbtn"
+                      :class="{ on: choices.get(b.id) === 'both' }"
+                      @click="setConflict(b, 'both')"
+                    >
+                      两边都保留
+                    </button>
+                    <button
+                      v-if="hasPicks(b)"
+                      class="gbtn"
+                      title="收起勾选框，显示拼好的结果（勾选保留）"
+                      @click="finishLinePick(b)"
+                    >
+                      完成
+                    </button>
+                  </template>
+                  <template v-else>
+                    <span class="bar-label"
+                      >冲突{{ hasPicks(b) ? ` · 已选 ${pickedCount(b)} 行` : "" }}</span
+                    >
+                    <button
+                      class="gbtn"
+                      :class="{ on: choices.get(b.id) === 'ours' }"
+                      @click="setConflict(b, 'ours')"
+                    >
+                      采用我方
+                    </button>
+                    <button
+                      class="gbtn"
+                      :class="{ on: choices.get(b.id) === 'theirs' }"
+                      @click="setConflict(b, 'theirs')"
+                    >
+                      采用对方
+                    </button>
+                    <button
+                      class="gbtn"
+                      :class="{ on: choices.get(b.id) === 'both' }"
+                      @click="setConflict(b, 'both')"
+                    >
+                      两边都保留
+                    </button>
+                    <button
+                      class="gbtn"
+                      title="展开两侧行，逐行勾选要保留的内容"
+                      @click="startLinePick(b)"
+                    >
+                      按行调整
+                    </button>
+                  </template>
                 </div>
                 <div
                   v-else-if="b.kind === 'ours' || b.kind === 'theirs'"
@@ -2482,9 +2970,24 @@ onBeforeUnmount(() => {
                   </button>
                 </div>
 
-                <template v-if="b.kind === 'conflict' && !choices.get(b.id)">
+                <template v-if="pickerOpen(b)">
                   <div class="marker ours">&lt;&lt;&lt;&lt;&lt;&lt;&lt; 我方</div>
-                  <div v-for="(line, i) in splitLines(b.ours)" :key="`o${i}`" class="ln side-ours">
+                  <div
+                    v-for="(line, i) in splitLines(b.ours)"
+                    :key="`o${i}`"
+                    class="ln side-ours"
+                    :class="{
+                      picked: linePicked(b, 'ours', i),
+                      dropped: hasPicks(b) && !linePicked(b, 'ours', i),
+                    }"
+                  >
+                    <label class="ln-pick" @click.stop>
+                      <input
+                        type="checkbox"
+                        :checked="linePicked(b, 'ours', i)"
+                        @change="toggleLine(b, 'ours', i)"
+                      />
+                    </label>
                     <span class="code"><span
                         v-for="(seg, j) in sideSegments(b, 'ours', line, i)"
                         :key="j"
@@ -2493,7 +2996,22 @@ onBeforeUnmount(() => {
                       ></span>
                   </div>
                   <div class="marker">=======</div>
-                  <div v-for="(line, i) in splitLines(b.theirs)" :key="`t${i}`" class="ln side-theirs">
+                  <div
+                    v-for="(line, i) in splitLines(b.theirs)"
+                    :key="`t${i}`"
+                    class="ln side-theirs"
+                    :class="{
+                      picked: linePicked(b, 'theirs', i),
+                      dropped: hasPicks(b) && !linePicked(b, 'theirs', i),
+                    }"
+                  >
+                    <label class="ln-pick" @click.stop>
+                      <input
+                        type="checkbox"
+                        :checked="linePicked(b, 'theirs', i)"
+                        @change="toggleLine(b, 'theirs', i)"
+                      />
+                    </label>
                     <span class="code"><span
                         v-for="(seg, j) in sideSegments(b, 'theirs', line, i)"
                         :key="j"
@@ -2549,7 +3067,18 @@ onBeforeUnmount(() => {
                   <span>⋯ {{ b.fold }} 行未改动 ⋯</span>
                 </div>
                 <template v-else>
-                  <div v-for="(line, i) in sideBlockLines(b, 'theirs')" :key="i" class="ln">
+                  <div
+                    v-for="(line, i) in sideBlockLines(b, 'theirs')"
+                    :key="i"
+                    class="ln"
+                    :class="{
+                      selectable: lineSelectable(b, 'theirs'),
+                      selected: isSideSelected(b, 'theirs', i),
+                    }"
+                    @mousedown="onLineMouseDown(b, 'theirs', i, $event)"
+                    @mouseenter="onLineMouseEnter(b, 'theirs', i)"
+                    @click="onLineClick(b, 'theirs', $event)"
+                  >
                     <span class="no">{{ b.theirsStart + i + 1 }}</span>
                     <span class="code"><span
                         v-for="(seg, j) in sideSegments(b, 'theirs', line, i)"
@@ -2639,6 +3168,26 @@ onBeforeUnmount(() => {
         </div>
       </footer>
     </template>
+
+    <div
+      v-if="sideSelection && mode === 'merge'"
+      class="sel-chip"
+      :style="selChipStyle"
+      @mousedown.stop
+    >
+      <span class="sel-chip-text">
+        {{ sideSelection.side === "ours" ? "我方" : "对方" }} {{ selCount }} 行
+      </span>
+      <button
+        class="sel-chip-btn"
+        :disabled="writes.busy || applying"
+        title="把选中的行加入这个冲突块的结果（追加在已选内容之后）"
+        @click="applySideSelection"
+      >
+        加入结果
+      </button>
+      <button class="sel-chip-x" title="取消选择（Esc）" @click="clearSideSelection">×</button>
+    </div>
   </div>
 </template>
 
@@ -3357,6 +3906,27 @@ onBeforeUnmount(() => {
   white-space: pre;
 }
 
+/* 侧栏冲突块里的行可以拖选 / Shift 点选，加入结果 */
+.ln.selectable {
+  user-select: none;
+}
+
+.ln.selectable:hover {
+  background: var(--surface-hover);
+}
+
+.ours-pane .ln.selected {
+  background: var(--surface-selected);
+}
+
+.theirs-pane .ln.selected {
+  background: var(--ok-bg);
+}
+
+.ln.selected {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
 /* 侧栏块：只有真改动的那一侧上底色；冲突块两侧都用警示色 */
 .blk {
   cursor: pointer;
@@ -3495,6 +4065,59 @@ onBeforeUnmount(() => {
   background: var(--surface-selected);
 }
 
+/* 侧栏拖选后弹出的浮动操作条 */
+.sel-chip {
+  position: fixed;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 5px 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+  font-size: 11px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.sel-chip-btn {
+  font: inherit;
+  font-size: 11px;
+  line-height: 18px;
+  padding: 0 7px;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: var(--surface-selected);
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.sel-chip-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.sel-chip-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.sel-chip-x {
+  font: inherit;
+  font-size: 13px;
+  line-height: 16px;
+  padding: 0 4px;
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.sel-chip-x:hover {
+  color: var(--text-1);
+}
+
 .result-pane .ln .no {
   display: none;
 }
@@ -3502,11 +4125,43 @@ onBeforeUnmount(() => {
 .marker {
   box-sizing: border-box;
   height: 20px;
-  padding: 0 8px;
+  padding: 0 8px 0 30px;
   font-size: 11px;
   line-height: 20px;
   color: var(--warn-text);
   user-select: none;
+}
+
+/* 结果栏行级取舍：每行前的勾选框 */
+.ln-pick {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 20px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.ln-pick input {
+  margin: 0;
+  width: 12px;
+  height: 12px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.rblk .ln.picked.side-ours {
+  background: var(--surface-selected);
+}
+
+.rblk .ln.picked.side-theirs {
+  background: var(--ok-bg);
+}
+
+.rblk .ln.dropped .code {
+  opacity: 0.45;
 }
 
 .rblk.unresolved .ln.side-ours {
