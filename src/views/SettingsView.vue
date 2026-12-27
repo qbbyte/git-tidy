@@ -769,7 +769,9 @@ function setModelPrice(model: string, field: keyof PricePair, value: string) {
 }
 
 function hasModelPrice(model: string): boolean {
-  return pricePriced(pairNumbers(priceStore.value.models[model]));
+  // 按"有没有填文本"判断：填了非法值（如 abc）也要能一键清空，不能因为解析失败就藏掉按钮
+  const pair = priceStore.value.models[model];
+  return !!pair && (pair.input.trim() !== "" || pair.output.trim() !== "");
 }
 
 function removeModelPrice(model: string) {
@@ -844,11 +846,13 @@ function summaryFromTotals(totals: AiUsageTotals): UsageSummary {
   out.promptTokens = totals.promptTokens;
   out.completionTokens = totals.completionTokens;
   for (const [model, bucket] of Object.entries(totals.byModel)) {
-    const okRequests = Math.max(0, bucket.requests - bucket.failed);
-    if (okRequests === 0 && bucket.promptTokens + bucket.completionTokens === 0) continue;
+    const tokens = bucket.promptTokens + bucket.completionTokens;
+    if (tokens === 0) continue;
     const part = costOf(bucket.promptTokens, bucket.completionTokens, priceForModel(model));
     if (part === null) {
-      if (okRequests > 0) out.unpriced += okRequests;
+      // 成功请求与已计费的失败请求都消耗了 token，按"消耗了 token 的请求数"提示未计价
+      const okRequests = Math.max(0, bucket.requests - bucket.failed);
+      out.unpriced += okRequests + (bucket.billed ?? 0);
     } else {
       out.cost = (out.cost ?? 0) + part;
     }
@@ -1017,6 +1021,8 @@ const usageRecent = computed(() => {
 
 function formatCost(value: number): string {
   if (value === 0) return "0";
+  // 极小的非零费用不能四舍五入成 0，否则看起来像免费
+  if (value < 0.0001) return "<0.0001";
   if (value < 0.01) return value.toFixed(4);
   if (value < 1) return value.toFixed(3);
   return value.toFixed(2);
@@ -1164,6 +1170,12 @@ async function exportUsageCsv() {
 
 function tickUsageClock() {
   usageNow.value = Date.now();
+  // 停在设置页时，别的页面在途请求写用量失败不会触发 loadUsage；
+  // 这里顺手同步一次警告状态（后续写成功会自动清掉），不用等用户手动刷新
+  if (activeKey.value === "ai") {
+    const warn = getUsageWriteError();
+    if (warn !== usageWriteWarn.value) usageWriteWarn.value = warn;
+  }
 }
 
 const storage = ref<StorageInfo | null>(null);
@@ -1934,7 +1946,7 @@ onBeforeUnmount(() => {
                       v-if="period.cost !== null"
                       :title="
                         period.unpriced
-                          ? `有 ${period.unpriced} 条成功请求的模型未填单价，未计入费用`
+                          ? `有 ${period.unpriced} 条消耗 token 的请求，其模型未填单价，未计入费用`
                           : '按单价估算'
                       "
                     >
