@@ -26,9 +26,22 @@ import {
   type Outcome,
   type Spec,
 } from "@/api/spec";
-import { requestCommitMessage, stagedDiff } from "@/api/ai";
+import {
+  AiCancelled,
+  refineCommitMessage,
+  requestCommitMessage,
+  stagedDiff,
+  type CommitConversation,
+} from "@/api/ai";
 import { listCommits } from "@/api/commit";
-import { budgetOf, shrinkDiff, type GeneratedCommit, type ShrunkDiff } from "@/lib/ai";
+import {
+  budgetOf,
+  shrinkDiff,
+  templateFooters,
+  type GeneratedCommit,
+  type RefineKind,
+  type ShrunkDiff,
+} from "@/lib/ai";
 import { usePrefsStore } from "@/stores/prefs";
 
 /**
@@ -187,9 +200,7 @@ function clearDraft() {
   footer.value = "";
   taskId.value = "";
   outcome.value = null;
-  aiResult.value = null;
-  aiError.value = null;
-  aiShrink.value = null;
+  resetAi();
 }
 
 async function loadTemplate() {
@@ -312,6 +323,83 @@ const aiError = ref<string | null>(null);
 const aiResult = ref<GeneratedCommit | null>(null);
 /** diff 超预算被压缩过：要在弹窗里说明，否则模型那份描述是基于半张 diff 的 */
 const aiShrink = ref<ShrunkDiff | null>(null);
+/** 流式生成的累计正文：生成期间显示在弹窗里，让人看见模型正在写什么 */
+const aiStream = ref("");
+/**
+ * 每一轮 AI 操作的序号（首次生成 / 重新生成 / 微调各算一轮）。
+ * 切仓库、取消、重新发起都会让它自增，回来的旧结果对不上号就丢掉——
+ * 否则生成途中切仓库，模型写完的提交信息会填进另一个仓库的表单。
+ */
+let aiRun = 0;
+let aiAbort: AbortController | null = null;
+/** 微调用的对话现场（首轮提示词 + 历次回答）：接在后面问，diff 不必重发 */
+const aiConversation = ref<CommitConversation | null>(null);
+/** 当前暂存 diff 的指纹：同一份改动重复点生成时复用它，不重复计费 */
+const aiDiffKey = ref<string | null>(null);
+/** 本次结果来自缓存（暂存区改动没变），弹窗里要说明 */
+const aiReused = ref(false);
+/** 模板里的固定脚注（Signed-off-by / Refs 等）：填入时若脚注框为空则原样补上 */
+const aiTemplateFooter = ref("");
+/** 弹窗里对 AI 草稿做真实 messageCheck，而不是等填回表单才知道合不合规 */
+const aiOutcome = ref<Outcome | null>(null);
+const aiChecking = ref(false);
+let aiCheckTimer: ReturnType<typeof setTimeout> | undefined;
+let aiCheckSeq = 0;
+
+interface CachedGeneration {
+  result: GeneratedCommit;
+  conversation: CommitConversation;
+  shrink: ShrunkDiff | null;
+}
+const AI_CACHE_LIMIT = 8;
+/** 按「仓库 + type 白名单 + diff 指纹」缓存最近几次生成结果（组件内存，不落盘） */
+const aiCache = new Map<string, CachedGeneration>();
+
+/** FNV-1a 短指纹：只用来判断 diff 是否相同，不做安全用途 */
+function fingerprint(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `${text.length}:${(hash >>> 0).toString(16)}`;
+}
+
+function trimAiCache() {
+  while (aiCache.size > AI_CACHE_LIMIT) {
+    const oldest = aiCache.keys().next().value;
+    if (oldest === undefined) break;
+    aiCache.delete(oldest);
+  }
+}
+
+function cancelAi() {
+  if (aiAbort) {
+    aiAbort.abort();
+    aiAbort = null;
+  }
+}
+
+/** 清掉全部 AI 状态并作废在途请求：换仓库、提交完成、清空草稿时走这里 */
+function resetAi() {
+  cancelAi();
+  aiRun += 1;
+  aiGenerating.value = false;
+  aiStream.value = "";
+  aiResult.value = null;
+  aiError.value = null;
+  aiShrink.value = null;
+  aiConversation.value = null;
+  aiDiffKey.value = null;
+  aiReused.value = false;
+  aiTemplateFooter.value = "";
+  aiOutcome.value = null;
+  aiChecking.value = false;
+  if (aiCheckTimer !== undefined) {
+    clearTimeout(aiCheckTimer);
+    aiCheckTimer = undefined;
+  }
+}
 
 /**
  * 压缩说明。
@@ -361,20 +449,192 @@ async function recentStyle(): Promise<string[]> {
   }
 }
 
-async function onAiGenerate() {
+/** 弹窗开关：生成中也要开着，才能看见流式输出并随时取消 */
+const aiModalOpen = computed(() => aiGenerating.value || !!aiResult.value);
+
+/** 弹窗里正在编辑的草稿（用于真实校验） */
+const aiDraft = computed<Draft>(() => {
+  const result = aiResult.value;
+  if (!result) return { subject: "", body: "", footer: "" };
+  const scopePart = result.scope.trim() ? `(${result.scope.trim()})` : "";
+  return {
+    subject: `${result.type ?? ""}${scopePart}: ${result.description.trim()}`,
+    body: result.body,
+    footer: "",
+  };
+});
+
+const aiHeaderLength = computed(() => [...aiDraft.value.subject].length);
+const aiHeaderOver = computed(
+  () => !!spec.value && aiHeaderLength.value > spec.value.subjectMaxLength,
+);
+const aiBlockers = computed(
+  () => aiOutcome.value?.violations.filter((item) => item.blocking) ?? [],
+);
+const aiWarnings = computed(
+  () => aiOutcome.value?.violations.filter((item) => !item.blocking) ?? [],
+);
+
+function setAiResult(result: GeneratedCommit) {
+  // 拷一份再编辑：用户改了弹窗里的字段不该悄悄改写缓存里的原始结果
+  aiResult.value = { ...result };
+  aiOutcome.value = null;
+  scheduleAiCheck();
+}
+
+function scheduleAiCheck() {
+  if (aiCheckTimer !== undefined) clearTimeout(aiCheckTimer);
+  aiCheckTimer = setTimeout(runAiCheck, CHECK_DELAY_MS);
+}
+
+async function runAiCheck() {
+  if (!aiResult.value) {
+    aiOutcome.value = null;
+    return;
+  }
+  const seq = ++aiCheckSeq;
+  const repoId = props.repoId;
+  aiChecking.value = true;
+  try {
+    const result = await messageCheck(repoId, aiDraft.value);
+    if (seq === aiCheckSeq && repoId === props.repoId) aiOutcome.value = result;
+  } catch {
+    // 校验失败不挡住弹窗里的编辑与填入：填回表单后还会再走一遍校验
+    if (seq === aiCheckSeq) aiOutcome.value = null;
+  } finally {
+    if (seq === aiCheckSeq) aiChecking.value = false;
+  }
+}
+
+watch(aiResult, (value) => {
+  if (value) scheduleAiCheck();
+}, { deep: true });
+
+/**
+ * AI 生成提交信息：拉暂存区 diff → 调 LLM → 解析 → **先弹窗给人看**，确认后才填表。
+ *
+ * 为什么不一生成就填：这一步会覆盖用户已经写了一半的草稿，而模型返回的东西十次里有
+ * 一次不理想（type 不合规范、描述太笼统）。直接覆盖等于让人重新打一遍字，所以结果先进
+ * 弹窗，「填入表单」是唯一会改动草稿的入口。
+ *
+ * `force = false` 时，同一份暂存 diff 会复用上次结果（不重复计费）；
+ * 弹窗里的「重新生成」传 `true` 强制重新问模型。
+ */
+async function onAiGenerate(force = false) {
   const config = aiConfig.value;
   if (!spec.value || !config || !aiEnabled.value) return;
+  cancelAi();
+  const run = ++aiRun;
+  const repoId = props.repoId;
   aiError.value = null;
+  aiReused.value = false;
   aiGenerating.value = true;
+  aiStream.value = "";
+  const controller = new AbortController();
+  aiAbort = controller;
   try {
-    const [diff, style] = await Promise.all([stagedDiff(props.repoId), recentStyle()]);
+    const [diff, style, template] = await Promise.all([
+      stagedDiff(repoId),
+      recentStyle(),
+      commitTemplate(repoId).catch(() => null),
+    ]);
+    if (run !== aiRun || repoId !== props.repoId) return;
+
+    // 模板里的固定脚注由表单原样补进脚注框；缓存键也带上模板与 scope 词表，
+    // 同一份 diff 下仓库改了模板或 scope 习惯时不该复用旧结果
+    aiTemplateFooter.value = template ? templateFooters(template.content) : "";
+    const key = [
+      repoId,
+      spec.value.types.join(","),
+      scopes.value.join(","),
+      fingerprint(template?.content ?? ""),
+      fingerprint(diff),
+    ].join("|");
+    aiDiffKey.value = key;
+    const cached = aiCache.get(key);
+    if (cached && !force) {
+      aiShrink.value = cached.shrink;
+      aiConversation.value = cached.conversation;
+      aiReused.value = true;
+      setAiResult(cached.result);
+      return;
+    }
+
     // 提示词里实际用的预算要和设置里那一档一致，否则"已压缩"的提示会对不上真实发送的内容
-    aiShrink.value = shrinkDiff(diff, budgetOf(config));
-    aiResult.value = await requestCommitMessage(config, diff, spec.value.types, style);
+    const shrink = shrinkDiff(diff, budgetOf(config));
+    aiShrink.value = shrink;
+    const generated = await requestCommitMessage(config, diff, spec.value.types, style, {
+      scopes: scopes.value,
+      template: template?.content ?? undefined,
+      hooks: {
+        signal: controller.signal,
+        onDelta: (text) => {
+          if (run === aiRun) aiStream.value = text;
+        },
+      },
+    });
+    if (run !== aiRun || repoId !== props.repoId) return;
+    aiConversation.value = generated.conversation;
+    setAiResult(generated.result);
+    aiCache.set(key, {
+      result: generated.result,
+      conversation: generated.conversation,
+      shrink,
+    });
+    trimAiCache();
   } catch (err) {
-    aiError.value = err instanceof Error ? err.message : String(err);
+    if (err instanceof AiCancelled || run !== aiRun) return;
+    if (run === aiRun) aiError.value = err instanceof Error ? err.message : String(err);
   } finally {
-    aiGenerating.value = false;
+    if (run === aiRun) {
+      aiGenerating.value = false;
+      aiStream.value = "";
+      if (aiAbort === controller) aiAbort = null;
+    }
+  }
+}
+
+/** 定向微调：更短 / 更具体。复用上一轮对话，只改被点名的毛病 */
+async function onAiRefine(kind: RefineKind) {
+  const config = aiConfig.value;
+  const conversation = aiConversation.value;
+  if (!config || !conversation || aiGenerating.value) return;
+  cancelAi();
+  const run = ++aiRun;
+  const repoId = props.repoId;
+  aiError.value = null;
+  aiReused.value = false;
+  aiGenerating.value = true;
+  aiStream.value = "";
+  const controller = new AbortController();
+  aiAbort = controller;
+  try {
+    const generated = await refineCommitMessage(config, conversation, kind, {
+      signal: controller.signal,
+      onDelta: (text) => {
+        if (run === aiRun) aiStream.value = text;
+      },
+    });
+    if (run !== aiRun || repoId !== props.repoId) return;
+    aiConversation.value = generated.conversation;
+    setAiResult(generated.result);
+    if (aiDiffKey.value) {
+      aiCache.set(aiDiffKey.value, {
+        result: generated.result,
+        conversation: generated.conversation,
+        shrink: aiShrink.value,
+      });
+      trimAiCache();
+    }
+  } catch (err) {
+    if (err instanceof AiCancelled || run !== aiRun) return;
+    if (run === aiRun) aiError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (run === aiRun) {
+      aiGenerating.value = false;
+      aiStream.value = "";
+      if (aiAbort === controller) aiAbort = null;
+    }
   }
 }
 
@@ -385,12 +645,26 @@ async function applyAiResult() {
   scope.value = result.scope;
   description.value = result.description;
   body.value = result.body;
+  // 模板里的固定脚注（Signed-off-by / Refs 等）模型不生成，脚注框空着时原样补上
+  if (!footer.value.trim() && aiTemplateFooter.value) {
+    footer.value = aiTemplateFooter.value;
+  }
   aiResult.value = null;
+  aiConversation.value = null;
+  aiDiffKey.value = null;
+  aiReused.value = false;
   await runCheck();
 }
 
 function closeAiResult() {
+  cancelAi();
   aiResult.value = null;
+  aiConversation.value = null;
+  aiDiffKey.value = null;
+  aiReused.value = false;
+  aiStream.value = "";
+  // 微调失败的提示留在表单里没有意义：弹窗关掉就一起清掉
+  aiError.value = null;
 }
 
 watch(draft, scheduleCheck);
@@ -399,6 +673,8 @@ watch(() => props.repoId, open);
 onMounted(open);
 onUnmounted(() => {
   if (timer !== undefined) clearTimeout(timer);
+  // 离开页面时中断在途请求，别让已经没人看的流继续烧 token
+  resetAi();
 });
 
 /**
@@ -537,7 +813,7 @@ onUnmounted(() => release?.());
             :disabled="!spec || aiGenerating || !aiEnabled"
             :loading="aiGenerating"
             :title="aiEnabled ? '根据已暂存的改动生成提交信息' : '先在设置里配置 AI 模型'"
-            @click="onAiGenerate"
+            @click="onAiGenerate()"
           >
             AI 生成
           </n-button>
@@ -583,33 +859,127 @@ onUnmounted(() => release?.());
 
     <!-- AI 结果：确认后才填表，覆盖草稿这件事必须由用户按过键才发生 -->
     <n-modal
-      :show="!!aiResult"
+      :show="aiModalOpen"
       preset="card"
-      title="AI 生成的提交信息"
+      :title="aiGenerating ? 'AI 正在生成…' : 'AI 生成的提交信息'"
       class="ai-modal"
       :bordered="false"
       :mask-closable="false"
       @update:show="(value: boolean) => !value && closeAiResult()"
     >
-      <n-space v-if="aiResult" vertical size="small">
-        <n-alert v-if="aiWillOverwrite" type="info" :bordered="false">
-          填入会覆盖当前已写的描述与正文。
-        </n-alert>
-        <n-alert v-if="aiShrinkHint" type="warning" :bordered="false">
-          {{ aiShrinkHint }}
-        </n-alert>
-        <n-alert
-          v-if="!aiResult.type"
-          type="warning"
-          :bordered="false"
-          title="模型给的 type 不在本仓库白名单内，填入后请手选 type"
-        />
-        <pre class="ai-raw">{{ aiResult.raw }}</pre>
-        <n-space justify="end">
-          <n-button size="small" quaternary @click="closeAiResult">丢弃</n-button>
-          <n-button size="small" :loading="aiGenerating" @click="onAiGenerate">重新生成</n-button>
-          <n-button size="small" type="primary" @click="applyAiResult">填入表单</n-button>
-        </n-space>
+      <n-space vertical size="small">
+        <!-- 生成中：流式显示模型正在写的内容，并可随时取消 -->
+        <template v-if="aiGenerating">
+          <div class="ai-stream-label">
+            {{ aiStream ? "模型正在输出（确认前不会写入表单）" : "等待模型响应…" }}
+          </div>
+          <pre class="ai-stream">{{ aiStream || "…" }}</pre>
+          <n-space justify="end">
+            <n-button size="small" @click="cancelAi">取消生成</n-button>
+          </n-space>
+        </template>
+
+        <template v-else-if="aiResult">
+          <n-alert v-if="aiWillOverwrite" type="info" :bordered="false">
+            填入会覆盖当前已写的描述与正文。
+          </n-alert>
+          <n-alert v-if="aiReused" type="info" :bordered="false">
+            暂存区改动与上次生成时相同，已复用上次结果；想重新问模型点「重新生成」。
+          </n-alert>
+          <n-alert v-if="aiShrinkHint" type="warning" :bordered="false">
+            {{ aiShrinkHint }}
+          </n-alert>
+          <n-alert v-if="!aiResult.type" type="warning" :bordered="false">
+            模型给的 type 不在本仓库白名单内，请在上面手选一个。
+          </n-alert>
+          <div v-if="aiTemplateFooter" class="muted">
+            填入时脚注框会补上模板里的固定脚注：{{ aiTemplateFooter }}
+          </div>
+
+          <!-- 字段直接可编辑：不让人为了改一个字先填回表单再改 -->
+          <div class="identity-row">
+            <div class="identity-cell">
+              <n-select
+                v-model:value="aiResult.type"
+                :options="typeOptions"
+                placeholder="type"
+                filterable
+                :tag="typeOptions.length === 0"
+              />
+            </div>
+            <div class="identity-cell">
+              <n-auto-complete
+                v-model:value="aiResult.scope"
+                :options="scopeOptions"
+                placeholder="scope（可选）"
+                clearable
+              />
+            </div>
+          </div>
+          <div class="desc-field">
+            <n-input v-model:value="aiResult.description" placeholder="描述" />
+            <div class="counter" :class="{ over: aiHeaderOver }">
+              <span :title="aiHeaderOver ? '超长只告警，不拦截' : '标题长度'">
+                {{ aiHeaderLength }} / {{ spec?.subjectMaxLength ?? 72 }}
+              </span>
+            </div>
+          </div>
+          <n-input
+            v-model:value="aiResult.body"
+            type="textarea"
+            placeholder="正文（可选）"
+            :autosize="{ minRows: 3, maxRows: 8 }"
+          />
+
+          <!-- 用真实内核校验弹窗里的草稿，改完立刻知道能不能过 -->
+          <div v-if="aiBlockers.length || aiWarnings.length" class="violations">
+            <div v-for="item in [...aiBlockers, ...aiWarnings]" :key="item.reason" class="violation">
+              <n-tag :type="item.blocking ? 'error' : 'warning'" size="small" :bordered="false">
+                {{ item.blocking ? "拦截" : "告警" }}
+              </n-tag>
+              <div class="violation-text">
+                <span class="violation-title">{{ item.title }}</span>
+                <span class="muted">{{ item.hint }}</span>
+              </div>
+            </div>
+          </div>
+          <div v-else-if="aiOutcome?.conformant" class="muted">这条信息符合本仓库规范</div>
+
+          <details class="ai-raw-wrap">
+            <summary>模型原文</summary>
+            <pre class="ai-raw">{{ aiResult.raw }}</pre>
+          </details>
+
+          <n-alert v-if="aiError" type="warning" :bordered="false">{{ aiError }}</n-alert>
+
+          <n-space justify="space-between" align="center">
+            <n-space size="small">
+              <n-button
+                size="small"
+                :disabled="aiGenerating"
+                title="让模型把这条信息改短一些"
+                @click="onAiRefine('shorter')"
+              >
+                更短
+              </n-button>
+              <n-button
+                size="small"
+                :disabled="aiGenerating"
+                title="让模型写得更具体一些"
+                @click="onAiRefine('detailed')"
+              >
+                更具体
+              </n-button>
+            </n-space>
+            <n-space size="small">
+              <n-button size="small" quaternary @click="closeAiResult">丢弃</n-button>
+              <n-button size="small" @click="onAiGenerate(true)">重新生成</n-button>
+              <n-button size="small" type="primary" :disabled="aiChecking" @click="applyAiResult">
+                填入表单
+              </n-button>
+            </n-space>
+          </n-space>
+        </template>
       </n-space>
     </n-modal>
   </n-card>
@@ -733,6 +1103,37 @@ onUnmounted(() => release?.());
   word-break: break-word;
   font-size: 12px;
   line-height: 1.6;
+}
+
+.ai-stream-label {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.ai-stream {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  min-height: 72px;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-1);
+}
+
+.ai-raw-wrap {
+  font-size: 12px;
+}
+
+.ai-raw-wrap > summary {
+  cursor: pointer;
+  color: var(--text-3);
+  user-select: none;
+  margin-bottom: 6px;
 }
 
 .amend {
