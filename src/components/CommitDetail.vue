@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import dayjs from "dayjs";
 import {
@@ -18,8 +18,9 @@ import type { Commit } from "@/api/commit";
 import { useDetailStore } from "@/stores/detail";
 
 /**
- * 「历史」页右半边：选中提交的信息 + 它改了哪些文件 + 其中一个文件的差异。
- * 清单和差异都是现取的，行数据本身仍来自左边那一列（`commit`），这里不重复取一次提交。
+ * 「历史」页底部面板：选中提交的信息 + 它改了哪些文件 + 其中一个文件的差异。
+ * 面板横向占满内容区：左侧一列是文件清单，右侧是差异正文，两边各自滚动。
+ * 清单和差异都是现取的，行数据本身仍来自上方的列表（`commit`），这里不重复取一次提交。
  */
 const props = defineProps<{
   repoId: number | null;
@@ -27,7 +28,7 @@ const props = defineProps<{
 }>();
 
 const store = useDetailStore();
-const emit = defineEmits<{ verify: [sha: string] }>();
+const emit = defineEmits<{ verify: [sha: string]; close: [] }>();
 
 const STATUS_LETTER: Record<ChangeStatus, string> = {
   add: "A",
@@ -63,6 +64,90 @@ watch(
   },
   { immediate: true },
 );
+
+/** 提交正文默认折成一行，长正文展开才占高度，避免把下方的文件/差异区挤没 */
+const bodyOpen = ref(false);
+const bodyLong = computed(() => {
+  const body = props.commit?.body.trim() ?? "";
+  // 阈值压低到 32 字：窄窗口里 40 多字也已经被省略号截断，再高就不给展开入口了
+  return body.length > 32 || body.includes("\n");
+});
+watch(
+  () => props.commit?.id,
+  () => {
+    bodyOpen.value = false;
+  },
+);
+
+/* ---- 左栏文件清单宽度：可拖拽、可双击复位、按本地偏好记忆 ---- */
+const FILES_MIN = 160;
+const FILES_MAX = 460;
+const FILES_DEFAULT = 260;
+const DIFF_MIN = 300;
+const FILES_WIDTH_KEY = "git-tidy:history:files-width";
+
+function readFilesWidth(): number {
+  try {
+    const raw = localStorage.getItem(FILES_WIDTH_KEY);
+    const parsed = raw === null ? Number.NaN : Number(raw);
+    if (!Number.isFinite(parsed)) return FILES_DEFAULT;
+    return Math.min(Math.max(parsed, FILES_MIN), FILES_MAX);
+  } catch {
+    return FILES_DEFAULT;
+  }
+}
+
+function persistFilesWidth(value: number) {
+  try {
+    localStorage.setItem(FILES_WIDTH_KEY, String(value));
+  } catch {
+    // 存不下只是下次打开回到默认宽度，不值得打断拖拽
+  }
+}
+
+const workspaceEl = ref<HTMLElement | null>(null);
+const filesWidth = ref(readFilesWidth());
+const filesDragging = ref(false);
+let stopFilesDrag: (() => void) | null = null;
+
+function startFilesResize(event: PointerEvent) {
+  if (event.button !== 0) return;
+  const el = workspaceEl.value;
+  if (!el) return;
+  const rect = el.getBoundingClientRect();
+  // 工作区左边框 + 分隔条本身占掉一点；右栏至少留 DIFF_MIN，窗口窄时不能把 diff 挤没
+  const left = rect.left + 1;
+  const max = Math.min(FILES_MAX, Math.max(FILES_MIN, rect.width - DIFF_MIN - 3));
+  const previousUserSelect = document.body.style.userSelect;
+  filesDragging.value = true;
+  document.body.style.userSelect = "none";
+  const onMove = (move: PointerEvent) => {
+    const next = Math.min(Math.max(move.clientX - left, FILES_MIN), max);
+    filesWidth.value = Math.round(next);
+  };
+  const onUp = () => {
+    filesDragging.value = false;
+    document.body.style.userSelect = previousUserSelect;
+    persistFilesWidth(filesWidth.value);
+    stopFilesDrag?.();
+  };
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+  window.addEventListener("blur", onUp);
+  stopFilesDrag = () => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+    window.removeEventListener("blur", onUp);
+    stopFilesDrag = null;
+  };
+}
+
+function resetFilesWidth() {
+  filesWidth.value = FILES_DEFAULT;
+  persistFilesWidth(FILES_DEFAULT);
+}
+
+onBeforeUnmount(() => stopFilesDrag?.());
 
 /**
  * 一次提交总共改了多少。Rust 侧从完整的 numstat 汇总好带过来：清单超过闸门被截断时，
@@ -209,6 +294,13 @@ const tree = computed<DirNode>(() => {
 
 /** 收起的目录。默认全展开：多数提交只改几个文件，收起来反倒要多点一次 */
 const collapsed = reactive(new Set<string>());
+// 换一条提交要清空：同名目录在另一条提交里可能就该展开，继承上一条的折叠状态像莫名少文件
+watch(
+  () => props.commit?.id,
+  () => {
+    collapsed.clear();
+  },
+);
 
 function toggleDir(path: string) {
   if (collapsed.has(path)) collapsed.delete(path);
@@ -258,39 +350,62 @@ function copyMessage() {
     <n-empty v-if="commit === null" description="选一条提交看它改了什么" class="placeholder" />
 
     <template v-else>
-      <div class="head">
-        <code class="sha" :title="commit.id">{{ commit.id.slice(0, 10) }}</code>
-        <span class="subject" :title="commit.subject">{{ commit.subject }}</span>
-        <span class="head-actions">
-          <n-button quaternary size="tiny" title="复制完整 SHA" @click="copy(commit.id, 'sha')">
-            {{ copied === "sha" ? "已复制" : "SHA" }}
-          </n-button>
-          <n-button quaternary size="tiny" title="复制提交信息（标题 + 正文）" @click="copyMessage">
-            {{ copied === "message" ? "已复制" : "信息" }}
-          </n-button>
+      <div class="top">
+        <div class="head">
+          <code class="sha" :title="commit.id">{{ commit.id.slice(0, 10) }}</code>
+          <span class="subject" :title="commit.subject">{{ commit.subject }}</span>
+          <span class="head-actions">
+            <n-button quaternary size="tiny" title="复制完整 SHA" @click="copy(commit.id, 'sha')">
+              {{ copied === "sha" ? "已复制" : "SHA" }}
+            </n-button>
+            <n-button quaternary size="tiny" title="复制提交信息（标题 + 正文）" @click="copyMessage">
+              {{ copied === "message" ? "已复制" : "信息" }}
+            </n-button>
+            <n-button
+              v-if="forgeLinks?.commit"
+              quaternary
+              size="tiny"
+              :title="`在 ${forgeLinks.host} 打开这条提交`"
+              @click="openUrl(forgeLinks.commit)"
+            >
+              {{ forgeLinks.host }}
+            </n-button>
+          </span>
           <n-button
-            v-if="forgeLinks?.commit"
             quaternary
             size="tiny"
-            :title="`在 ${forgeLinks.host} 打开这条提交`"
-            @click="openUrl(forgeLinks.commit)"
+            title="关闭详情（Esc）"
+            class="head-close"
+            @click="emit('close')"
           >
-            {{ forgeLinks.host }}
+            ✕
           </n-button>
-        </span>
-      </div>
+        </div>
 
-      <div class="meta muted">
-        {{ commit.authorName }} &lt;{{ commit.authorEmail }}&gt; ·
-        {{ dayjs(commit.time * 1000).format("YYYY-MM-DD HH:mm") }}
-        <template v-if="commit.signature">
-          · <span class="sign-label">{{ commit.signature.label }}</span>
-          <span v-if="commit.signature.signer">（{{ commit.signature.signer }}）</span>
-          <n-button quaternary size="tiny" @click="emit('verify', commit.id)">验签</n-button>
-        </template>
-        <span v-else>· 未签名</span>
+        <div class="meta muted">
+          {{ commit.authorName }} &lt;{{ commit.authorEmail }}&gt; ·
+          {{ dayjs(commit.time * 1000).format("YYYY-MM-DD HH:mm") }}
+          <template v-if="commit.signature">
+            · <span class="sign-label">{{ commit.signature.label }}</span>
+            <span v-if="commit.signature.signer">（{{ commit.signature.signer }}）</span>
+            <n-button quaternary size="tiny" @click="emit('verify', commit.id)">验签</n-button>
+          </template>
+          <span v-else>· 未签名</span>
+        </div>
+        <div v-if="commit.body" class="body-wrap">
+          <pre class="body" :class="{ expanded: bodyOpen }" :title="bodyOpen ? undefined : commit.body">{{ commit.body }}</pre>
+          <n-button
+            v-if="bodyLong"
+            quaternary
+            size="tiny"
+            class="body-toggle"
+            :title="bodyOpen ? '收起提交正文' : '展开提交正文'"
+            @click="bodyOpen = !bodyOpen"
+          >
+            {{ bodyOpen ? "收起" : "展开" }}
+          </n-button>
+        </div>
       </div>
-      <pre v-if="commit.body" class="body">{{ commit.body }}</pre>
 
       <n-alert
         v-if="store.error"
@@ -307,12 +422,17 @@ function copyMessage() {
         <span class="muted">正在读这条提交改了哪些文件…</span>
       </div>
 
-      <template v-else-if="store.detail">
-        <div v-if="store.detail.totalChanges === 0" class="no-change">
-          <n-empty size="small" description="这次提交没有改动文件（例如空合并）" />
-        </div>
+      <div v-else-if="store.detail && store.detail.totalChanges === 0" class="no-change">
+        <n-empty size="small" description="这次提交没有改动文件（例如空合并）" />
+      </div>
 
-        <template v-else>
+      <div
+        v-else-if="store.detail"
+        ref="workspaceEl"
+        class="workspace"
+        :style="{ '--files-width': `${filesWidth}px` }"
+      >
+        <aside class="files-pane">
           <div class="files">
             <div class="files-line muted">
               <!-- 文件数照 Rust 报的真实总数：清单超过闸门被截断时 changes.length 会少 -->
@@ -375,7 +495,17 @@ function copyMessage() {
               </div>
             </template>
           </div>
+        </aside>
 
+        <div
+          class="files-divider"
+          :class="{ dragging: filesDragging }"
+          title="拖动调整文件清单宽度，双击恢复默认"
+          @pointerdown="startFilesResize"
+          @dblclick="resetFilesWidth"
+        ></div>
+
+        <section class="diff-pane">
           <div class="diff-line">
             <span class="file-title">{{ store.file?.path ?? "" }}</span>
             <label class="ws muted">
@@ -385,8 +515,8 @@ function copyMessage() {
           </div>
 
           <diff-view :diff="store.diff" :loading="store.diffLoading" :error="store.diffError" @retry="retry" />
-        </template>
-      </template>
+        </section>
+      </div>
     </template>
   </div>
 </template>
@@ -396,14 +526,27 @@ function copyMessage() {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 10px 12px;
+  height: 100%;
+  box-sizing: border-box;
+  padding: 8px 12px 10px;
+  overflow: hidden;
   font-size: 13px;
+}
+
+/* 提交头：标题、元信息、正文压成一块；底下的 workspace 吃掉剩余高度 */
+.top {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
 }
 
 .head {
   display: flex;
   align-items: baseline;
   gap: 8px;
+  min-width: 0;
 }
 
 
@@ -418,6 +561,8 @@ function copyMessage() {
 }
 
 .subject {
+  flex: 0 1 auto;
+  min-width: 0;
   font-weight: 600;
   overflow: hidden;
   white-space: nowrap;
@@ -426,6 +571,7 @@ function copyMessage() {
 
 .meta {
   font-size: 12px;
+  line-height: 1.5;
 }
 
 .sign-label {
@@ -443,7 +589,7 @@ function copyMessage() {
   gap: 2px;
   flex: none;
   margin-left: auto;
-  margin-right: -6px;
+  margin-right: -4px;
   opacity: 0.45;
   transition: opacity 120ms ease;
 }
@@ -452,12 +598,17 @@ function copyMessage() {
   opacity: 1;
 }
 
+/* 关闭按钮常驻可见：面板标题那一行省掉之后，这是唯一明确的收起入口 */
+.head-close {
+  flex: none;
+  margin-right: -4px;
+}
+
 .no-change {
-  padding: 28px 0;
+  padding: 18px 0;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--surface);
-  margin-top: 6px;
 }
 
 /* 目录行：整行可点，用来折叠；比文件行轻，避免和"文件"抢注意力 */
@@ -501,50 +652,127 @@ function copyMessage() {
   opacity: 0.75;
 }
 
+.body-wrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 2px;
+}
+
 .body {
-  margin: 4px 0 0;
-  padding: 8px;
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 4px 8px;
   background: var(--surface-sunken);
   border-radius: 6px;
-  white-space: pre-wrap;
-  word-break: break-word;
+  /* 默认折成一行：长正文不占高度，要看全文点旁边的展开 */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-family: inherit;
   font-size: 12px;
-  /* 正文可以很长：这一栏给个上限，剩下的滚动看，不能把文件列表挤出可视区 */
-  max-height: 120px;
+  line-height: 18px;
+}
+
+.body.expanded {
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 96px;
   overflow: auto;
 }
 
+.body-toggle {
+  flex: none;
+}
+
 .block {
-  margin-top: 6px;
+  margin-top: 0;
+  /* 报错详情可能很长：面板高度有限，让它自己滚，不能被 .detail 的 overflow:hidden 裁掉 */
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow: auto;
 }
 
 .waiting {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 12px 0;
+  padding: 12px 4px;
 }
 
-.files {
-  flex: none;
-  max-height: 30vh;
-  overflow: auto;
+/* ---- 宽面板工作区：左文件清单 / 右差异正文，中间一条可拖分隔条 ---- */
+.workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--surface);
-  margin-top: 6px;
+  overflow: hidden;
+}
+
+.files-pane {
+  flex: none;
+  width: var(--files-width, 260px);
+  min-width: 160px;
+  /* 右栏至少留 300px：窗口变窄或用户把左栏拖太宽时由这里兜底 */
+  max-width: calc(100% - 300px);
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.files-divider {
+  flex: none;
+  width: 3px;
+  cursor: col-resize;
+  background: var(--border);
+  position: relative;
+  transition: background 120ms ease;
+}
+
+.files-divider:hover,
+.files-divider.dragging {
+  background: var(--accent);
+}
+
+.files-divider::after {
+  content: "";
+  position: absolute;
+  display: block;
+  inset: 0 -5px;
+}
+
+.diff-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.files {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
 }
 
 .files-line {
   display: flex;
-  gap: 10px;
+  flex-wrap: wrap;
+  column-gap: 10px;
+  row-gap: 2px;
   padding: 5px 8px;
   border-bottom: 1px solid var(--border-soft);
   font-size: 12px;
   background: var(--surface-sunken);
   position: sticky;
   top: 0;
+  z-index: 1;
 }
 
 .merge-note {
@@ -619,16 +847,24 @@ function copyMessage() {
 }
 
 .diff-line {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  margin-top: 6px;
-  padding-bottom: 4px;
+  gap: 10px;
+  padding: 5px 8px;
+  background: var(--surface-sunken);
   border-bottom: 1px solid var(--border-soft);
 }
 
+.diff-pane :deep(.diff) {
+  flex: 1;
+  min-height: 0;
+}
+
 .file-title {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;

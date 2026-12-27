@@ -880,8 +880,9 @@ watch([() => props.diff?.path, viewMode], () => {
  */
 .toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 4px 8px;
   padding: 4px 8px;
   border-bottom: 1px solid var(--border);
 }
@@ -889,6 +890,7 @@ watch([() => props.diff?.path, viewMode], () => {
 /* 左半边（摆法 / 跳转 / 处数）与右半边（高亮）分开，窗口窄也不会挤成一团 */
 .spacer {
   flex: 1;
+  min-width: 0;
 }
 
 /**

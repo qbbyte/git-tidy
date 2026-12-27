@@ -13,7 +13,7 @@ import type { Commit } from "@/api/commit";
 
 
 /**
- * 「历史」页右半边的状态：选中提交的改动清单，加上其中一个文件的差异。
+ * 「历史」页底部面板的状态：选中提交的改动清单，加上其中一个文件的差异。
  *
  * 两个请求各自一个序号。共用一个的话，点文件会把还在飞的清单请求判成过期，
  * 而清单正是那个文件的出处。
@@ -50,7 +50,12 @@ export const useDetailStore = defineStore("detail", () => {
    * `known` 是列表里那一条行数据。给了就用，不额外起进程；不给（比如从文件历史跳过来）
    * 才去取一条——那一次多出来的 IPC 只发生在跳转路径上，不在高频的列表点选上。
    */
-  async function open(repoId: number, commitSha: string | null, known: Commit | null = null) {
+  async function open(
+    repoId: number,
+    commitSha: string | null,
+    known: Commit | null = null,
+    initialFile: Change | null = null,
+  ) {
     const mine = ++detailSeq;
     ++diffSeq;
     ++rowSeq;
@@ -73,10 +78,14 @@ export const useDetailStore = defineStore("detail", () => {
       // 点下一条时这条已经没人等了：落下来会把旧提交盖回去
       if (mine !== detailSeq) return;
       detail.value = got;
-      // 顺手把第一个能看 diff 的文件选上：不然右侧一大片空白，只剩一句"点左边清单里的
-      // 一个文件"，用户还得再点一次才看得到内容。子模块指针读不了 diff，跳过。
-      const first = got.changes.find((change) => !change.gitlink);
-      if (first) void pickFile(repoId, first);
+      // 从行内清单点进来的文件优先：它点名了要看哪个文件，不能再被"自动选第一个"盖掉。
+      // 没点名时才顺手选第一个能看 diff 的文件，不然右边一大片空白，还得用户再点一次。
+      // 子模块指针读不了 diff，跳过。
+      const picked =
+        initialFile !== null && !initialFile.gitlink
+          ? initialFile
+          : got.changes.find((change) => !change.gitlink);
+      if (picked) void pickFile(repoId, picked);
     } catch (err) {
       if (mine !== detailSeq) return;
       error.value = wrapError(err);

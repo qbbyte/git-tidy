@@ -236,6 +236,8 @@ function toggleInline(commit: Commit) {
   const opening = inline.sha.value !== commit.id;
   void inline.toggle(repoId.value, commit.id);
   if (!opening) return;
+  // 行内展开和底部详情是同一份改动的两种看法：同时开会把列表纵向空间吃光，开一个就收另一个
+  if (detail.sha !== null) detail.close();
   // 展开后把面板底边拉进视口：点在最后一行上时面板会落在屏幕外，看着像没反应
   void nextTick(() => {
     const el = scrollEl.value;
@@ -249,11 +251,11 @@ function toggleInline(commit: Commit) {
   });
 }
 
-/** 点面板里的文件：右侧详情栏打开这条提交并定位到该文件 */
+/** 点面板里的文件：下方详情栏打开这条提交并定位到该文件 */
 function openInlineFile(commit: Commit, change: Change) {
   if (repoId.value === null || change.gitlink) return;
-  void detail.open(repoId.value, commit.id, commit);
-  void detail.pickFile(repoId.value, change);
+  // 点的是行内清单里的某个文件：交给 open 作为首选，清单落地后不会再跳回第一个文件
+  void detail.open(repoId.value, commit.id, commit, change);
 }
 
 /** 换仓库 / 换分支 / 换筛选：列表整个重来，滚动位置与窗口一起归零 */
@@ -274,6 +276,10 @@ function pick(sha: string) {
   if (detail.sha === sha) { detail.close(); return; }
   if (repoId.value === null) return;
   void detail.open(repoId.value, sha, commit);
+  // 底部面板弹出会把列表视口从下方截掉一截：刚点的那行若靠下，会被面板盖住。
+  // 等面板 DOM 落定、clientHeight 变小之后再把它滚回可视区。
+  const index = commitStore.commits.findIndex((c) => c.id === sha);
+  if (index >= 0) void nextTick(() => revealIndex(index));
 }
 
 /**
@@ -351,25 +357,37 @@ async function verifySignature(sha: string) {
 }
 
 /**
- * 详情栏的分栏宽度。
+ * 详情栏的分栏高度（底部面板）。
  *
- * 默认 34%、上限 50%：这一栏是"看某一条提交改了什么"，左边那条历史列表才是这页的主体，
- * 遮掉一半以后描述列会被压得只剩几个字。`containerMinWidth` 保证窗口再窄也给 diff 留
- * 出可读宽度，超了就由列表让位。
+ * 详情放在列表下方而不是右侧：历史列表的列宽是 "描述 1fr + 四个定宽列"，
+ * 右侧再插一栏会把描述列挤到只剩两枚标签（窗口 1440 时列表只剩 ~700px）。
+ * 底部面板横向占满内容区，列表列宽不再随详情开合变化；代价是纵向列表可见行数变少。
+ *
+ * 默认 48%、下限 25%（再低 diff 只剩几行）、上限 68%（再高列表明细就读不成）。
+ * 纵向不套"补集下限"：min/max 两端已经同时保住面板与列表的可用高度。
+ *
+ * 键名带 v2：旧的 45% 偏好是在没有提交头内联关闭按钮、正文不折叠的版本下拖出来的，
+ * 换新键让默认高度按这版的视觉重新生效；用户再拖仍然会记住。
  */
 const splitContainer = ref<HTMLElement | null>(null);
 const divider = usePaneDivider({
   container: splitContainer,
-  storageKey: "git-tidy:history:detail",
-  fallback: 0.34,
-  min: 0.22,
-  max: 0.5,
+  storageKey: "git-tidy:history:detail-bottom-v2",
+  fallback: 0.48,
+  min: 0.25,
+  max: 0.68,
   unit: "ratio",
-  // 详情栏在右边：宽度是从右边缘量过来的，不写这个，拖动会跟手反着走
+  // 底部面板：高度是从容器底边量过来的，不写这个，拖动会跟手反着走
+  axis: "y",
   anchor: "end",
-  containerMinWidth: 380,
+  containerMinWidth: 0,
 });
 const showDetail = computed(() => detail.sha !== null);
+
+// 底部详情打开时收起行内展开面板，避免两个文件清单同时占纵向空间
+watch(showDetail, (open) => {
+  if (open) inline.close();
+});
 
 const outgoingBranch = computed(() => repos.repoState?.branch ?? null);
 const firstUnpushedIndex = computed(() =>
@@ -418,6 +436,8 @@ function selectAt(index: number) {
   if (!commit || repoId.value === null) return;
   void detail.open(repoId.value, commit.id, commit);
   revealIndex(index);
+  // 详情从关闭变为打开时，面板会占掉列表下方一截；等它落定后再确认一次选中行可见
+  void nextTick(() => revealIndex(index));
 }
 
 function onKeyDown(event: KeyboardEvent) {
@@ -823,7 +843,7 @@ onBeforeUnmount(() => {
                     >
                       还有
                       {{ (inline.detail.value?.totalChanges ?? 0) - INLINE_MAX_FILES }}
-                      个文件，点右侧详情看全部
+                      个文件，点下方详情看全部
                     </div>
                   </template>
                 </div>
@@ -842,18 +862,19 @@ onBeforeUnmount(() => {
           @dblclick="divider.reset"
         />
 
-        <!-- 提交详情面板 -->
+        <!-- 提交详情面板（底部）：横向占满，高度由分隔条拖动；标题与关闭按钮并入提交头 -->
         <div
           v-if="showDetail"
           class="detail-pane"
-          :style="{ flexBasis: `${divider.size.value * 100}%` }"
+          :style="{ height: `${divider.size.value * 100}%` }"
         >
-          <div class="detail-head">
-            <span class="detail-title">提交详情</span>
-            <n-button quaternary size="tiny" title="关闭" @click="detail.close()">✕</n-button>
-          </div>
           <div class="detail-scroll">
-            <commit-detail :repo-id="repoId" :commit="selectedCommit" @verify="verifySignature" />
+            <commit-detail
+              :repo-id="repoId"
+              :commit="selectedCommit"
+              @verify="verifySignature"
+              @close="detail.close()"
+            />
           </div>
         </div>
       </div>
@@ -894,17 +915,19 @@ onBeforeUnmount(() => {
   height: 100%;
 }
 
-/* ---- 历史主体：滚动区 + 详情面板 ---- */
+/* ---- 历史主体：上方滚动区 + 下方详情面板 ---- */
 .history-body {
   flex: 1;
   min-height: 0;
   display: flex;
+  flex-direction: column;
   overflow: hidden;
 }
 
 /* ---- 唯一的滚动区：分支图与列表共享 ---- */
 .scroll-area {
   flex: 1;
+  min-height: 0;
   min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
@@ -945,11 +968,11 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-/* ---- 分隔条 ---- */
+/* ---- 分隔条（横向，拖的是底部面板高度） ---- */
 .divider {
   flex: none;
-  width: 3px;
-  cursor: col-resize;
+  height: 3px;
+  cursor: row-resize;
   background: var(--border);
   position: relative;
   transition: background 120ms ease;
@@ -964,10 +987,10 @@ onBeforeUnmount(() => {
   content: "";
   position: absolute;
   display: block;
-  inset: 0 -6px;
+  inset: -6px 0;
 }
 
-/* ---- 详情面板 ---- */
+/* ---- 详情面板（底部） ---- */
 .detail-pane {
   flex: none;
   display: flex;
@@ -975,26 +998,10 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 
-.detail-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex: none;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface);
-}
-
-.detail-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-2);
-}
-
 .detail-scroll {
   flex: 1;
   min-height: 0;
-  overflow: auto;
+  overflow: hidden;
 }
 
 /* 窗口化的上下占位块：只负责撑高度，别吃掉 hover / 点击 */
