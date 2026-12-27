@@ -6,7 +6,7 @@ use tauri::{AppHandle, Manager, State};
 use crate::error::GitError;
 use crate::store::paths::{self, Storage, StorageSource};
 use crate::store::prefs::{Preferences, Prefs};
-use crate::store::usage::{Usage, UsageRecord, UsageTotals};
+use crate::store::usage::{write_atomic, Usage, UsageRecord, UsageTotals};
 
 /// 读个人偏好（需求 6.7 的第二层）。纯读，界面每次进设置页都能调。
 #[tauri::command]
@@ -165,16 +165,9 @@ pub async fn ai_usage_export(path: String, content: String) -> Result<(), GitErr
     if target.is_dir() {
         return Err(GitError::Internal("选中的是一个目录，不是文件".into()));
     }
-    tauri::async_runtime::spawn_blocking(move || {
-        if let Some(dir) = target.parent() {
-            if !dir.as_os_str().is_empty() {
-                std::fs::create_dir_all(dir).map_err(GitError::internal)?;
-            }
-        }
-        std::fs::write(&target, content.as_bytes()).map_err(GitError::internal)
-    })
-    .await
-    .map_err(GitError::internal)?
+    tauri::async_runtime::spawn_blocking(move || write_atomic(&target, &content))
+        .await
+        .map_err(GitError::internal)?
 }
 
 #[cfg(test)]

@@ -33,6 +33,8 @@ export function aiUsageList() {
 export interface AiUsageBucket {
   requests: number;
   failed: number;
+  /** 失败但服务端回了 usage（已计费）的请求数；与 failed 有重叠 */
+  billed: number;
   estimated: number;
   promptTokens: number;
   completionTokens: number;

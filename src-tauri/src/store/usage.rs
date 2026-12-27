@@ -12,6 +12,9 @@ const USAGE_FILE: &str = "ai_usage.jsonl";
 const TOTALS_FILE: &str = "ai_usage_totals.json";
 /// 最多保留这么多条：一次请求一条，2000 条够回看很久；超出时丢最旧的。
 pub const MAX_RECORDS: usize = 2000;
+/// `by_day` 只服务界面的 1/7/30 天窗口，留 60 天余量；再旧的日期桶直接丢掉，
+/// 否则累计文件会随天数无限变大、每次记录都要重写整份。
+const MAX_TOTAL_DAYS: usize = 60;
 /// 失败原因只留一小段：它是给人看的线索，不是完整日志。
 const MAX_ERROR_CHARS: usize = 300;
 
@@ -67,6 +70,8 @@ impl Default for UsageRecord {
 pub struct UsageBucket {
     pub requests: u64,
     pub failed: u64,
+    /// 失败但服务端回了 usage（已计费）的请求数；与 failed 有重叠，用于把 token 消耗对平
+    pub billed: u64,
     pub estimated: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
@@ -77,6 +82,9 @@ impl UsageBucket {
         self.requests += 1;
         if !record.ok {
             self.failed += 1;
+            if record.billed {
+                self.billed += 1;
+            }
         }
         // 失败且没有服务端 usage 的请求不计 token；billed 的失败请求按返回的 usage 计
         if !(record.ok || record.billed) {
@@ -141,6 +149,14 @@ impl UsageTotals {
                 .add_plain(record);
         }
     }
+
+    /// 日期桶超过上限时丢最早的（key 是 `YYYY-MM-DD`，字典序即时间序）。
+    /// 只动 `by_day`，顶层累计与用途 / 模型分桶不受影响。
+    fn prune_days(&mut self) {
+        while self.by_day.len() > MAX_TOTAL_DAYS {
+            self.by_day.pop_first();
+        }
+    }
 }
 
 struct UsageState {
@@ -176,7 +192,7 @@ impl Usage {
 
         // 累计文件存在就信它；不存在（老版本 / 首次升级）就从现有明细重算一份基线。
         // 注意这里先按完整未裁剪的明细算，再裁记录，首次升级不会把累计数先缩水一次。
-        let totals = match std::fs::read_to_string(&totals_path)
+        let mut totals = match std::fs::read_to_string(&totals_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<UsageTotals>(&raw).ok())
         {
@@ -189,6 +205,8 @@ impl Usage {
                 computed
             }
         };
+        // 老版本写下的累计文件可能已经攒了很多天，读进来顺手裁到上限
+        totals.prune_days();
 
         if records.len() > MAX_RECORDS {
             let cut = records.len() - MAX_RECORDS;
@@ -259,6 +277,7 @@ impl Usage {
         }
         let mut next_totals = guard.totals.clone();
         next_totals.add(&record);
+        next_totals.prune_days();
 
         self.persist_records(&next_records)?;
         if let Err(err) = self.persist_totals(&next_totals) {
@@ -277,7 +296,9 @@ impl Usage {
             .state
             .write()
             .map_err(|_| GitError::Internal("AI 用量记录被占用，无法清空".into()))?;
-        for path in [&self.path, &self.totals_path] {
+        // 先删累计再删明细：若第二步失败，磁盘上只剩明细，下次启动会从明细重建累计，
+        // 与内存里的状态一致；反过来会留下"明细空、累计在"的错账
+        for path in [&self.totals_path, &self.path] {
             match std::fs::remove_file(path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -305,13 +326,14 @@ impl Usage {
     }
 
     fn persist_totals(&self, totals: &UsageTotals) -> Result<(), GitError> {
-        let body = serde_json::to_string_pretty(totals).map_err(GitError::internal)?;
+        // 机器自己读写的累计文件用紧凑 JSON：每次记录都要整份重写，省掉缩进空白
+        let body = serde_json::to_string(totals).map_err(GitError::internal)?;
         write_atomic(&self.totals_path, &body)
     }
 }
 
 /// 同目录临时文件 + rename：写到一半断电不会留下半截文件。
-fn write_atomic(path: &Path, body: &str) -> Result<(), GitError> {
+pub(crate) fn write_atomic(path: &Path, body: &str) -> Result<(), GitError> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(GitError::internal)?;
     }
@@ -528,6 +550,7 @@ mod tests {
         assert_eq!(totals.completion_tokens, 10);
         let bucket = totals.by_model.get("deepseek-chat").expect("model bucket");
         assert_eq!(bucket.failed, 1);
+        assert_eq!(bucket.billed, 1, "已计费的失败单独计数，用于未计价提示");
         assert_eq!(bucket.prompt_tokens, 50);
     }
 
@@ -593,5 +616,34 @@ mod tests {
         let reopened = Usage::load(dir.path());
         assert_eq!(reopened.list().len(), 1, "明细文件也回滚，不会多出一条");
         assert_eq!(reopened.list()[0].ts, 1_000);
+    }
+
+    #[test]
+    fn daily_buckets_are_pruned_beyond_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let usage = Usage::load(dir.path());
+        let day_of = |i: usize| format!("2026-{:02}-{:02}", i / 28 + 1, i % 28 + 1);
+        let total = MAX_TOTAL_DAYS + 5;
+        for i in 0..total {
+            let mut record = sample((i + 1) as u64, true);
+            record.day = day_of(i);
+            usage.record(record).expect("record");
+        }
+
+        let totals = usage.totals();
+        assert_eq!(totals.by_day.len(), MAX_TOTAL_DAYS, "日期桶被裁到上限");
+        assert!(!totals.by_day.contains_key(&day_of(0)), "最早的日期桶被丢掉");
+        assert!(totals.by_day.contains_key(&day_of(total - 1)), "最新一天还在");
+        assert_eq!(totals.requests as usize, total, "顶层累计不受日期裁剪影响");
+        assert_eq!(
+            totals.prompt_tokens as usize,
+            total * 120,
+            "顶层 token 累计不受日期裁剪影响"
+        );
+
+        // 重启后重新读盘：累计文件里也只有上限那么多天
+        let reopened = Usage::load(dir.path());
+        assert_eq!(reopened.totals().by_day.len(), MAX_TOTAL_DAYS);
+        assert_eq!(reopened.totals().requests as usize, total);
     }
 }
