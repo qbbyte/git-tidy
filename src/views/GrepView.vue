@@ -58,13 +58,26 @@ const scopeOptions = [
   { label: "提交历史（内容变更）", value: "history" },
 ];
 
-watch(scope, () => {
+/**
+ * 每次搜索的序号：结果回来时只有"最近一次发起"的才允许落地。
+ * 慢请求（大仓库 grep）后发先至时，旧结果不能把新结果盖掉。
+ */
+let runSeq = 0;
+
+/** 清空结果并作废在途请求：切仓库、切 scope 时调用，否则旧仓库/旧范围的命中会挂在新页面里 */
+function resetResults() {
+  runSeq += 1;
+  loading.value = false;
   files.value = [];
   hits.value = [];
   truncated.value = false;
   searched.value = false;
   collapsed.value = new Set();
-});
+}
+
+watch(scope, resetResults);
+// 切仓库后不保留上一个仓库的结果：之前只有 scope 的 watch，切仓库会把旧命中留着
+watch(repoId, resetResults);
 
 function formatTime(ts: number) {
   return dayjs(ts * 1000).format("YYYY-MM-DD HH:mm");
@@ -82,22 +95,26 @@ async function run() {
     message.warning("请输入搜索内容");
     return;
   }
-  if (!hasRepo.value) return;
+  // 正在搜索时忽略重复触发：连按回车不该并发发两次同样的请求
+  if (!hasRepo.value || loading.value) return;
+  const id = repoId.value as number;
+  const mine = ++runSeq;
   loading.value = true;
   searched.value = true;
   try {
     if (isHistory.value) {
-      const res = await pickaxeSearch(repoId.value as number, {
+      const res = await pickaxeSearch(id, {
         pattern: pattern.value,
         ignoreCase: ignoreCase.value,
         fixed: fixed.value,
         rev: rev.value || undefined,
         pathFilter: pathFilter.value || undefined,
       });
+      if (mine !== runSeq) return;
       hits.value = res.hits;
       truncated.value = res.truncated;
     } else {
-      const res = await grepSearch(repoId.value as number, {
+      const res = await grepSearch(id, {
         pattern: pattern.value,
         ignoreCase: ignoreCase.value,
         fixed: fixed.value,
@@ -105,17 +122,20 @@ async function run() {
         rev: scope.value === "rev" ? rev.value : undefined,
         pathFilter: pathFilter.value || undefined,
       });
+      if (mine !== runSeq) return;
       files.value = res.files;
       truncated.value = res.truncated;
       collapsed.value = new Set();
     }
   } catch (err) {
+    // 已经被切仓库 / 切范围作废的请求，失败也不该弹提示
+    if (mine !== runSeq) return;
     const e = wrapError(err);
     message.error(e.message);
     files.value = [];
     hits.value = [];
   } finally {
-    loading.value = false;
+    if (mine === runSeq) loading.value = false;
   }
 }
 
