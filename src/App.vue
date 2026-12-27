@@ -26,6 +26,7 @@ import NewBranchModal from "@/components/NewBranchModal.vue";
 import GitLogDrawer from "@/components/GitLogDrawer.vue";
 import { useReposStore } from "@/stores/repos";
 import { useWriteStore } from "@/stores/write";
+import { useAutoFetchStore } from "@/stores/autoFetch";
 import { usePrefsStore as usePrefs } from "@/stores/prefs";
 import { INTERRUPT_LABEL, type Interrupt } from "@/api/refs";
 import { FONT_UI, RADIUS_CONTROL, paletteValues } from "@/styles/tokens";
@@ -72,6 +73,7 @@ const route = useRoute();
 const router = useRouter();
 const repos = useReposStore();
 const writes = useWriteStore();
+const autoFetch = useAutoFetchStore();
 const addRepoVisible = ref(false);
 const newBranchVisible = ref(false);
 /** 底部 Git 命令日志抽屉。诊断用，收起时组件整个卸载，不占布局也不轮询 */
@@ -296,6 +298,8 @@ function go(name: string | number) {
 
 const shortcutContext: ShortcutContext = {
   refresh() {
+    // 手动刷新也顺带后台抓一次：没拉取也能看到远程新提交（结果回来时 store 会再刷列表）
+    void autoFetch.runNow(true);
     if (runShell("refresh")) return;
     void repos.refreshAll();
     // 冲突清单走的是 ls-files -u，不在仓库状态里；停在冲突页时 F5 也要把它重读
@@ -387,6 +391,7 @@ onMounted(() => {
   void restoreLastRepo();
   void startupUpdateCheck();
   initTheme();
+  autoFetch.start();
 });
 
 /**
@@ -431,6 +436,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onKeyDown);
   document.removeEventListener("contextmenu", onContextMenu);
+  autoFetch.stop();
   cancelProgress?.();
 });
 

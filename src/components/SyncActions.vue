@@ -11,10 +11,27 @@ import DownloadIcon from "@vicons/tabler/es/Download";
 import UploadIcon from "@vicons/tabler/es/Upload";
 import { useReposStore } from "@/stores/repos";
 import { useWriteStore } from "@/stores/write";
+import { useAutoFetchStore } from "@/stores/autoFetch";
 
 const repos = useReposStore();
 const writes = useWriteStore();
+const autoFetch = useAutoFetchStore();
 const message = useMessage();
+
+/** 按钮悬停提示补一句后台抓取状态：让"为什么徽标变了 / 怎么没更新"有据可查 */
+const fetchTitle = computed(() => {
+  const base = syncBehind.value > 0 ? `${syncBehind.value} 个提交待拉取` : "拉取远程更新";
+  if (autoFetch.running) return `${base} · 正在后台抓取…`;
+  const state = autoFetch.lastState;
+  if (!state) return base;
+  const at = autoFetch.lastAtLabel;
+  if (!state.ok) {
+    return state.error
+      ? `${base} · 上次后台抓取失败 ${at}：${state.error}`
+      : `${base} · 上次后台抓取失败 ${at}`;
+  }
+  return `${base} · 上次后台抓取 ${at}`;
+});
 
 const syncBranch = computed(() => repos.repoState?.branch ?? null);
 const syncAhead = computed(() => repos.repoState?.ahead ?? 0);
@@ -75,7 +92,7 @@ async function doPush() {
         quaternary
         :disabled="!writes.canWrite"
         :loading="writes.syncAction === 'pull' || writes.syncAction === 'fetch'"
-        :title="syncBehind > 0 ? `${syncBehind} 个提交待拉取` : '拉取远程更新'"
+        :title="fetchTitle"
       >
         <template #icon><n-icon :component="DownloadIcon" size="16" /></template>
         拉取

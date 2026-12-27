@@ -24,6 +24,12 @@ pub struct Preferences {
     pub flow_prefixes: FlowPrefixes,
     /// 启动时检查一次更新（需求 7.24）。关掉就完全不联网问版本
     pub auto_update: bool,
+    /// 后台自动抓取：打开仓库、窗口回到前台、定时静默执行 git fetch。
+    /// 只更新远程跟踪引用（refs/remotes/*），不碰本地分支与工作区；
+    /// 历史页靠它看到远程新提交（与 IDEA 的后台 fetch 同思路）
+    pub auto_fetch: bool,
+    /// 后台抓取间隔（分钟）。写盘前夹到 1..=120
+    pub fetch_interval_min: u32,
     /// 提交列表显示哪些列。默认全开——省的是眼睛，不是数据
     pub columns: Columns,
     pub window: WindowState,
@@ -221,6 +227,12 @@ impl Default for WindowState {
 pub const MIN_WINDOW_WIDTH: u32 = 960;
 pub const MIN_WINDOW_HEIGHT: u32 = 600;
 
+/// 后台抓取间隔（分钟）的上下限与默认值。下限 1 分钟：再快就是在打远程；
+/// 上限 120 分钟：再慢就不像"自动"了。
+pub const MIN_FETCH_INTERVAL_MIN: u32 = 1;
+pub const MAX_FETCH_INTERVAL_MIN: u32 = 120;
+pub const DEFAULT_FETCH_INTERVAL_MIN: u32 = 5;
+
 impl Default for Preferences {
     fn default() -> Self {
         Self {
@@ -228,6 +240,8 @@ impl Default for Preferences {
             theme: ThemeMode::default(),
             flow_prefixes: FlowPrefixes::default(),
             auto_update: true,
+            auto_fetch: true,
+            fetch_interval_min: DEFAULT_FETCH_INTERVAL_MIN,
             columns: Columns::default(),
             window: WindowState::default(),
             last_repo_id: None,
@@ -246,6 +260,9 @@ impl Preferences {
         fixed.window.width = fixed.window.width.max(MIN_WINDOW_WIDTH);
         fixed.window.height = fixed.window.height.max(MIN_WINDOW_HEIGHT);
         fixed.ai.diff_budget = fixed.ai.diff_budget.clamp(MIN_DIFF_BUDGET, MAX_DIFF_BUDGET);
+        fixed.fetch_interval_min = fixed
+            .fetch_interval_min
+            .clamp(MIN_FETCH_INTERVAL_MIN, MAX_FETCH_INTERVAL_MIN);
         fixed.ssh.key_path = fixed.ssh.key_path.trim().to_string();
         // 主机名只去空白，不在这里补默认值：补了会让"写出去的值"和"传进来的值"不等；
         // 空串本身就表示"按 github.com 处理"，由 `host_or_default` 解释
@@ -555,6 +572,25 @@ mod tests {
         let parsed: Preferences = serde_json::from_str(legacy).expect("老文件要能读");
         assert_eq!(parsed.tools, ToolsConfig::default());
         assert_eq!(parsed.pull_strategy, PullStrategy::Rebase);
+    }
+
+    /// 后台自动抓取默认开启；间隔写离谱了要夹到上下限
+    #[test]
+    fn auto_fetch_defaults_on_and_interval_is_clamped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = Prefs::load(dir.path());
+        let got = first.get();
+        assert!(got.auto_fetch, "后台抓取默认开启，要关只能显式关");
+        assert_eq!(got.fetch_interval_min, DEFAULT_FETCH_INTERVAL_MIN);
+
+        let mut next = got.clone();
+        next.fetch_interval_min = 0;
+        first.replace(next.clone()).expect("write");
+        assert_eq!(first.get().fetch_interval_min, MIN_FETCH_INTERVAL_MIN);
+
+        next.fetch_interval_min = u32::MAX;
+        first.replace(next).expect("write");
+        assert_eq!(first.get().fetch_interval_min, MAX_FETCH_INTERVAL_MIN);
     }
 }
 

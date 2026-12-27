@@ -60,6 +60,10 @@ export interface Preferences {
   theme: ThemeMode;
   flowPrefixes: FlowPrefixes;
   autoUpdate: boolean;
+  /** 后台自动抓取：打开仓库 / 窗口回到前台 / 定时静默 fetch，只更新远程跟踪引用 */
+  autoFetch: boolean;
+  /** 后台抓取间隔（分钟），Rust 侧夹在 1..=120 */
+  fetchIntervalMin: number;
   columns: Columns;
   window: WindowState;
   /** 上次打开的仓库 id；null = 没记过，或用户主动关掉了。重启后按它自动开回去 */
