@@ -55,12 +55,48 @@ impl AddMode {
 
 /// 把路径归一成可比较的形态：正斜杠、去尾斜杠；Windows 下再转小写。
 /// 只用于比较，不用于回传——回传一律用 git 自己输出的路径。
+///
+/// 先做一次真实路径解析（已存在的部分）：Windows 的 8.3 短路径、macOS 的
+/// `/var -> /private/var` 都会让 git 输出的路径与用户传进来的写法不同，
+/// 只做字符串归一化会把同一个目录判成两个。
 fn norm_path(raw: &str) -> String {
-    let normalized = raw.trim().trim_end_matches(['/', '\\']).replace('\\', "/");
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    let resolved = resolve_existing_prefix(Path::new(trimmed));
+    let text = resolved.to_string_lossy();
+    // canonicalize 在 Windows 上带 `\\?\` 前缀，去掉后与 git 输出同一形态
+    let text = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!("//{rest}")
+    } else {
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+    };
+    let normalized = text.replace('\\', "/");
     if cfg!(windows) {
         normalized.to_lowercase()
     } else {
         normalized
+    }
+}
+
+/// 对路径中「存在的最长前缀」做 canonicalize，再把不存在的剩余段原样拼回去。
+/// 目录已被删掉的失效工作树条目同样要能和用户给的路径对上。
+fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(cur) {
+            let mut out = real;
+            for part in suffix.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(name), Some(parent)) => {
+                suffix.push(name);
+                cur = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
     }
 }
 
@@ -407,6 +443,20 @@ mod tests {
         git_in(root, &["add", "-A"]);
         git_in(root, &["commit", "-q", "-m", "chore: 基线"]);
         dir
+    }
+
+    #[test]
+    fn norm_path_resolves_real_path_of_existing_prefix() {
+        // 模拟 CI 上的 8.3 短路径 / macOS 的 /var 符号链接：
+        // 目录已不存在的子路径也要能和真实路径拼出来的写法对上
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("gone").join("leaf");
+        let real = std::fs::canonicalize(dir.path()).expect("canonicalize");
+        let expected = real.join("gone").join("leaf");
+        assert_eq!(
+            norm_path(&missing.to_string_lossy()),
+            norm_path(&expected.to_string_lossy())
+        );
     }
 
     #[test]
