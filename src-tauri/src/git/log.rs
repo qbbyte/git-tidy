@@ -77,8 +77,12 @@ pub struct CommitPage {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Filter {
-    /// rev 范围：分支名、`a..b`、`HEAD~3`。空则用 HEAD
+    /// rev 范围：分支名、`a..b`、`HEAD~3`。空则用 `all_branches` 决定（默认只看 HEAD）
     pub rev: Option<String>,
+    /// 历史页默认视图：把本地分支和远程跟踪分支上的提交都列出来（`--branches --remotes HEAD`）。
+    /// 显式给了 `rev` 时以 `rev` 为准；这个字段只管"没指定 rev 时看哪儿"，不算筛选条件。
+    #[serde(default)]
+    pub all_branches: bool,
     pub authors: Vec<String>,
     pub grep: Vec<String>,
     /// 只看动过某个路径的提交
@@ -113,8 +117,9 @@ impl Filter {
     /// 就会拿到上一份可见集合算出来的泳道——那是最难发现的一类错图。
     pub fn key(&self) -> String {
         format!(
-            "rev={}|authors={}|grep={}|path={}|since={}|until={}|types={}|conformant={}",
+            "rev={}|all={}|authors={}|grep={}|path={}|since={}|until={}|types={}|conformant={}",
             self.rev.as_deref().unwrap_or("HEAD"),
+            self.all_branches,
             self.authors.join(","),
             self.grep.join(","),
             self.path.as_deref().unwrap_or(""),
@@ -128,6 +133,68 @@ impl Filter {
             },
         )
     }
+}
+
+/// 把"看哪段历史"翻成 git 的位置参数。
+///
+/// 默认的"所有分支"用 `--branches --remotes HEAD`，不用 `--all`：`--all` 会把 stash
+/// 也当成一条独立支线混进历史。末尾带上 HEAD 是为了游离 HEAD 时当前提交不至于丢。
+pub(crate) fn scope_args(filter: &Filter) -> Vec<String> {
+    match filter.rev.as_deref().map(str::trim).filter(|rev| !rev.is_empty()) {
+        Some(rev) => vec![rev.to_string()],
+        None if filter.all_branches => vec!["--branches".into(), "--remotes".into(), "HEAD".into()],
+        None => vec!["HEAD".into()],
+    }
+}
+
+/// 这个视图包含 HEAD 吗？「传出的更改」只在包含 HEAD 的视图里有意义；
+/// 明确看别的分支时（rev 不是 HEAD）按老规矩不标。
+fn scope_has_head(filter: &Filter) -> bool {
+    match filter.rev.as_deref().map(str::trim).filter(|rev| !rev.is_empty()) {
+        Some(rev) => rev.eq_ignore_ascii_case("HEAD"),
+        None => true,
+    }
+}
+
+/// 可见范围的指纹，给图缓存当键的一部分。
+///
+/// 图缓存的键里已有 HEAD 的 sha，但「所有分支」视图的可见集合还取决于本地/远程分支
+/// 指向哪儿：后台 fetch 或别处挪了分支之后 HEAD 可以一动不动，只按 sha 缓存就会继续
+/// 端出旧的泳道——新提交没图、后面所有行还全错位。显式 rev 也一样，分支挪了得重算。
+pub fn scope_stamp(repo: &Path, filter: &Filter) -> String {
+    if let Some(rev) = filter.rev.as_deref().map(str::trim).filter(|rev| !rev.is_empty()) {
+        // 区间（a..b）会输出两行端点 sha，一起进哈希；认不出的 rev 退回原文
+        return match process::run(Some(repo), &["rev-parse", rev]) {
+            Ok(out) if out.success && !out.stdout.trim().is_empty() => {
+                format!("rev:{}", fnv1a(out.stdout.trim().as_bytes()))
+            }
+            _ => format!("raw:{rev}"),
+        };
+    }
+    if !filter.all_branches {
+        return String::new();
+    }
+    match process::run(
+        Some(repo),
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    ) {
+        Ok(out) if out.success => format!("refs:{}", fnv1a(out.stdout.as_bytes())),
+        _ => String::new(),
+    }
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// 解析层筛选时一次从 git 取多少条。
@@ -193,10 +260,9 @@ pub fn list_with_meta(
     }
 
     let total = meta.total;
-    let revision = filter.rev.clone().unwrap_or_else(|| "HEAD".to_string());
 
     if !filter.needs_post_filter() {
-        let mut commits = log_window(repo, filter, &revision, skip, limit)?;
+        let mut commits = log_window(repo, filter, skip, limit)?;
         for commit in &mut commits {
             commit.unpushed = meta.unpushed.contains(commit.id.as_str());
         }
@@ -213,7 +279,7 @@ pub fn list_with_meta(
     let mut truncated = false;
 
     while page.len() < limit {
-        let chunk = log_window(repo, filter, &revision, scanned, SCAN_CHUNK)?;
+        let chunk = log_window(repo, filter, scanned, SCAN_CHUNK)?;
         if chunk.is_empty() {
             break;
         }
@@ -270,17 +336,16 @@ pub fn list_all_with_meta(
     }
 
     let total = meta.total;
-    let revision = filter.rev.clone().unwrap_or_else(|| "HEAD".to_string());
     let mut commits = Vec::new();
     let mut truncated = false;
 
     if !filter.needs_post_filter() {
-        commits = log_window(repo, filter, &revision, 0, MAX_HISTORY)?;
+        commits = log_window(repo, filter, 0, MAX_HISTORY)?;
         truncated = commits.len() >= MAX_HISTORY;
     } else {
         let mut scanned = 0usize;
         loop {
-            let chunk = log_window(repo, filter, &revision, scanned, SCAN_CHUNK)?;
+            let chunk = log_window(repo, filter, scanned, SCAN_CHUNK)?;
             if chunk.is_empty() {
                 break;
             }
@@ -313,7 +378,8 @@ pub fn list_all_with_meta(
 }
 
 fn unpushed_shas(repo: &Path, filter: &Filter) -> HashSet<String> {
-    if filter.rev.is_some() {
+    // 「传出的更改」是相对当前分支的上游算的：视图里不含 HEAD 时（明确看别的分支）不标
+    if !scope_has_head(filter) {
         return HashSet::new();
     }
     let Ok(out) = process::run(Some(repo), &["rev-list", "@{upstream}..HEAD"]) else {
@@ -339,12 +405,11 @@ pub fn visible_nodes(
     filter: &Filter,
     spec: &Spec,
 ) -> Result<Vec<super::graph::Node>, GitError> {
-    let revision = filter.rev.clone().unwrap_or_else(|| "HEAD".to_string());
     // 分片扫描上限与列表一致：两边的可见集合必须同一份，不能一个看到头一个看不到
     let mut commits: Vec<Commit> = Vec::new();
     let mut scanned = 0usize;
     loop {
-        let chunk = log_window(repo, filter, &revision, scanned, SCAN_CHUNK)?;
+        let chunk = log_window(repo, filter, scanned, SCAN_CHUNK)?;
         if chunk.is_empty() {
             break;
         }
@@ -408,10 +473,12 @@ fn keeps(commit: &Commit, filter: &Filter, spec: &Spec) -> bool {
 ///
 /// `rev-list` 不认 `--format/-n/--skip`，所以这里单独拼一套：git 认识的条件是一样的。
 pub(crate) fn count(repo: &Path, filter: &Filter) -> Result<usize, GitError> {
-    let revision = filter.rev.clone().unwrap_or_else(|| "HEAD".to_string());
+    let scope = scope_args(filter);
     let mut args = vec!["rev-list", "--count"];
     args.extend(condition_args(filter));
-    args.push(revision.as_str());
+    for arg in &scope {
+        args.push(arg.as_str());
+    }
     if let Some(path) = filter.path.as_deref() {
         args.push("--");
         args.push(path);
@@ -424,13 +491,13 @@ pub(crate) fn count(repo: &Path, filter: &Filter) -> Result<usize, GitError> {
 fn log_window(
     repo: &Path,
     filter: &Filter,
-    revision: &str,
     offset: usize,
     limit: usize,
 ) -> Result<Vec<Commit>, GitError> {
     let format = format!("--format={}", FIELDS.join(FIELD_HEX));
     let offset = offset.to_string();
     let limit = limit.to_string();
+    let scope = scope_args(filter);
     let mut args = vec![
         // --topo-order：子一定在父之前，且一条支线不被日期切散。
         // 图列（git/graph.rs）按同一个顺序算泳道，两边顺序必须一致，
@@ -448,7 +515,9 @@ fn log_window(
     args.push(&offset);
     args.push("-n");
     args.push(&limit);
-    args.push(revision);
+    for arg in &scope {
+        args.push(arg.as_str());
+    }
     if let Some(path) = filter.path.as_deref() {
         args.push("--");
         args.push(path);
@@ -493,8 +562,7 @@ pub(crate) fn condition_args(filter: &Filter) -> Vec<&str> {
 /// 所以绕开分页：一次 `log -n limit`，剩下的聚合在调用方做。`limit` 是硬上限，
 /// 调用方必须自己把“只统计了前 N 条”说出来（需求 5.10：10 万级仓库不做全量统计）。
 pub fn scan(repo: &Path, filter: &Filter, limit: usize) -> Result<Vec<Commit>, GitError> {
-    let revision = filter.rev.clone().unwrap_or_else(|| "HEAD".to_string());
-    log_window(repo, filter, &revision, 0, limit)
+    log_window(repo, filter, 0, limit)
 }
 
 /// 读一条提交本身（标题/作者/正文/父）。
@@ -653,6 +721,11 @@ fn push_badge(badges: &mut Vec<Badge>, item: &str, head: bool) {
     let Some((kind, name)) = refs::classify(full) else {
         return; // `grafted:` 这类项不是一个引用名字，画不出徽标
     };
+    // refs/remotes/origin/HEAD 是指向默认分支的符号引用：clone 出来的仓库都有，
+    // 但和 origin/main 挂在一起只是重复噪声（引用面板那边也已按 symref 过滤）
+    if kind == refs::RefKind::Remote && name.ends_with("/HEAD") {
+        return;
+    }
 
     badges.push(Badge {
         name: name.to_string(),
@@ -911,7 +984,7 @@ mod tests {
 
         let page = plain(dir.path(), 0, 10);
         let listed: Vec<&str> = page.commits.iter().map(|c| c.id.as_str()).collect();
-        let walked: Vec<String> = crate::git::graph::history(dir.path())
+        let walked: Vec<String> = crate::git::graph::history(dir.path(), false)
             .expect("读父子")
             .into_iter()
             .map(|node| node.sha)
@@ -1019,6 +1092,18 @@ mod tests {
         .expect("解析");
         let kinds: Vec<RefKind> = c.refs.iter().map(|badge| badge.kind).collect();
         assert_eq!(kinds, vec![RefKind::Branch, RefKind::Remote]);
+    }
+
+    #[test]
+    fn symbolic_remote_head_badge_is_dropped() {
+        // clone 出来的仓库里 %D 会同时给出 origin/HEAD 和 origin/main，前者只是重复噪声
+        let c = parse_commit(&record_for(
+            "refs/remotes/origin/HEAD, refs/remotes/origin/main",
+            "正文",
+        ))
+        .expect("解析");
+        assert_eq!(c.refs.len(), 1);
+        assert_eq!(c.refs[0].name, "origin/main");
     }
 
     #[test]
@@ -1369,6 +1454,176 @@ mod tests {
                 .commits
                 .len()
                 == 1
+        );
+    }
+
+    /// 历史页默认视图：别的本地分支、远程跟踪分支上的提交都要列出来；
+    /// 显式 rev 仍然优先；「传出的更改」按 HEAD 的上游照常标
+    #[test]
+    fn all_branches_view_lists_other_branches_and_remotes() {
+        let dir = repo();
+        commit(dir.path(), "a.txt", "feat: 主线");
+        let main_ref = git_in(dir.path(), &["rev-parse", "--abbrev-ref", "HEAD"]);
+        let base = git_in(dir.path(), &["rev-parse", "HEAD"]);
+
+        git_in(dir.path(), &["checkout", "-q", "-b", "side"]);
+        commit(dir.path(), "b.txt", "feat: 支线");
+        git_in(dir.path(), &["checkout", "-q", &main_ref]);
+
+        // 模拟别人推上去、本地当前分支还没合的提交
+        git_in(dir.path(), &["checkout", "-q", "--detach"]);
+        commit(dir.path(), "c.txt", "feat: 远程");
+        let remote = git_in(dir.path(), &["rev-parse", "HEAD"]);
+        git_in(
+            dir.path(),
+            &["update-ref", "refs/remotes/origin/other", &remote],
+        );
+        git_in(dir.path(), &["checkout", "-q", &main_ref]);
+
+        // 给当前分支配一个上游，再新增一条本地提交
+        git_in(
+            dir.path(),
+            &[
+                "update-ref",
+                &format!("refs/remotes/origin/{main_ref}"),
+                &base,
+            ],
+        );
+        git_in(
+            dir.path(),
+            &["config", &format!("branch.{main_ref}.remote"), "origin"],
+        );
+        // 光有 branch.*.remote/merge 还不够：@{upstream} 认的是远程的 refspec 映射
+        git_in(
+            dir.path(),
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+        );
+        git_in(
+            dir.path(),
+            &[
+                "config",
+                &format!("branch.{main_ref}.merge"),
+                &format!("refs/heads/{main_ref}"),
+            ],
+        );
+        commit(dir.path(), "d.txt", "feat: 本地新增");
+
+        let head_only = filtered_list(dir.path(), Filter::default(), Spec::default(), 0, 50);
+        assert_eq!(head_only.total, 2, "默认还是只看 HEAD");
+        assert_eq!(head_only.commits.len(), 2);
+
+        let all = Filter {
+            all_branches: true,
+            ..Filter::default()
+        };
+        let page = filtered_list(dir.path(), all.clone(), Spec::default(), 0, 50);
+        assert_eq!(page.total, 4, "总数也要按所有分支数");
+        let subjects: Vec<&str> = page.commits.iter().map(|c| c.subject.as_str()).collect();
+        for wanted in ["feat: 主线", "feat: 支线", "feat: 远程", "feat: 本地新增"] {
+            assert!(subjects.contains(&wanted), "缺少「{wanted}」：{subjects:?}");
+        }
+        let local = page
+            .commits
+            .iter()
+            .find(|c| c.subject == "feat: 本地新增")
+            .expect("本地新增");
+        assert!(local.unpushed, "所有分支视图里，HEAD 上游之外的提交仍要标为传出");
+        assert!(
+            page.commits
+                .iter()
+                .filter(|c| c.subject != "feat: 本地新增")
+                .all(|c| !c.unpushed),
+            "已在上游里的提交不该标成传出"
+        );
+
+        // 显式 rev 优先于 all_branches
+        let side = filtered_list(
+            dir.path(),
+            Filter {
+                rev: Some("side".into()),
+                all_branches: true,
+                ..Filter::default()
+            },
+            Spec::default(),
+            0,
+            50,
+        );
+        assert_eq!(side.total, 2, "side 分支：主线 + 支线");
+        assert!(side.commits.iter().all(|c| !c.unpushed), "明确看别的分支时不标传出");
+
+        // 列表与图必须走同一份可见集合、同一个顺序，否则行和图对不上
+        let nodes = super::super::graph::history(dir.path(), true).expect("读图");
+        assert_eq!(
+            page.commits
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            nodes.iter().map(|n| n.sha.as_str()).collect::<Vec<_>>(),
+            "所有分支视图下列表与图的顺序必须一致"
+        );
+
+        // stash 挂在 refs/stash 上，既不是分支也不是远程引用：不能像 --all 那样混进来
+        fs::write(dir.path().join("wip.txt"), "wip\n").expect("write");
+        git_in(dir.path(), &["stash", "push", "-q", "-u", "-m", "临时"]);
+        let with_stash = filtered_list(dir.path(), all, Spec::default(), 0, 50);
+        assert_eq!(with_stash.total, 4, "stash 不是分支，不该出现在所有分支视图里");
+    }
+
+    #[test]
+    fn scope_args_and_stamp_follow_the_visible_refs() {
+        assert_eq!(scope_args(&Filter::default()), vec!["HEAD"]);
+        assert_eq!(
+            scope_args(&Filter {
+                all_branches: true,
+                ..Filter::default()
+            }),
+            vec!["--branches", "--remotes", "HEAD"],
+            "所有分支不用 --all，避免 stash 混进历史"
+        );
+        assert_eq!(
+            scope_args(&Filter {
+                rev: Some("side".into()),
+                all_branches: true,
+                ..Filter::default()
+            }),
+            vec!["side"],
+            "显式 rev 优先"
+        );
+
+        let dir = repo();
+        commit(dir.path(), "a.txt", "feat: 一");
+        let all = Filter {
+            all_branches: true,
+            ..Filter::default()
+        };
+        assert!(scope_stamp(dir.path(), &Filter::default()).is_empty(), "只看 HEAD 时键里已有 sha，不再多算");
+        let before = scope_stamp(dir.path(), &all);
+        assert!(!before.is_empty());
+        assert_eq!(before, scope_stamp(dir.path(), &all), "引用没动时指纹稳定");
+
+        git_in(dir.path(), &["branch", "side"]);
+        assert_ne!(
+            before,
+            scope_stamp(dir.path(), &all),
+            "新增分支后可见集合变了，指纹必须跟着变"
+        );
+
+        let branch_scope = Filter {
+            rev: Some("side".into()),
+            ..Filter::default()
+        };
+        let stamp = scope_stamp(dir.path(), &branch_scope);
+        assert_eq!(stamp, scope_stamp(dir.path(), &branch_scope), "分支没动，指纹不变");
+        commit(dir.path(), "b.txt", "feat: 二");
+        git_in(dir.path(), &["branch", "-f", "side", "HEAD"]);
+        assert_ne!(
+            stamp,
+            scope_stamp(dir.path(), &branch_scope),
+            "显式 rev 指向的分支挪了，图缓存也得失效"
         );
     }
 

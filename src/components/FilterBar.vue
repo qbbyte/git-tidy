@@ -43,7 +43,19 @@ defineExpose({
   },
 });
 
-const rev = ref<string | null>(props.filter.rev ?? null);
+/** 下拉里的哨兵值：选它代表「所有分支（含远程）」，下发为 allBranches = true、不传 rev */
+const ALL_BRANCHES = "__all__";
+/** 选它代表「仅当前分支」：下发为 rev = HEAD，与不传 rev 等价，但算一个显式选择 */
+const CURRENT_BRANCH = "HEAD";
+
+/** 把 store 里的 filter 映射回下拉的值：显式 rev 优先，其次看 allBranches */
+function revFromFilter(filter: CommitFilter): string {
+  if (filter.rev) return filter.rev;
+  return filter.allBranches ? ALL_BRANCHES : CURRENT_BRANCH;
+}
+
+/** 当前生效的视图（常驻下拉显示用）：显式 rev 优先，其次看 allBranches */
+const viewValue = computed(() => revFromFilter(props.filter));
 const author = ref<string>(props.filter.authors?.[0] ?? "");
 const keyword = ref<string>(props.filter.grep?.[0] ?? "");
 const path = ref<string>(props.filter.path ?? "");
@@ -59,7 +71,6 @@ const conformant = ref<"any" | "yes" | "no">(
 watch(
   () => props.filter,
   (next) => {
-    rev.value = next.rev ?? null;
     author.value = next.authors?.[0] ?? "";
     keyword.value = next.grep?.[0] ?? "";
     path.value = next.path ?? "";
@@ -70,15 +81,26 @@ watch(
   },
 );
 
-/** 分支/标签补全。ref 名允许重名（本地 feat/x 与 origin/feat/x），所以带上来源前缀 */
-const revOptions = computed(() =>
-  props.refs
-    .filter((ref) => ref.kind !== "remote")
+/**
+ * 分支/标签补全。ref 名允许重名（本地 feat/x 与 origin/feat/x），所以带上来源前缀。
+ * 远程跟踪分支也要能选到：后台抓取只更新 refs/remotes/*，要看别人新推的提交就得选它。
+ */
+const revOptions = computed(() => [
+  { label: "所有分支（含远程）", value: ALL_BRANCHES },
+  { label: "当前分支", value: CURRENT_BRANCH },
+  ...props.refs
+    // origin/HEAD 是符号引用，指向默认分支，不单独占一个选项
+    .filter((ref) => !(ref.kind === "remote" && ref.name.endsWith("/HEAD")))
     .map((ref) => ({
-      label: `${ref.kind === "tag" ? "标签" : "分支"} ${ref.name}`,
+      label:
+        ref.kind === "tag"
+          ? `标签 ${ref.name}`
+          : ref.kind === "remote"
+            ? `远程分支 ${ref.name}`
+            : `分支 ${ref.name}`,
       value: ref.name,
     })),
-);
+]);
 
 const conformantOptions = [
   { label: "不限", value: "any" },
@@ -86,10 +108,16 @@ const conformantOptions = [
   { label: "只看不合规", value: "no" },
 ];
 
-/** 组一份条件出来。空值一律不传，Rust 侧 `Filter` 的 default 才是那个语义 */
+/**
+ * 组一份条件出来。空值一律不传，Rust 侧 `Filter` 的 default 才是那个语义。
+ *
+ * 分支视图不在这里改：它由常驻下拉即时生效（`onViewSelect`），这里只把当前生效的
+ * 视图原样带过去，避免应用草稿（比如刚敲的作者）时顺手把用户还没确认的分支也换了。
+ */
 function collect(): CommitFilter {
   const next: CommitFilter = {};
-  if (rev.value !== null && rev.value.trim() !== "") next.rev = rev.value.trim();
+  if (props.filter.rev) next.rev = props.filter.rev;
+  else if (props.filter.allBranches) next.allBranches = true;
   if (author.value.trim() !== "") next.authors = [author.value.trim()];
   if (keyword.value.trim() !== "") next.grep = [keyword.value.trim()];
   if (path.value.trim() !== "") next.path = path.value.trim();
@@ -103,7 +131,9 @@ function collect(): CommitFilter {
 /** 把条件摊平成固定形状再比：字段顺序、缺省空值都不该算成"改了" */
 function normalizeProps(filter: CommitFilter): CommitFilter {
   const next: CommitFilter = {};
+  // 键顺序要和 collect 保持一致：dirty 是拿 JSON.stringify 直接比的
   if (filter.rev) next.rev = filter.rev;
+  else if (filter.allBranches) next.allBranches = true;
   if (filter.authors && filter.authors.length > 0) next.authors = filter.authors;
   if (filter.grep && filter.grep.length > 0) next.grep = filter.grep;
   if (filter.path) next.path = filter.path;
@@ -114,6 +144,22 @@ function normalizeProps(filter: CommitFilter): CommitFilter {
     next.conformant = filter.conformant;
   }
   return next;
+}
+
+/**
+ * 常驻视图下拉：选中即生效，只换范围、保留其余已生效条件。
+ * 不把弹层里的草稿一起应用——分支视图和作者/路径这些"填完再应用"的条件是两回事。
+ */
+function onViewSelect(value: string | null) {
+  const scope = value?.trim() ?? "";
+  const rest = normalizeProps(props.filter);
+  delete rest.rev;
+  delete rest.allBranches;
+  const next: CommitFilter = {};
+  // 键顺序与 collect/normalizeProps 保持一致：dirty 是拿 JSON.stringify 比的
+  if (scope === "" || scope === ALL_BRANCHES) next.allBranches = true;
+  else next.rev = scope;
+  emit("apply", { ...next, ...rest });
 }
 
 const dirty = computed(
@@ -146,7 +192,13 @@ type ChipKey = "rev" | "authors" | "path" | "since" | "until" | "types" | "confo
 const chips = computed<Chip[]>(() => {
   const f = props.filter;
   const out: Chip[] = [];
-  if (f.rev) out.push({ key: "rev", label: `分支 ${f.rev}`, title: "分支 / rev 范围" });
+  if (f.rev) {
+    out.push({
+      key: "rev",
+      label: f.rev === CURRENT_BRANCH ? "当前分支" : `分支 ${f.rev}`,
+      title: "分支 / rev 范围",
+    });
+  }
   if (f.authors?.length) {
     out.push({ key: "authors", label: `作者 ${f.authors.join("、")}`, title: "作者" });
   }
@@ -168,6 +220,8 @@ const chips = computed<Chip[]>(() => {
 function removeChip(key: ChipKey) {
   const next = normalizeProps(props.filter);
   delete next[key];
+  // 撤掉分支条件 = 回到默认视图（所有分支），而不是悄悄退回只看 HEAD
+  if (key === "rev") next.allBranches = true;
   emit("apply", next);
 }
 
@@ -176,7 +230,6 @@ function apply() {
 }
 
 function clear() {
-  rev.value = null;
   author.value = "";
   keyword.value = "";
   path.value = "";
@@ -189,7 +242,6 @@ function clear() {
 
 /** 弹层里的「重置」只回填草稿，不下发：草稿和已生效的是两件事 */
 function resetDraft() {
-  rev.value = props.filter.rev ?? null;
   author.value = props.filter.authors?.[0] ?? "";
   keyword.value = props.filter.grep?.[0] ?? "";
   path.value = props.filter.path ?? "";
@@ -217,6 +269,23 @@ function resetDraft() {
         </template>
       </n-input>
 
+      <!--
+        常驻的分支视图下拉（对齐 IDEA 日志工具条）：当前看哪些分支一眼可见，
+        切换即生效；默认「所有分支（含远程）」，不挂 chip。
+      -->
+      <n-select
+        class="view"
+        size="small"
+        :value="viewValue"
+        :options="revOptions"
+        filterable
+        tag
+        clearable
+        placeholder="所有分支"
+        title="查看哪些分支的提交（可输入分支名或 rev 范围，如 HEAD~5）"
+        @update:value="onViewSelect"
+      />
+
       <!-- 生效条件：一枚一个，点叉直接撤 -->
       <div v-if="chips.length" class="chips">
         <span v-for="chip in chips" :key="chip.key" class="chip">
@@ -235,8 +304,8 @@ function resetDraft() {
       <span class="spacer" />
 
       <!--
-        路径 / 日期 / type / 合规性 收进这一层：它们大部分时候不用，平铺会把搜索框
-        挤到几十像素（内容区扣除侧栅只有约 950px）。按钮上带生效项数。
+        作者 / 路径 / 日期 / type / 合规性 收进这一层：它们大部分时候不用，平铺会把搜索框
+        挤到几十像素（内容区扣除侧栅只有约 950px）。分支视图已经常驻在搜索框旁边。
       -->
       <n-popover trigger="click" placement="bottom-end" :show-arrow="false">
         <template #trigger>
@@ -253,18 +322,6 @@ function resetDraft() {
           </n-button>
         </template>
         <div class="more">
-          <div class="more-row">
-            <span class="more-key">分支 / rev 范围</span>
-            <n-select
-              v-model:value="rev"
-              :options="revOptions"
-              filterable
-              tag
-              clearable
-              size="small"
-              placeholder="例如 main、HEAD~5"
-            />
-          </div>
           <div class="more-row">
             <span class="more-key">作者</span>
             <n-input v-model:value="author" size="small" clearable placeholder="作者名或邮箱片段" />
@@ -341,6 +398,12 @@ function resetDraft() {
   flex: none;
   width: 300px;
   max-width: 40%;
+}
+
+/* 常驻分支视图下拉：够放下「远程分支 origin/xxx」，又不抢搜索框的位置 */
+.view {
+  flex: none;
+  width: 168px;
 }
 
 .search-icon {

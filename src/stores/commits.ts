@@ -38,7 +38,7 @@ export const useCommitStore = defineStore("commits", () => {
   const error = ref<GitTidyError | null>(null);
   /** 列表与图都只取最近 MAX_HISTORY 条：超了要明说，不能让人以为看到了全量 */
   const truncated = ref(false);
-  const filter = ref<CommitFilter>({});
+  const filter = ref<CommitFilter>({ allBranches: true });
   const filtering = computed(() => !filterIsEmpty(filter.value));
 
   const graphRows = shallowRef(new Map<string, GraphRow>());
@@ -92,6 +92,14 @@ export const useCommitStore = defineStore("commits", () => {
     return loadAll(repoId);
   }
 
+  /**
+   * 后台刷新（自动抓取后）用：不清空旧列表，新数据回来再替换。
+   * `open` 会先把 commits 置空，放在定时任务里会让列表闪一下空白。
+   */
+  function reload(repoId: number) {
+    return loadAll(repoId);
+  }
+
   function applyFilter(repoId: number, next: CommitFilter) {
     filter.value = next;
     commits.value = [];
@@ -101,7 +109,8 @@ export const useCommitStore = defineStore("commits", () => {
   }
 
   function clearFilter(repoId: number) {
-    return applyFilter(repoId, {});
+    // 清空筛选回到默认视图（所有分支），不是退回只看 HEAD
+    return applyFilter(repoId, { allBranches: true });
   }
 
   async function loadGraphWindow(repoId: number, count: number, shot: CommitFilter) {
@@ -142,6 +151,7 @@ export const useCommitStore = defineStore("commits", () => {
     graphError,
     rowFor,
     open,
+    reload,
     applyFilter,
     clearFilter,
   };

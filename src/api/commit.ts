@@ -56,6 +56,12 @@ export interface CommitPage {
 export interface CommitFilter {
   /** rev 范围：分支名、`a..b`、`HEAD~3` */
   rev?: string | null;
+  /**
+   * 没指定 rev 时的视图：true = 所有分支（含远程跟踪分支），缺省/false = 只看 HEAD。
+   * 历史页默认就是 true（对齐 IDEA 的 All branches）；它是视图而不是筛选条件，
+   * 所以不计入 filterIsEmpty 的判断。
+   */
+  allBranches?: boolean;
   authors?: string[];
   grep?: string[];
   /** 只看动过某个路径的提交 */
@@ -152,6 +158,8 @@ export function fetchGraph(repoId: number, skip: number, count: number, filter?:
 /** 有没有任何筛选条件。空条件与"没传"在 Rust 侧是同一条代码路径 */
 export function filterIsEmpty(filter: CommitFilter): boolean {
   return (
+    // 「所有分支」是历史页的默认视图，不算筛选；否则一进来就挂着"清空"按钮和一枚 chip
+    filter.allBranches === true &&
     !filter.rev &&
     !filter.path &&
     !filter.since &&

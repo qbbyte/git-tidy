@@ -111,8 +111,9 @@ fn page_of(
         cache.invalidate(id);
         return Ok(graph::Page::default());
     };
-    // 键带筛选签名：未筛选时就是 "HEAD sha|"，形状与以前一致
-    let key = format!("{head}|{}", filter.key());
+    // 键带筛选签名 + 可见范围指纹：未筛选且只看 HEAD 时形状与以前一致；
+    // 「所有分支」视图下后台 fetch 挪了远程引用但 HEAD 没动，靠指纹才能让缓存失效
+    let key = format!("{head}|{}|{}", filter.key(), log::scope_stamp(path, filter));
 
     let rows = match cache.reuse(id, &key) {
         Some(rows) => rows,
@@ -135,7 +136,7 @@ fn page_of(
 /// 所以结果进缓存，再翻页不再重算。
 fn visible_walk(path: &Path, filter: &Filter, spec: &Spec) -> Result<Vec<graph::Node>, GitError> {
     if filter.is_empty() {
-        return graph::history(path);
+        return graph::history(path, filter.all_branches);
     }
     log::visible_nodes(path, filter, spec)
 }

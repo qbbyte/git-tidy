@@ -273,7 +273,7 @@ mod tests {
     #[test]
     fn meta_cache_keys_on_head_and_filter_and_invalidates() {
         let cache = MetaCache::default();
-        let key = "rev=HEAD|authors=|grep=|path=|since=|until=|types=|conformant=any";
+        let key = "rev=HEAD|all=false|authors=|grep=|path=|since=|until=|types=|conformant=any";
         cache.remember(1, fake_meta(Some("abc"), key, 10));
         assert_eq!(cache.reuse(1, Some("abc"), key).unwrap().total, 10);
         assert!(cache.reuse(1, Some("def"), key).is_none());

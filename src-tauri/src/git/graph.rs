@@ -77,20 +77,35 @@ pub fn head_sha(repo: &Path) -> Result<Option<String>, GitError> {
 /// 全历史的父子节点，按 `--topo-order` 排——子一定在父之前。
 ///
 /// 泳道状态是从历史开头一路推下来的，第 N 页长什么样取决于前面所有页，
-/// 所以这里不分页：整条 HEAD 的父子关系一次读回来（只取 sha 和父指针，
+/// 所以这里不分页：整条可见历史的父子关系一次读回来（只取 sha 和父指针，
 /// 不碰 subject/body，5 万提交也就几 MB）。列表那边也必须用同一个顺序，
 /// 否则同一行在列表和在图里不是同一条 commit。
-pub fn history(repo: &Path) -> Result<Vec<Node>, GitError> {
+///
+/// `all_branches` 与列表页 `log::scope_args` 保持同一组修订参数（`--branches --remotes HEAD`），
+/// 两边顺序才严格一致。
+pub fn history(repo: &Path, all_branches: bool) -> Result<Vec<Node>, GitError> {
     if head_sha(repo)?.is_none() {
         // 空仓库没有 HEAD，也就没有图
         return Ok(Vec::new());
     }
 
-    let stdout = process::run(
-        Some(repo),
-        &["log", "-z", "--topo-order", "--format=%H%x1f%P", "HEAD"],
-    )?
-    .expect_success()?;
+    // 列表只展示前 MAX_HISTORY 条，图也只算这么多：多分支仓库的全历史可能远大于
+    // 这个数，超出部分永远不显示，没必要为它分配泳道（`-n` 与列表的截断保持同一刀）
+    let limit = super::log::MAX_HISTORY.to_string();
+    let mut args = vec![
+        "log",
+        "-z",
+        "--topo-order",
+        "--format=%H%x1f%P",
+        "-n",
+        limit.as_str(),
+    ];
+    if all_branches {
+        args.push("--branches");
+        args.push("--remotes");
+    }
+    args.push("HEAD");
+    let stdout = process::run(Some(repo), &args)?.expect_success()?;
 
     parse(&stdout)
 }
@@ -341,7 +356,8 @@ fn open_lane(lanes: &mut Vec<Option<String>>, colors: &mut Vec<usize>) -> usize 
 fn main_line(entries: &[Node]) -> HashSet<&str> {
     let mut chain: HashSet<&str> = HashSet::new();
     for (index, node) in entries.iter().enumerate() {
-        // 第 0 条是 HEAD（整张图的起点），之后只认已经挂在链上的那些提交
+        // 第 0 条是整张图的起点（只看 HEAD 时就是 HEAD；所有分支视图下是最新的分支尖端），
+        // 之后只认已经挂在链上的那些提交
         if index > 0 && !chain.contains(node.sha.as_str()) {
             continue;
         }
@@ -850,7 +866,7 @@ mod tests {
             .expect_success()
             .expect("init");
 
-        assert!(history(dir.path()).expect("空仓库不该报错").is_empty());
+        assert!(history(dir.path(), false).expect("空仓库不该报错").is_empty());
     }
 
     /// 真 git 仓库上跑一遍：合并提交的父子指针、`--topo-order` 的实际顺序都只能在这里验。
@@ -906,7 +922,7 @@ mod tests {
             &["merge", "--no-ff", "-q", "-m", "merge side", "side"],
         );
 
-        let history = history(repo).expect("读历史");
+        let history = history(repo, false).expect("读历史");
         assert_eq!(history.len(), 5, "基线 3 条 + 支线 1 条 + 合并 1 条");
         assert_eq!(history[0].parents.len(), 2, "第一行是合并提交，两个父");
         let rows = plan(&history);
@@ -950,7 +966,7 @@ mod tests {
         let sha = head_sha(repo).expect("读 sha").expect("刚提交完应有 HEAD");
         assert_eq!(sha.len(), 40, "缓存键必须是完整 sha");
         assert_eq!(
-            history(repo).expect("读历史")[0].sha,
+            history(repo, false).expect("读历史")[0].sha,
             sha,
             "--topo-order 的第一行应该就是 HEAD"
         );
@@ -1021,7 +1037,7 @@ mod tests {
         let repo = Path::new(&path);
 
         let started = std::time::Instant::now();
-        let walk = history(repo).expect("读全历史父子");
+        let walk = history(repo, false).expect("读全历史父子");
         let read = started.elapsed();
         assert_eq!(walk.len(), 50_000, "fixture 应当是 5 万提交");
 
