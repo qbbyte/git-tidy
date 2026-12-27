@@ -17,6 +17,11 @@ pub const MAX_RECORDS: usize = 2000;
 const MAX_TOTAL_DAYS: usize = 60;
 /// 失败原因只留一小段：它是给人看的线索，不是完整日志。
 const MAX_ERROR_CHARS: usize = 300;
+/// `by_purpose` / `by_model` 最多保留这么多个键；再多就归并到 `OTHER_TOTAL_KEY`。
+/// 模型名写错或频繁切换时，否则累计文件会随键数一直变大、每次记录都要重写整份。
+const MAX_TOTAL_KEYS: usize = 64;
+/// 超出键数上限后的归并桶（保留总次数与 token，只是不再区分具体名称）。
+const OTHER_TOTAL_KEY: &str = "（其它）";
 
 /// 一次 AI 请求（逻辑调用）的用量记录。
 ///
@@ -130,12 +135,14 @@ impl UsageTotals {
             self.prompt_tokens += record.prompt_tokens as u64;
             self.completion_tokens += record.completion_tokens as u64;
         }
+        let purpose_key = bucket_key(&self.by_purpose, &record.purpose);
         self.by_purpose
-            .entry(record.purpose.clone())
+            .entry(purpose_key)
             .or_default()
             .add(record);
+        let model_key = bucket_key(&self.by_model, &record.model);
         self.by_model
-            .entry(record.model.clone())
+            .entry(model_key)
             .or_default()
             .add(record);
     }
@@ -156,6 +163,16 @@ impl UsageTotals {
         while self.by_day.len() > MAX_TOTAL_DAYS {
             self.by_day.pop_first();
         }
+    }
+}
+
+/// 键数没到上限、或键已存在时用原键；否则归并到「其它」桶。
+/// 首次插入「其它」桶时可能临时到 `MAX_TOTAL_KEYS + 1`，之后再满也不会继续增长。
+fn bucket_key(map: &BTreeMap<String, UsageBucket>, key: &str) -> String {
+    if map.contains_key(key) || map.len() < MAX_TOTAL_KEYS {
+        key.to_string()
+    } else {
+        OTHER_TOTAL_KEY.to_string()
     }
 }
 
@@ -266,6 +283,11 @@ impl Usage {
         if let Some(last) = guard.records.last() {
             if record.ts < last.ts {
                 record.ts = last.ts;
+                // 日期桶要跟着对齐后的 ts 走：上一条就是在 last.ts 记下的，
+                // 它的 day 正是那个时刻的本地日期；不覆盖的话 by_day 会多出一个"过去"的桶
+                if !last.day.is_empty() {
+                    record.day = last.day.clone();
+                }
             }
         }
         let mut next_records = guard.records.clone();
@@ -587,15 +609,23 @@ mod tests {
     fn record_time_does_not_go_backwards() {
         let dir = tempfile::tempdir().expect("tempdir");
         let usage = Usage::load(dir.path());
-        usage.record(sample(5_000, true)).expect("record");
+        let mut first = sample(5_000, true);
+        first.day = "2026-12-28".into();
+        usage.record(first).expect("record");
         let mut late = sample(1_000, true);
         late.model = "latest".into();
+        late.day = "2026-12-27".into();
         usage.record(late).expect("record");
 
         let got = usage.list();
         assert_eq!(got.len(), 2);
         assert_eq!(got[1].model, "latest", "时钟回拨时新记录仍排在最后");
         assert_eq!(got[1].ts, 5_000, "ts 被拉到不早于上一条");
+        assert_eq!(got[1].day, "2026-12-28", "day 跟着对齐后的 ts 走");
+        let totals = usage.totals();
+        assert_eq!(totals.by_day.len(), 1, "不会多出一个过去日期的桶");
+        let day = totals.by_day.get("2026-12-28").expect("day bucket");
+        assert_eq!(day.requests, 2);
     }
 
     #[test]
@@ -645,5 +675,32 @@ mod tests {
         let reopened = Usage::load(dir.path());
         assert_eq!(reopened.totals().by_day.len(), MAX_TOTAL_DAYS);
         assert_eq!(reopened.totals().requests as usize, total);
+    }
+
+    #[test]
+    fn model_buckets_are_folded_beyond_key_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let usage = Usage::load(dir.path());
+        let total = MAX_TOTAL_KEYS + 10;
+        for i in 0..total {
+            let mut record = sample((i + 1) as u64, true);
+            record.model = format!("model-{i}");
+            usage.record(record).expect("record");
+        }
+
+        let totals = usage.totals();
+        assert!(
+            totals.by_model.len() <= MAX_TOTAL_KEYS + 1,
+            "模型分桶数量被限制在上限附近"
+        );
+        let other = totals.by_model.get(OTHER_TOTAL_KEY).expect("overflow bucket");
+        assert_eq!(other.requests, 10, "超出上限的模型归并到其它桶");
+        assert_eq!(other.prompt_tokens, 10 * 120);
+        assert_eq!(totals.requests as usize, total, "顶层累计完整");
+        assert_eq!(
+            totals.by_model.values().map(|b| b.requests).sum::<u64>() as usize,
+            total,
+            "各桶合计与顶层一致，归并没有丢数"
+        );
     }
 }
