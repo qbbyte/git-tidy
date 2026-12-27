@@ -784,6 +784,135 @@ pub async fn conflict_accept_deletion(
     .map_err(GitError::internal)?
 }
 
+/// 一个三方冲突的合并块序列（合并工具的三栏与逐块取舍都靠它）。
+///
+/// 只读，不进 write_guard：它不改仓库，只是把索引里三个 stage 算成块摊给界面。
+#[tauri::command]
+pub async fn conflict_blocks(
+    state: State<'_, Arc<Db>>,
+    id: i64,
+    path: String,
+    ignore_whitespace: bool,
+) -> Result<Vec<conflict::MergeBlock>, GitError> {
+    let repo_path = worktree(state.inner(), id).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        conflict::blocks(&repo_path, &path, ignore_whitespace)
+    })
+    .await
+    .map_err(GitError::internal)?
+}
+
+/// 工作区里这个冲突文件当前内容的哈希（文件不存在返回 null）。
+///
+/// 只读：界面打开合并工具时记一份，应用 / 保存草稿前再算一次；不一致说明文件在
+/// 面板打开后被外部改过，直接写回会覆盖外部改动，要先让用户确认。
+#[tauri::command]
+pub async fn conflict_worktree_hash(
+    state: State<'_, Arc<Db>>,
+    id: i64,
+    path: String,
+) -> Result<Option<String>, GitError> {
+    let repo_path = worktree(state.inner(), id).await?;
+    tauri::async_runtime::spawn_blocking(move || conflict::worktree_hash(&repo_path, &path))
+        .await
+        .map_err(GitError::internal)?
+}
+
+/// 读工作区当前文件内容（「读取外部内容」时把外部改动载入结果编辑器）。
+#[tauri::command]
+pub async fn conflict_worktree_content(
+    state: State<'_, Arc<Db>>,
+    id: i64,
+    path: String,
+) -> Result<Option<String>, GitError> {
+    let repo_path = worktree(state.inner(), id).await?;
+    tauri::async_runtime::spawn_blocking(move || conflict::worktree_content(&repo_path, &path))
+        .await
+        .map_err(GitError::internal)?
+}
+
+/// 只把合并结果写回工作区，不标记已解决（「保存草稿」）。
+///
+/// 不进 write_guard：它和编辑器保存文件一样只动工作区，不改索引 / HEAD 这些 git 状态。
+#[tauri::command]
+pub async fn conflict_save_draft(
+    state: State<'_, Arc<Db>>,
+    id: i64,
+    path: String,
+    text: String,
+) -> Result<(), GitError> {
+    let repo_path = worktree(state.inner(), id).await?;
+    tauri::async_runtime::spawn_blocking(move || conflict::save_draft(&repo_path, &path, &text))
+        .await
+        .map_err(GitError::internal)?
+}
+
+/// 只把文件标成已解决（`git add -A -- path`），不写正文。
+///
+/// 外部编辑器改完草稿回来走这条：正文已经在磁盘上，不必再回传一次。
+#[tauri::command]
+pub async fn conflict_mark_resolved(
+    state: State<'_, Arc<Db>>,
+    id: i64,
+    path: String,
+) -> Result<ResolvedConflict, GitError> {
+    let db = state.inner().clone();
+    let repo_path = worktree(&db, id).await?;
+    let file = path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let outcome = guard::run(
+            &db,
+            Request::new(id, repo_path.clone(), "conflict_mark_resolved")
+                .affecting(Some(file), None)
+                .in_conflict_scope(),
+            &mut || {
+                conflict::mark_resolved(&repo_path, &path)?;
+                Ok(())
+            },
+        )?;
+        let remaining = conflict::list(&repo_path)?;
+        Ok(ResolvedConflict {
+            outcome,
+            remaining: remaining.len(),
+            conflicts: remaining,
+        })
+    })
+    .await
+    .map_err(GitError::internal)?
+}
+
+/// 还原冲突解决：按索引里的三个 stage 重写工作区草稿（`git checkout -m -- path`）。
+#[tauri::command]
+pub async fn conflict_reset(
+    state: State<'_, Arc<Db>>,
+    id: i64,
+    path: String,
+) -> Result<ResolvedConflict, GitError> {
+    let db = state.inner().clone();
+    let repo_path = worktree(&db, id).await?;
+    let file = path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let outcome = guard::run(
+            &db,
+            Request::new(id, repo_path.clone(), "conflict_reset")
+                .affecting(Some(file), None)
+                .in_conflict_scope(),
+            &mut || {
+                conflict::reset_conflict(&repo_path, &path)?;
+                Ok(())
+            },
+        )?;
+        let remaining = conflict::list(&repo_path)?;
+        Ok(ResolvedConflict {
+            outcome,
+            remaining: remaining.len(),
+            conflicts: remaining,
+        })
+    })
+    .await
+    .map_err(GitError::internal)?
+}
+
 /// 全部标记完之后续跑（`--continue`）。
 ///
 /// 仍然在 Conflict 场里：续跑要么收尾（仓库回到正常态），要么在下一个提交上再停一次。

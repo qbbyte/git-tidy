@@ -24,6 +24,8 @@ export const router = createRouter({
     { path: "/submodules", name: "submodules", component: () => import("@/views/SubmoduleView.vue") },
     { path: "/worktrees", name: "worktrees", component: () => import("@/views/WorktreeView.vue") },
     { path: "/compare", name: "compare", component: () => import("@/views/CompareView.vue") },
+    // 上下文页：只在中断态 / 有冲突时进得来（`App.vue` 的中断横幅入口）
+    { path: "/conflicts", name: "conflicts", component: () => import("@/views/ConflictView.vue") },
     { path: "/settings", name: "settings", component: () => import("@/views/SettingsView.vue") },
   ],
 });

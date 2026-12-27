@@ -192,6 +192,8 @@ const INTERRUPT_EXIT: Record<Interrupt, string> = {
 };
 
 const activeTab = computed(() => {
+  // 冲突解决是上下文页，不属于任何页签：别让「历史」被高亮成当前位置
+  if (route.name === "conflicts") return "";
   if (route.name === "commit") return "commit";
   if (route.name === "files") return "files";
   if (route.name === "report") return "report";
@@ -293,11 +295,18 @@ function go(name: string | number) {
 }
 
 const shortcutContext: ShortcutContext = {
-  refresh() { if (!runShell("refresh")) repos.refreshAll(); },
+  refresh() {
+    if (runShell("refresh")) return;
+    void repos.refreshAll();
+    // 冲突清单走的是 ls-files -u，不在仓库状态里；停在冲突页时 F5 也要把它重读
+    if (route.name === "conflicts") void writes.loadConflicts();
+  },
   focusSearch() { runShell("focusSearch"); },
   submit() { runShell("submit"); },
   switchRepo() { runShell("switchRepo"); },
   gotoTab(index: number) {
+    // 冲突解决是上下文页：里面可能正有没写回的逐块取舍，数字键不该把人带走
+    if (route.name === "conflicts") return;
     const tab = TAB_SHORTCUTS[index];
     if (!tab) return;
     const name = TAB_ROUTE[tab.label];
@@ -561,9 +570,9 @@ onErrorCaptured((err: unknown, _instance: ComponentPublicInstance | null, info: 
             </aside>
 
             <main class="main-area">
-              <!-- 中断态提示 -->
+              <!-- 中断态提示（冲突解决页自己有顶栏，那里不再重复一条） -->
               <n-alert
-                v-if="!inSettings && repos.interrupted"
+                v-if="!inSettings && repos.interrupted && route.name !== 'conflicts'"
                 class="banner interrupt"
                 type="warning"
                 :title="interruptTitle"
@@ -572,12 +581,20 @@ onErrorCaptured((err: unknown, _instance: ComponentPublicInstance | null, info: 
                 <div>{{ interruptExit }}</div>
                 <div class="muted">
                   {{ writes.hasConflicts
-                    ? `左栏列出了 ${writes.conflicts.length} 个冲突文件。`
+                    ? `还有 ${writes.conflicts.length} 个冲突文件待解决。`
                     : "没有待解决的冲突。" }}
                 </div>
                 <n-space size="small" style="margin-top: 6px">
-                  <n-button v-if="!writes.hasConflicts" size="small" type="warning" :loading="writes.busy" @click="writes.abort()">一键退回</n-button>
+                  <n-button
+                    v-if="writes.hasConflicts"
+                    size="small"
+                    type="primary"
+                    @click="router.push({ name: 'conflicts' })"
+                  >
+                    解决冲突（{{ writes.conflicts.length }}）
+                  </n-button>
                   <n-button v-if="!writes.hasConflicts" size="small" type="primary" :loading="writes.busy" @click="writes.continueOperation(null)">续跑收尾</n-button>
+                  <n-button size="small" type="warning" :loading="writes.busy" @click="writes.abort()">一键退回</n-button>
                   <n-button size="small" :loading="repos.loading" @click="repos.refreshAll()">重读一次</n-button>
                 </n-space>
               </n-alert>

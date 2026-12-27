@@ -277,6 +277,8 @@ export interface Conflict {
   pickSideOnly: boolean;
   /** 双改名时对端的路径 */
   otherPath?: string;
+  /** 双改名时的原路径（stage 1 所在的老名字） */
+  renameFrom?: string;
   /** 工作区里那份带 `<<<<<<<` 标记的草稿 */
   worktreeText?: string;
   sides: ConflictSides;
@@ -297,6 +299,78 @@ export interface Continued {
 
 export function conflictList(repoId: number) {
   return call<Conflict[]>("conflict_list", { id: repoId });
+}
+
+/** 逐块合并里一个块的性质 */
+export type MergeBlockKind = "unchanged" | "ours" | "theirs" | "both" | "conflict";
+
+/**
+ * 三方合并的一个块，对应 Rust 侧 `git::conflict::MergeBlock`。
+ * `ours` / `theirs` 是这一块在两侧的正文，行号是 0 基半开区间。
+ */
+export interface MergeBlock {
+  id: number;
+  kind: MergeBlockKind;
+  ours: string;
+  theirs: string;
+  oursStart: number;
+  oursEnd: number;
+  theirsStart: number;
+  theirsEnd: number;
+  baseStart: number;
+  baseEnd: number;
+}
+
+/** 解决方式：直接选一边，或交回一份拼好的完整正文 */
+export type ResolutionChoice =
+  | { how: "ours" }
+  | { how: "theirs" }
+  | { how: "text"; text: string };
+
+/** 一次解决 / 还原之后带回来的最新状态 */
+export interface ResolvedConflict extends Outcome {
+  remaining: number;
+  conflicts: Conflict[];
+}
+
+/** 一个文件的逐块合并数据。只对 `threeWay` 的冲突有意义 */
+export function conflictBlocks(repoId: number, path: string, ignoreWhiteSpace = false) {
+  return call<MergeBlock[]>("conflict_blocks", { id: repoId, path, ignoreWhiteSpace });
+}
+
+/** 工作区里这个冲突文件当前内容的哈希；文件不存在（被外部删了）为 null */
+export function conflictWorktreeHash(repoId: number, path: string) {
+  return call<string | null>("conflict_worktree_hash", { id: repoId, path });
+}
+
+/** 读工作区当前文件内容（外部改过文件后，把外部内容载入结果编辑器） */
+export function conflictWorktreeContent(repoId: number, path: string) {
+  return call<string | null>("conflict_worktree_content", { id: repoId, path });
+}
+
+/** 写回一份正文并标记已解决（`git add`）。逐块拼好的结果走这里 */
+export function conflictResolve(repoId: number, path: string, choice: ResolutionChoice) {
+  return call<ResolvedConflict>("conflict_resolve", { id: repoId, path, how: choice });
+}
+
+/** 改删 / 删改冲突里接受删除那一方 */
+export function conflictAcceptDeletion(repoId: number, path: string) {
+  return call<ResolvedConflict>("conflict_accept_deletion", { id: repoId, path });
+}
+
+/** 只写工作区草稿，不标记已解决（保存并关闭） */
+export function conflictSaveDraft(repoId: number, path: string, text: string) {
+  return call<void>("conflict_save_draft", { id: repoId, path, text });
+}
+
+/** 只标已解决（`git add -A -- path`），不改正文：外部编辑器改完后走这条 */
+export function conflictMarkResolved(repoId: number, path: string) {
+  return call<ResolvedConflict>("conflict_mark_resolved", { id: repoId, path });
+}
+
+/** 还原冲突解决：按索引里的三个 stage 重写工作区草稿 */
+export function conflictReset(repoId: number, path: string) {
+  return call<ResolvedConflict>("conflict_reset", { id: repoId, path });
 }
 
 /**

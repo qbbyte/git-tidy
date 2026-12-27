@@ -1,0 +1,3020 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { onBeforeRouteLeave, useRouter } from "vue-router";
+import { NAlert, NButton, NDropdown, NSpin, NTag, NTooltip, useDialog, useMessage } from "naive-ui";
+import type { DropdownOption } from "naive-ui";
+import { wrapError, type GitTidyError } from "@/api/client";
+import {
+  conflictBlocks,
+  conflictWorktreeContent,
+  conflictWorktreeHash,
+  type Conflict,
+  type MergeBlock,
+  type ResolvedConflict,
+} from "@/api/write";
+import { INTERRUPT_LABEL } from "@/api/refs";
+import { useExternalEditor } from "@/composables/useExternalEditor";
+import { detectLang, highlightCached, type Token, type TokenKind } from "@/lib/highlight";
+import { useReposStore } from "@/stores/repos";
+import { useWriteStore } from "@/stores/write";
+
+/**
+ * 冲突解决页（对齐 IDEA 的两层界面）：
+ *
+ * - 清单态：文件 / 我方状态 / 对方状态 / 操作，逐行「采用我方 / 采用对方」，三方文本冲突
+ *   另有「合并…」进入合并工具。
+ * - 合并工具态：左「我方 / 基准」只读、中「结果」（逐块取舍或直接编辑）、右「对方」只读。
+ *   每个块的高亮位置由 Rust 侧 `conflict_blocks` 算好（行号 + 两侧正文），
+ *   前端只负责画和拼结果，不自己算三方 diff。
+ */
+const repos = useReposStore();
+const writes = useWriteStore();
+const router = useRouter();
+const dialog = useDialog();
+const message = useMessage();
+const { editorConfigured, open: openInEditor } = useExternalEditor();
+
+const conflicts = computed(() => writes.conflicts);
+const repoId = computed(() => repos.currentId);
+const interruptLabel = computed(() => INTERRUPT_LABEL[repos.interrupt]);
+
+const mode = ref<"list" | "merge">("list");
+const selectedPath = ref<string | null>(null);
+/** 清单态的文件名过滤（冲突文件很多时用） */
+const listFilter = ref("");
+const filteredConflicts = computed(() => {
+  const q = listFilter.value.trim().toLowerCase();
+  if (!q) return conflicts.value;
+  return conflicts.value.filter(
+    (c) =>
+      c.path.toLowerCase().includes(q) ||
+      (c.otherPath ?? "").toLowerCase().includes(q) ||
+      (c.renameFrom ?? "").toLowerCase().includes(q),
+  );
+});
+
+const KIND_SHORT: Record<Conflict["kind"], string> = {
+  content: "内容冲突",
+  modifyDelete: "改删",
+  deleteModify: "删改",
+  bothAdded: "两边新增",
+  renameRename: "双改名",
+  binary: "二进制",
+  submodule: "子模块",
+};
+
+function shortKind(c: Conflict): string {
+  return KIND_SHORT[c.kind];
+}
+
+/** 这一侧在冲突里是什么状态（已删除 / 新增 / 修改） */
+function sideState(c: Conflict, side: "ours" | "theirs"): string {
+  if (!c.sides[side]) return "已删除";
+  if (c.status === "AA") return "新增";
+  if (c.kind === "submodule") return "指针";
+  if (c.sides.binary) return "二进制";
+  return "修改";
+}
+
+/** 这一侧的按钮文案：这一侧不存在时按钮语义是「接受删除」而不是「采用」 */
+function sideActionLabel(c: Conflict, side: "ours" | "theirs"): string {
+  if (!c.sides[side]) return "接受删除";
+  return side === "ours" ? "采用我方" : "采用对方";
+}
+
+async function pickSide(c: Conflict, side: "ours" | "theirs") {
+  if (writes.busy) return;
+  const id = repoId.value;
+  const order = conflicts.value.map((item) => item.path);
+  const index = order.indexOf(c.path);
+  const done = c.sides[side]
+    ? await writes.resolveConflict(c.path, { how: side })
+    : await writes.acceptConflictDeletion(c.path);
+  if (!done) return;
+  if (id !== null) clearSavedDraft(id, c.path);
+  const rest = done.conflicts;
+  if (rest.length === 0) {
+    selectedPath.value = null;
+    return;
+  }
+  const nextIndex = Math.min(index, rest.length - 1);
+  selectedPath.value = rest[nextIndex]?.path ?? rest[0].path;
+}
+
+function onRowDblClick(c: Conflict) {
+  if (c.threeWay) void openMerge(c);
+}
+
+// ---------------------------------------------------------------- 合并工具态
+
+type BlockChoice = "ours" | "theirs" | "both";
+
+const mergePath = ref<string | null>(null);
+const mergeBlocks = ref<MergeBlock[]>([]);
+const choices = reactive(new Map<number, BlockChoice>());
+const mergeLoading = ref(false);
+const mergeError = ref<GitTidyError | null>(null);
+const applying = ref(false);
+const activeBlock = ref<number | null>(null);
+/** 当前面板里的取舍已经写回工作区草稿（再离开就不必提示"未保存"） */
+const draftSaved = ref(false);
+let mergeSeq = 0;
+
+/* ---- 外部改动检测：打开面板时记下工作区文件内容哈希，写回前再比一次 ---- */
+
+let worktreeBaseline: string | null = null;
+let worktreeBaselineSet = false;
+/** 窗口重新获得焦点时发现工作区文件变了（还没处理） */
+const externalChanged = ref(false);
+
+/* ---- 草稿取舍的本地持久化：保存草稿后离开 / 重进能接着上次的取舍 ---- */
+
+interface SavedDraft {
+  signature: string;
+  ignoreWhitespace: boolean;
+  choices: [number, BlockChoice][];
+  manualMode: boolean;
+  manualText: string;
+  manualBase: string;
+}
+const DRAFT_STORE_KEY = "git-tidy:conflict-drafts";
+
+function readDraftStore(): Record<string, SavedDraft> {
+  try {
+    const raw = localStorage.getItem(DRAFT_STORE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, SavedDraft>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeDraftStore(store: Record<string, SavedDraft>) {
+  try {
+    localStorage.setItem(DRAFT_STORE_KEY, JSON.stringify(store));
+  } catch {
+    /* 存不进 localStorage 只影响草稿恢复，不影响主流程 */
+  }
+}
+
+function draftStoreKey(id: number, path: string): string {
+  return `${id}::${path}`;
+}
+
+/** FNV-1a 32 位：只用来判断块内容有没有变过，不用于安全场景 */
+function hashText(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function blocksSignature(blocks: MergeBlock[]): string {
+  return blocks
+    .map(
+      (b) =>
+        `${b.kind}:${b.oursStart}-${b.oursEnd}:${b.theirsStart}-${b.theirsEnd}:${hashText(b.ours)}:${hashText(b.theirs)}`,
+    )
+    .join("|");
+}
+
+function loadSavedDraft(id: number, path: string): SavedDraft | null {
+  const store = readDraftStore();
+  return store[draftStoreKey(id, path)] ?? null;
+}
+
+function storeSavedDraft(id: number, path: string, draft: SavedDraft) {
+  const store = readDraftStore();
+  store[draftStoreKey(id, path)] = draft;
+  writeDraftStore(store);
+}
+
+function clearSavedDraft(id: number, path: string) {
+  const store = readDraftStore();
+  const key = draftStoreKey(id, path);
+  if (key in store) {
+    delete store[key];
+    writeDraftStore(store);
+  }
+}
+
+/** 清单刷新后把已经不在冲突列表里的路径从草稿存储里删掉 */
+function pruneSavedDrafts(id: number, keep: string[]) {
+  const store = readDraftStore();
+  const prefix = `${id}::`;
+  const allowed = new Set(keep);
+  let changed = false;
+  for (const key of Object.keys(store)) {
+    if (!key.startsWith(prefix)) continue;
+    if (!allowed.has(key.slice(prefix.length))) {
+      delete store[key];
+      changed = true;
+    }
+  }
+  if (changed) writeDraftStore(store);
+}
+
+const oursScroll = ref<HTMLElement | null>(null);
+const theirsScroll = ref<HTMLElement | null>(null);
+const resultScroll = ref<HTMLElement | null>(null);
+
+/** 左侧对照栏显示哪一版：我方（HEAD）或共同基准 */
+const leftView = ref<"ours" | "base">("ours");
+
+/** 忽略空白差异后再划分块（`git diff -w`） */
+const ignoreWhitespace = ref(false);
+/** 两侧块内的词级差异高亮 */
+const wordHighlight = ref(true);
+/** 三栏滚动联动（默认关，避免抢用户的滚动） */
+const syncScroll = ref(false);
+
+/** 结果栏直接编辑文本的模式（类似 IDEA 的可编辑 Result，但不引入新依赖） */
+const manualMode = ref(false);
+const manualText = ref("");
+/** 进入手动编辑时的文本快照：用来判断有没有改过、切换时要不要拦截 */
+const manualBase = ref("");
+const manualArea = ref<HTMLTextAreaElement | null>(null);
+/** 输入法组合期间露出 textarea 自己的文字，不然候选词下划线看不见 */
+const composing = ref(false);
+const manualScroll = reactive({ top: 0, left: 0 });
+
+const mergeConflict = computed(
+  () => conflicts.value.find((c) => c.path === mergePath.value) ?? null,
+);
+const lang = computed(() => (mergePath.value ? detectLang(mergePath.value) : "text"));
+
+/** 按行切，不带换行符，给模板逐行渲染高亮用 */
+function splitLines(text: string): string[] {
+  if (text === "") return [];
+  const out = text.split("\n");
+  if (out[out.length - 1] === "") out.pop();
+  return out;
+}
+
+/* ---- 词级差异高亮 ---- */
+
+interface Span {
+  start: number;
+  end: number;
+}
+type MarkRanges = Map<number, Span[]>;
+interface BlockMarks {
+  ours: MarkRanges;
+  theirs: MarkRanges;
+}
+interface Segment {
+  text: string;
+  kind?: TokenKind;
+  mark?: boolean;
+}
+
+/** 块 id -> 两侧每一行要加深的字符区间。重新划分块时清空 */
+const wordMarksCache = new Map<number, BlockMarks | null>();
+
+/**
+ * 把文本切成可比较的词：英文按单词、数字按一段、汉字一字一个，标点单独成 token，
+ * 换行与空白也各占一个 token，拼回去必须等于原文。
+ */
+function tokenizeForHighlight(text: string): string[] {
+  return text.match(/\r?\n|\r|[^\S\r\n]+|[\u3400-\u9fff]|[\p{L}\p{N}_]+|[^\s]/gu) ?? [];
+}
+
+/** 两个 token 序列的 LCS：标出各自哪些 token 属于增 / 删 / 替换 */
+function diffTokens(a: string[], b: string[]): [boolean[], boolean[]] {
+  const changedA = new Array<boolean>(a.length).fill(false);
+  const changedB = new Array<boolean>(b.length).fill(false);
+  let head = 0;
+  while (head < a.length && head < b.length && a[head] === b[head]) head += 1;
+  let tail = 0;
+  while (
+    head + tail < a.length &&
+    head + tail < b.length &&
+    a[a.length - 1 - tail] === b[b.length - 1 - tail]
+  ) {
+    tail += 1;
+  }
+  const n = a.length - head - tail;
+  const m = b.length - head - tail;
+  if (n === 0 || m === 0) {
+    for (let i = head; i < a.length - tail; i += 1) changedA[i] = true;
+    for (let j = head; j < b.length - tail; j += 1) changedB[j] = true;
+    return [changedA, changedB];
+  }
+  // 太大的块不做 O(n*m) 的 LCS：中间整段按改动处理，避免一次卡住渲染
+  if (n > 700 || m > 700 || n * m > 300000) {
+    for (let i = head; i < a.length - tail; i += 1) changedA[i] = true;
+    for (let j = head; j < b.length - tail; j += 1) changedB[j] = true;
+    return [changedA, changedB];
+  }
+  const width = m + 1;
+  const dp = new Uint32Array((n + 1) * width);
+  for (let i = n - 1; i >= 0; i -= 1) {
+    for (let j = m - 1; j >= 0; j -= 1) {
+      dp[i * width + j] =
+        a[head + i] === b[head + j]
+          ? dp[(i + 1) * width + j + 1] + 1
+          : Math.max(dp[(i + 1) * width + j], dp[i * width + j + 1]);
+    }
+  }
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (a[head + i] === b[head + j]) {
+      i += 1;
+      j += 1;
+    } else if (dp[(i + 1) * width + j] >= dp[i * width + j + 1]) {
+      changedA[head + i] = true;
+      i += 1;
+    } else {
+      changedB[head + j] = true;
+      j += 1;
+    }
+  }
+  while (i < n) {
+    changedA[head + i] = true;
+    i += 1;
+  }
+  while (j < m) {
+    changedB[head + j] = true;
+    j += 1;
+  }
+  return [changedA, changedB];
+}
+
+/** 把改动 token 换算成「第几行的 [start, end) 字符区间」，空白改动不算 */
+function marksFromTokens(tokens: string[], changed: boolean[]): MarkRanges {
+  const out: MarkRanges = new Map();
+  let line = 0;
+  let col = 0;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token === "\n" || token === "\r\n" || token === "\r") {
+      line += 1;
+      col = 0;
+      continue;
+    }
+    if (changed[i] && !/^[^\S\r\n]+$/.test(token)) {
+      const list = out.get(line) ?? [];
+      const last = list[list.length - 1];
+      if (last && last.end === col) last.end = col + token.length;
+      else list.push({ start: col, end: col + token.length });
+      out.set(line, list);
+    }
+    col += token.length;
+  }
+  return out;
+}
+
+function wordMarksFor(block: MergeBlock): BlockMarks | null {
+  if (wordMarksCache.has(block.id)) return wordMarksCache.get(block.id) ?? null;
+  let result: BlockMarks | null = null;
+  if (block.kind !== "unchanged" && block.ours !== block.theirs && block.ours && block.theirs) {
+    const a = tokenizeForHighlight(block.ours);
+    const b = tokenizeForHighlight(block.theirs);
+    if (a.length && b.length) {
+      const [ca, cb] = diffTokens(a, b);
+      result = { ours: marksFromTokens(a, ca), theirs: marksFromTokens(b, cb) };
+    }
+  }
+  wordMarksCache.set(block.id, result);
+  return result;
+}
+
+function splitTokens(tokens: Token[], ranges: Span[] | undefined): Segment[] {
+  if (!ranges || ranges.length === 0) return tokens.map((t) => ({ text: t.text, kind: t.kind }));
+  const out: Segment[] = [];
+  let pos = 0;
+  for (const token of tokens) {
+    const start = pos;
+    const end = pos + token.text.length;
+    pos = end;
+    let cursor = start;
+    for (const range of ranges) {
+      const from = Math.max(range.start, start);
+      const to = Math.min(range.end, end);
+      if (from >= to) continue;
+      if (from > cursor) {
+        out.push({ text: token.text.slice(cursor - start, from - start), kind: token.kind });
+      }
+      out.push({ text: token.text.slice(from - start, to - start), kind: token.kind, mark: true });
+      cursor = to;
+    }
+    if (cursor < end) {
+      out.push({ text: token.text.slice(cursor - start), kind: token.kind });
+    }
+  }
+  return out;
+}
+
+function plainSegments(line: string): Segment[] {
+  return highlightCached(line, lang.value).map((t) => ({ text: t.text, kind: t.kind }));
+}
+
+/** 某一侧（我方 / 对方）在块内第 lineIndex 行的渲染片段：语法高亮 + 词级差异基底 */
+function sideSegments(
+  block: MergeBlock,
+  side: "ours" | "theirs",
+  line: string,
+  lineIndex: number,
+): Segment[] {
+  const tokens = highlightCached(line, lang.value);
+  if (!wordHighlight.value) return tokens.map((t) => ({ text: t.text, kind: t.kind }));
+  const ranges = wordMarksFor(block)?.[side].get(lineIndex);
+  return splitTokens(tokens, ranges);
+}
+
+function leftSegments(block: MergeBlock, line: string, lineIndex: number): Segment[] {
+  if (leftView.value === "base") return plainSegments(line);
+  return sideSegments(block, "ours", line, lineIndex);
+}
+
+/** 结果栏已解决块：取到的正文等于哪一侧就用哪一侧的词标记，两边都保留则按普通文本画 */
+function resultSegments(block: MergeBlock, line: string, lineIndex: number): Segment[] {
+  const text = resolvedText(block) ?? "";
+  if (text === block.ours) return sideSegments(block, "ours", line, lineIndex);
+  if (text === block.theirs) return sideSegments(block, "theirs", line, lineIndex);
+  return plainSegments(line);
+}
+
+function segClass(seg: Segment): string[] {
+  const classes: string[] = [];
+  if (seg.kind && seg.kind !== "plain") classes.push(`tk-${seg.kind}`);
+  if (seg.mark) classes.push("wd");
+  return classes;
+}
+
+/* ---- 直接编辑结果时的行号与高亮镜像 ---- */
+
+/** textarea 里按行切开（保留末尾空行：文本以换行结尾时光标会在下一行） */
+const manualLines = computed(() => manualText.value.split("\n"));
+/** 行数太多时关掉高亮镜像，只保留行号与原生 textarea，避免每次输入重排几千个 span */
+const manualTooLarge = computed(() => manualLines.value.length > 4000);
+const manualLineNumbers = computed(() =>
+  Array.from({ length: manualLines.value.length }, (_, i) => i + 1).join("\n"),
+);
+const manualGutterWidth = computed(() => {
+  const digits = Math.max(3, String(manualLines.value.length).length);
+  return `calc(${digits}ch + 16px)`;
+});
+
+const oursLines = computed(() => splitLines(mergeConflict.value?.sides.ours?.text ?? ""));
+const theirsLines = computed(() => splitLines(mergeConflict.value?.sides.theirs?.text ?? ""));
+const baseLines = computed(() => splitLines(mergeConflict.value?.sides.base?.text ?? ""));
+
+/** 某一侧在这个块里占的行 */
+function sideBlockLines(block: MergeBlock, side: "ours" | "theirs"): string[] {
+  const lines = side === "ours" ? oursLines.value : theirsLines.value;
+  const from = side === "ours" ? block.oursStart : block.theirsStart;
+  const to = side === "ours" ? block.oursEnd : block.theirsEnd;
+  return lines.slice(from, to);
+}
+
+/** 左侧栏当前显示的版本（我方 / 基准）在这个块里占的行与起始行号 */
+function leftBlockLines(block: MergeBlock): string[] {
+  if (leftView.value === "base") {
+    return baseLines.value.slice(block.baseStart, block.baseEnd);
+  }
+  return sideBlockLines(block, "ours");
+}
+
+function leftBlockStart(block: MergeBlock): number {
+  return leftView.value === "base" ? block.baseStart : block.oursStart;
+}
+
+function leftBlockEnd(block: MergeBlock): number {
+  return leftView.value === "base" ? block.baseEnd : block.oursEnd;
+}
+
+const leftLineCount = computed(() =>
+  leftView.value === "base" ? baseLines.value.length : oursLines.value.length,
+);
+
+/* ---- 未改动大段折叠：三栏默认把连续的 unchanged 段中间折成一条「N 行未改动」 ---- */
+
+const collapseUnchanged = ref(true);
+/** 冲突块上下各保留几行未改动内容当上下文 */
+const FOLD_CONTEXT = 3;
+/** 连续未改动达到这个行数才折，太短折了反而更乱 */
+const FOLD_MIN = 12;
+/** 用户点开过的折叠条（key 是这段第一个 unchanged 块的原始 id） */
+const expandedFolds = ref<Set<number>>(new Set());
+
+interface DisplayBlock extends MergeBlock {
+  /** 折叠条：被藏起来的行数 */
+  fold?: number;
+  /** 折叠条：这段未改动内容首块的原始 id，展开时用 */
+  foldId?: number;
+}
+
+/** 从未改动块里切出 [from, to) 行的一段；三侧行数一致，行号同步平移 */
+function sliceUnchanged(block: MergeBlock, from: number, to: number): MergeBlock {
+  const text = splitLines(block.ours).slice(from, to).join("\n");
+  return {
+    ...block,
+    ours: text,
+    theirs: text,
+    oursStart: block.oursStart + from,
+    oursEnd: block.oursStart + to,
+    theirsStart: block.theirsStart + from,
+    theirsEnd: block.theirsStart + to,
+    baseStart: block.baseStart + from,
+    baseEnd: block.baseStart + to,
+  };
+}
+
+/**
+ * 三栏实际渲染的块序列：连续的 unchanged 段合计超过 FOLD_MIN 行时，
+ * 头尾各留 FOLD_CONTEXT 行，中间合成一个带 `fold` 的折叠条（点开还原整段）。
+ * 切出来的片段会重新分配负数 id，避免同一块被切成头尾两段后 key 重复。
+ */
+const displayBlocks = computed<DisplayBlock[]>(() => {
+  const blocks = mergeBlocks.value;
+  if (!collapseUnchanged.value) return blocks;
+  const out: DisplayBlock[] = [];
+  let nextSynthetic = -1;
+  const takeRun = (run: MergeBlock[], from: number, count: number): MergeBlock[] => {
+    const pieces: MergeBlock[] = [];
+    let pos = 0;
+    const end = from + count;
+    for (const b of run) {
+      const len = b.oursEnd - b.oursStart;
+      const s = Math.max(from, pos);
+      const e = Math.min(end, pos + len);
+      if (e > s) {
+        const piece = sliceUnchanged(b, s - pos, e - pos);
+        pieces.push({ ...piece, id: nextSynthetic-- });
+      }
+      pos += len;
+      if (pos >= end) break;
+    }
+    return pieces;
+  };
+  let i = 0;
+  while (i < blocks.length) {
+    const first = blocks[i];
+    if (first.kind !== "unchanged") {
+      out.push(first);
+      i += 1;
+      continue;
+    }
+    let j = i;
+    let total = 0;
+    while (j < blocks.length && blocks[j].kind === "unchanged") {
+      total += Math.max(0, blocks[j].oursEnd - blocks[j].oursStart);
+      j += 1;
+    }
+    const run = blocks.slice(i, j);
+    const foldId = first.id;
+    if (total < FOLD_MIN || expandedFolds.value.has(foldId)) {
+      out.push(...run);
+      i = j;
+      continue;
+    }
+    out.push(...takeRun(run, 0, FOLD_CONTEXT));
+    const folded = total - FOLD_CONTEXT * 2;
+    const offset = FOLD_CONTEXT;
+    out.push({
+      ...first,
+      id: nextSynthetic--,
+      ours: "",
+      theirs: "",
+      oursStart: first.oursStart + offset,
+      oursEnd: first.oursStart + offset + folded,
+      theirsStart: first.theirsStart + offset,
+      theirsEnd: first.theirsStart + offset + folded,
+      baseStart: first.baseStart + offset,
+      baseEnd: first.baseStart + offset + folded,
+      fold: folded,
+      foldId,
+    });
+    out.push(...takeRun(run, total - FOLD_CONTEXT, FOLD_CONTEXT));
+    i = j;
+  }
+  return out;
+});
+
+function expandFold(block: DisplayBlock) {
+  if (block.foldId === undefined) return;
+  const next = new Set(expandedFolds.value);
+  next.add(block.foldId);
+  expandedFolds.value = next;
+  // 渲染列表重算后负数合成 id 会变，别让旧的选中态落到别的块上
+  if ((activeBlock.value ?? 0) < 0) activeBlock.value = null;
+}
+
+function onBlockClick(block: DisplayBlock) {
+  if (block.fold) {
+    expandFold(block);
+    return;
+  }
+  focusBlock(block.id, true);
+}
+
+function toggleCollapseUnchanged() {
+  collapseUnchanged.value = !collapseUnchanged.value;
+  expandedFolds.value = new Set();
+  if ((activeBlock.value ?? 0) < 0) activeBlock.value = null;
+}
+
+/** 没被人改过选择的非冲突块用哪一侧 */
+function defaultChoice(block: MergeBlock): BlockChoice {
+  return block.kind === "theirs" ? "theirs" : "ours";
+}
+
+function joinBoth(ours: string, theirs: string): string {
+  if (!ours) return theirs;
+  if (!theirs) return ours;
+  return ours.endsWith("\n") ? ours + theirs : `${ours}\n${theirs}`;
+}
+
+/** 这个块最终写什么。未解决的冲突块返回 null（模板画成带标记的草稿） */
+function resolvedText(block: MergeBlock): string | null {
+  const picked = choices.get(block.id);
+  if (block.kind === "conflict") {
+    if (!picked) return null;
+    if (picked === "ours") return block.ours;
+    if (picked === "theirs") return block.theirs;
+    return joinBoth(block.ours, block.theirs);
+  }
+  const side = picked ?? defaultChoice(block);
+  return side === "theirs" ? block.theirs : block.ours;
+}
+
+function ensureNewline(text: string): string {
+  return text === "" || text.endsWith("\n") ? text : `${text}\n`;
+}
+
+/** 未解决冲突在结果里的写法：和 git 草稿同款标记，保存草稿后外部工具也能看懂 */
+function conflictMarker(block: MergeBlock): string {
+  return [
+    "<<<<<<< 我方\n",
+    ensureNewline(block.ours),
+    "=======\n",
+    ensureNewline(block.theirs),
+    ">>>>>>> 对方\n",
+  ].join("");
+}
+
+const resultText = computed(() =>
+  mergeBlocks.value
+    .map((block) => resolvedText(block) ?? conflictMarker(block))
+    .join(""),
+);
+
+/** 真正写回的内容：手动编辑模式取编辑器里的文本，否则取逐块拼好的结果 */
+const outputText = computed(() => (manualMode.value ? manualText.value : resultText.value));
+
+/** 手动编辑的文本里是否还留着冲突标记行（<<<<<<< / >>>>>>> 开头） */
+const hasManualMarker = computed(() => /^(?:<{7}|>{7})/m.test(manualText.value));
+
+const changeCount = computed(
+  () => mergeBlocks.value.filter((block) => block.kind !== "unchanged").length,
+);
+const conflictCount = computed(
+  () => mergeBlocks.value.filter((block) => block.kind === "conflict").length,
+);
+/** 冲突块序列：用于头部计数与 n / p 在冲突块之间跳转 */
+const conflictBlockList = computed(() =>
+  mergeBlocks.value.filter((block) => block.kind === "conflict"),
+);
+const activeConflictPos = computed(() => {
+  const idx = conflictBlockList.value.findIndex((block) => block.id === activeBlock.value);
+  return idx < 0 ? 0 : idx + 1;
+});
+let lastConflictId: number | null = null;
+
+function stepConflict(delta: number) {
+  const list = conflictBlockList.value;
+  if (!list.length) return;
+  let idx = list.findIndex((block) => block.id === activeBlock.value);
+  if (idx < 0 && lastConflictId !== null) {
+    idx = list.findIndex((block) => block.id === lastConflictId);
+  }
+  const next =
+    idx < 0 ? (delta > 0 ? 0 : list.length - 1) : (idx + delta + list.length) % list.length;
+  const block = list[next];
+  lastConflictId = block.id;
+  focusBlock(block.id, true);
+}
+const unresolved = computed(() =>
+  mergeBlocks.value.filter((block) => block.kind === "conflict" && !choices.get(block.id)),
+);
+
+const applyBlocked = computed(() =>
+  manualMode.value ? hasManualMarker.value : unresolved.value.length > 0,
+);
+const applyDisabled = computed(
+  () =>
+    writes.busy ||
+    applying.value ||
+    mergeLoading.value ||
+    !mergeBlocks.value.length ||
+    applyBlocked.value,
+);
+const applyTip = computed(() =>
+  manualMode.value
+    ? "文本里还有冲突标记（<<<<<<< / >>>>>>>），去掉后才能应用"
+    : `还有 ${unresolved.value.length} 处冲突未解决`,
+);
+/** 工具提示只在真的因为内容被拦时出现；因为忙碌/加载禁用时不弹误导性的提示 */
+const showApplyTip = computed(
+  () => !mergeLoading.value && mergeBlocks.value.length > 0 && applyBlocked.value,
+);
+
+/** 有没有未写回的改动（返回列表 / 离开页面 / 切换文件前要拦一下） */
+const dirty = computed(() => {
+  if (manualMode.value) return manualText.value !== manualBase.value;
+  return mergeBlocks.value.some((block) => {
+    const picked = choices.get(block.id);
+    if (picked === undefined) return false;
+    if (block.kind === "conflict") return true;
+    return picked !== defaultChoice(block);
+  });
+});
+
+function scrollPaneToBlock(el: HTMLElement | null, id: number) {
+  if (!el) return;
+  const target = el.querySelector<HTMLElement>(`[data-block="${id}"]`);
+  if (!target) return;
+  const top = target.offsetTop;
+  const bottom = top + target.offsetHeight;
+  let want: number | null = null;
+  if (top < el.scrollTop) want = Math.max(0, top - 8);
+  else if (bottom > el.scrollTop + el.clientHeight) want = bottom - el.clientHeight + 8;
+  if (want === null || want === el.scrollTop) return;
+  el.scrollTop = want;
+  paneSyncExpected.set(el, el.scrollTop);
+}
+
+function focusBlock(id: number, scroll = true) {
+  activeBlock.value = id;
+  if (!scroll) return;
+  void nextTick(() => {
+    scrollPaneToBlock(oursScroll.value, id);
+    scrollPaneToBlock(theirsScroll.value, id);
+    scrollPaneToBlock(resultScroll.value, id);
+  });
+}
+
+/* ---- 三栏滚动联动：滚动任一栏时，把另外两栏对齐到同一块的顶部 ---- */
+
+type PaneSide = "ours" | "theirs" | "result";
+
+function paneEl(side: PaneSide): HTMLElement | null {
+  if (side === "ours") return oursScroll.value;
+  if (side === "theirs") return theirsScroll.value;
+  return manualMode.value ? null : resultScroll.value;
+}
+
+/** 视口顶部附近（已越过的最后一块）的块 id：联动时以它为锚点。块按顺序排列，二分查找 */
+function topBlockId(el: HTMLElement): number | null {
+  const nodes = el.querySelectorAll<HTMLElement>("[data-block]");
+  if (!nodes.length) return null;
+  const rect = el.getBoundingClientRect();
+  let lo = 0;
+  let hi = nodes.length - 1;
+  let best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const top = nodes[mid].getBoundingClientRect().top - rect.top;
+    if (top <= 6) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  const node = nodes[best < 0 ? 0 : best];
+  return Number(node.dataset.block);
+}
+
+/** 自己设置 scrollTop 引起的 scroll 事件不要反过来再联动一次 */
+const paneSyncExpected = new WeakMap<HTMLElement, number>();
+
+function onPaneScroll(side: PaneSide) {
+  if (!syncScroll.value || mergeLoading.value) return;
+  const source = paneEl(side);
+  if (!source) return;
+  const expected = paneSyncExpected.get(source);
+  if (expected !== undefined && Math.abs(source.scrollTop - expected) <= 2) return;
+  const id = topBlockId(source);
+  if (id === null) return;
+  const anchor = source.querySelector<HTMLElement>(`[data-block="${id}"]`);
+  if (!anchor) return;
+  const srcRect = source.getBoundingClientRect();
+  // 锚点块顶相对视口顶部的位置（滚过去了就是负数），目标栏保持同样的偏移
+  const offset = anchor.getBoundingClientRect().top - srcRect.top;
+  for (const target of [oursScroll.value, theirsScroll.value, paneEl("result")]) {
+    if (!target || target === source) continue;
+    const node = target.querySelector<HTMLElement>(`[data-block="${id}"]`);
+    if (!node) continue;
+    const targetRect = target.getBoundingClientRect();
+    const nodeTop = node.getBoundingClientRect().top - targetRect.top + target.scrollTop;
+    const want = Math.max(0, nodeTop - offset);
+    if (Math.abs(target.scrollTop - want) > 1) {
+      target.scrollTop = want;
+      paneSyncExpected.set(target, target.scrollTop);
+    }
+  }
+}
+
+async function loadBlocks(path: string, opts: { restoreDraft?: boolean } = {}) {
+  const id = repoId.value;
+  if (id === null) return;
+  const restoreDraft = opts.restoreDraft !== false;
+  const mine = ++mergeSeq;
+  mergeLoading.value = true;
+  mergeError.value = null;
+  choices.clear();
+  draftSaved.value = false;
+  resetManual();
+  leftView.value = "ours";
+  activeBlock.value = null;
+  lastConflictId = null;
+  expandedFolds.value = new Set();
+  wordMarksCache.clear();
+  try {
+    const [got, hash] = await Promise.all([
+      conflictBlocks(id, path, ignoreWhitespace.value),
+      // 哈希读失败不该挡住合并工具：基线没拿到就退化成不检测外部改动
+      conflictWorktreeHash(id, path).catch(() => undefined),
+    ]);
+    if (mine !== mergeSeq) return;
+    worktreeBaseline = hash ?? null;
+    worktreeBaselineSet = hash !== undefined;
+    externalChanged.value = false;
+    mergeBlocks.value = got;
+    const saved = restoreDraft ? loadSavedDraft(id, path) : null;
+    if (saved) {
+      if (
+        saved.ignoreWhitespace === ignoreWhitespace.value &&
+        saved.signature === blocksSignature(got)
+      ) {
+        for (const [blockId, choice] of saved.choices) {
+          if (got.some((b) => b.id === blockId)) choices.set(blockId, choice);
+        }
+        if (saved.manualMode) {
+          manualMode.value = true;
+          manualText.value = saved.manualText;
+          manualBase.value = saved.manualBase;
+        }
+        draftSaved.value = true;
+      } else {
+        clearSavedDraft(id, path);
+      }
+    }
+    const first = got.find((block) => block.kind === "conflict") ?? got[0];
+    if (first && !manualMode.value) focusBlock(first.id, true);
+  } catch (err) {
+    if (mine === mergeSeq) mergeError.value = wrapError(err);
+  } finally {
+    if (mine === mergeSeq) mergeLoading.value = false;
+  }
+}
+
+async function openMerge(c: Conflict) {
+  if (!c.threeWay || repoId.value === null) return;
+  mode.value = "merge";
+  mergePath.value = c.path;
+  mergeBlocks.value = [];
+  selectedPath.value = c.path;
+  await loadBlocks(c.path);
+}
+
+/** 同一个块在重读前后的身份：两侧正文与行号都一致才算同一个块 */
+function blockKey(block: MergeBlock): string {
+  return `${block.kind}:${block.oursStart}-${block.oursEnd}:${block.theirsStart}-${block.theirsEnd}:${hashText(block.ours)}:${hashText(block.theirs)}`;
+}
+
+/** 从磁盘重新读取三个版本并重新划分块；仍能对上的块保留原来的取舍 */
+async function reloadBlocksFromDisk() {
+  if (!mergePath.value || mergeLoading.value || writes.busy) return;
+  if (dirty.value && !draftSaved.value) {
+    dialog.warning({
+      title: "重新读取？",
+      content: "会按索引里的三个版本重新划分块；当前面板里的取舍能对上的保留，对不上的会丢掉。",
+      positiveText: "重新读取",
+      negativeText: "取消",
+      onPositiveClick: () => {
+        void doReloadBlocks();
+      },
+    });
+    return;
+  }
+  await doReloadBlocks();
+}
+
+async function doReloadBlocks() {
+  const path = mergePath.value;
+  if (!path || mergeLoading.value || writes.busy) return;
+  const kept = new Map<string, BlockChoice>();
+  for (const block of mergeBlocks.value) {
+    const picked = choices.get(block.id);
+    if (picked !== undefined) kept.set(blockKey(block), picked);
+  }
+  const wasManual = manualMode.value;
+  const manualTextBefore = manualText.value;
+  const manualBaseBefore = manualBase.value;
+  await loadBlocks(path, { restoreDraft: false });
+  if (mergePath.value !== path || mergeError.value) return;
+  if (kept.size) {
+    for (const block of mergeBlocks.value) {
+      const picked = kept.get(blockKey(block));
+      if (picked !== undefined) choices.set(block.id, picked);
+    }
+  }
+  if (wasManual) {
+    manualMode.value = true;
+    manualText.value = manualTextBefore;
+    manualBase.value = manualBaseBefore;
+  }
+}
+
+/** 把工作区当前内容载入结果编辑器（外部改过文件后，不丢外部改动的走法） */
+async function loadExternalContent(): Promise<boolean> {
+  const path = mergePath.value;
+  const id = repoId.value;
+  if (!path || id === null) return false;
+  try {
+    const [text, hash] = await Promise.all([
+      conflictWorktreeContent(id, path),
+      conflictWorktreeHash(id, path),
+    ]);
+    if (mergePath.value !== path) return false;
+    if (text === null) {
+      message.warning("外部文件不存在，或者不是可编辑的 UTF-8 文本，无法载入");
+      return false;
+    }
+    manualBase.value = resultText.value;
+    manualText.value = text;
+    manualMode.value = true;
+    draftSaved.value = false;
+    worktreeBaseline = hash;
+    worktreeBaselineSet = true;
+    externalChanged.value = false;
+    message.info("已把外部内容载入结果编辑器，确认后点「应用」写回");
+    return true;
+  } catch (err) {
+    mergeError.value = wrapError(err);
+    return false;
+  }
+}
+
+/** 写回成功后把基线更新成刚写下去的内容（避免自己写的不算外部改动） */
+async function syncWorktreeBaseline() {
+  const path = mergePath.value;
+  const id = repoId.value;
+  if (!path || id === null) return;
+  try {
+    worktreeBaseline = await conflictWorktreeHash(id, path);
+    worktreeBaselineSet = true;
+    externalChanged.value = false;
+  } catch {
+    /* 读不到就等下一次写回前再查 */
+  }
+}
+
+/**
+ * 写回前确认工作区文件没被外部改过。返回 true 才继续写。
+ * 变了就弹框：仍然覆盖 / 读取外部内容 / 取消。
+ */
+async function confirmWorktreeUnchanged(actionLabel: string): Promise<boolean> {
+  const path = mergePath.value;
+  const id = repoId.value;
+  if (!path || id === null || !worktreeBaselineSet) return true;
+  let current: string | null;
+  try {
+    current = await conflictWorktreeHash(id, path);
+  } catch (err) {
+    mergeError.value = wrapError(err);
+    return false;
+  }
+  if (mergePath.value !== path) return false;
+  if (current === worktreeBaseline) {
+    externalChanged.value = false;
+    return true;
+  }
+  externalChanged.value = true;
+  const decision = await new Promise<"overwrite" | "external" | "cancel">((resolve) => {
+    let answered = false;
+    const answer = (value: "overwrite" | "external" | "cancel") => {
+      if (answered) return;
+      answered = true;
+      resolve(value);
+    };
+    dialog.warning({
+      title: "文件已在外部被修改",
+      content: `面板打开之后，工作区里的这个文件被外部改过（或删除了）。直接${actionLabel}会用面板里的内容覆盖外部改动。`,
+      positiveText: "仍然覆盖",
+      negativeText: "读取外部内容",
+      onPositiveClick: () => answer("overwrite"),
+      onNegativeClick: () => answer("external"),
+      onClose: () => answer("cancel"),
+    });
+  });
+  if (decision === "overwrite") return true;
+  if (decision === "external") await loadExternalContent();
+  return false;
+}
+
+/** 窗口重新获得焦点时静默查一次：文件变过就亮出提示条（不打断正在做的事） */
+async function checkWorktreeOnFocus() {
+  if (mode.value !== "merge" || mergeLoading.value || applying.value) return;
+  if (document.hidden || !worktreeBaselineSet) return;
+  const path = mergePath.value;
+  const id = repoId.value;
+  if (!path || id === null) return;
+  try {
+    const current = await conflictWorktreeHash(id, path);
+    if (mergePath.value !== path || mergeLoading.value) return;
+    externalChanged.value = current !== worktreeBaseline;
+  } catch {
+    /* 读不到就等写回前再查 */
+  }
+}
+
+function clearMergeState() {
+  mergeSeq += 1;
+  mergeBlocks.value = [];
+  mergePath.value = null;
+  mergeError.value = null;
+  mergeLoading.value = false;
+  choices.clear();
+  draftSaved.value = false;
+  resetManual();
+  wordMarksCache.clear();
+  activeBlock.value = null;
+  lastConflictId = null;
+  expandedFolds.value = new Set();
+  worktreeBaseline = null;
+  worktreeBaselineSet = false;
+  externalChanged.value = false;
+}
+
+function leaveMerge() {
+  clearMergeState();
+  mode.value = "list";
+}
+
+function confirmDiscard(onGiveUp: () => void) {
+  dialog.warning({
+    title: "放弃这次合并？",
+    content: "面板里的取舍还没有写回，离开后会丢失。",
+    positiveText: "放弃并离开",
+    negativeText: "继续合并",
+    onPositiveClick: () => {
+      onGiveUp();
+    },
+  });
+}
+
+function backToList() {
+  if (!dirty.value || draftSaved.value) {
+    leaveMerge();
+    return;
+  }
+  confirmDiscard(leaveMerge);
+}
+
+// 从侧栏 / 顶栏离开时也要拦一下：逐块取舍做了一半被一次误点带走太亏
+onBeforeRouteLeave(() => {
+  if (mode.value !== "merge" || !dirty.value || draftSaved.value) return true;
+  return new Promise<boolean>((resolve) => {
+    let answered = false;
+    const answer = (value: boolean) => {
+      if (answered) return;
+      answered = true;
+      resolve(value);
+    };
+    dialog.warning({
+      title: "放弃这次合并？",
+      content: "面板里的取舍还没有写回，离开这个页面后会丢失。",
+      positiveText: "放弃并离开",
+      negativeText: "继续合并",
+      onPositiveClick: () => answer(true),
+      onNegativeClick: () => answer(false),
+      onClose: () => answer(false),
+    });
+  });
+});
+
+function setConflict(block: MergeBlock, choice: BlockChoice) {
+  draftSaved.value = false;
+  choices.set(block.id, choice);
+  focusBlock(block.id, true);
+}
+
+function setNonConflict(block: MergeBlock, side: "ours" | "theirs") {
+  draftSaved.value = false;
+  choices.set(block.id, side);
+}
+
+/** 应用两侧全部非冲突更改：清掉逐块的手动选择，回到各自默认侧 */
+function applyAllNonConflict() {
+  draftSaved.value = false;
+  for (const block of mergeBlocks.value) {
+    if (block.kind === "conflict" || block.kind === "unchanged") continue;
+    choices.delete(block.id);
+  }
+}
+
+/**
+ * 只应用这一侧的非冲突更改：非冲突块一律取这一侧。
+ * 另一侧独有的改动取这一侧时就是基准内容，等于没应用，符合「只应用某侧」的语义。
+ */
+function applySideNonConflict(side: "ours" | "theirs") {
+  draftSaved.value = false;
+  for (const block of mergeBlocks.value) {
+    if (block.kind === "conflict" || block.kind === "unchanged") continue;
+    choices.set(block.id, side);
+  }
+}
+
+/** 批量操作：把所有冲突块一次选成同一侧，或清空逐块取舍 */
+const batchOptions = computed<DropdownOption[]>(() => [
+  { label: "全部冲突采用我方", key: "all-ours", disabled: conflictCount.value === 0 },
+  { label: "全部冲突采用对方", key: "all-theirs", disabled: conflictCount.value === 0 },
+  { type: "divider" as const, key: "divider" },
+  { label: "清除全部逐块取舍", key: "clear", disabled: choices.size === 0 },
+]);
+
+function onBatchSelect(key: string | number) {
+  const action = String(key);
+  if (action === "all-ours" || action === "all-theirs") {
+    const side: BlockChoice = action === "all-ours" ? "ours" : "theirs";
+    draftSaved.value = false;
+    for (const block of mergeBlocks.value) {
+      if (block.kind === "conflict") choices.set(block.id, side);
+    }
+    return;
+  }
+  if (action === "clear") {
+    draftSaved.value = false;
+    choices.clear();
+  }
+}
+
+/** 切换忽略空白：重新划分差异块会清空当前取舍，先确认再重算 */
+function toggleIgnoreWhitespace() {
+  if (mergeLoading.value || writes.busy || manualMode.value) return;
+  const next = !ignoreWhitespace.value;
+  const apply = () => {
+    ignoreWhitespace.value = next;
+    const path = mergePath.value;
+    if (path) void loadBlocks(path, { restoreDraft: false });
+  };
+  if (!dirty.value) {
+    apply();
+    return;
+  }
+  dialog.warning({
+    title: next ? "忽略空白差异？" : "恢复区分空白？",
+    content:
+      "会按新的比较方式重新划分差异块，当前面板里的逐块取舍会清空（已经保存到工作区的草稿不受影响）。",
+    positiveText: "切换并重算",
+    negativeText: "取消",
+    onPositiveClick: () => {
+      apply();
+    },
+  });
+}
+
+function resetManual() {
+  manualMode.value = false;
+  manualText.value = "";
+  manualBase.value = "";
+  composing.value = false;
+  manualScroll.top = 0;
+  manualScroll.left = 0;
+}
+
+/** 进入手动编辑结果：以当前逐块拼出的文本为起点，切换回来时仍可保留块选择 */
+function enterManual() {
+  manualBase.value = resultText.value;
+  manualText.value = resultText.value;
+  manualScroll.top = 0;
+  manualScroll.left = 0;
+  manualMode.value = true;
+  void nextTick(() => {
+    manualArea.value?.focus();
+  });
+}
+
+function exitManual() {
+  if (!manualMode.value) return;
+  if (manualText.value === manualBase.value) {
+    manualMode.value = false;
+    return;
+  }
+  dialog.warning({
+    title: "放弃手动编辑？",
+    content: "编辑器里改动的文本会丢掉，回到逐块取舍（之前的块选择还在）。",
+    positiveText: "放弃并切回",
+    negativeText: "继续编辑",
+    onPositiveClick: () => {
+      manualMode.value = false;
+    },
+  });
+}
+
+function onManualInput() {
+  draftSaved.value = false;
+}
+
+/** 手动编辑改乱了：一键换回当前逐块取舍拼出来的结果 */
+function resetManualToResult() {
+  if (!manualMode.value) return;
+  if (manualText.value === resultText.value) return;
+  dialog.warning({
+    title: "重置为逐块取舍的结果？",
+    content: "编辑器里手动改过的文本会换成当前逐块取舍拼出来的结果。",
+    positiveText: "重置",
+    negativeText: "取消",
+    onPositiveClick: () => {
+      manualText.value = resultText.value;
+      manualBase.value = resultText.value;
+      draftSaved.value = false;
+    },
+  });
+}
+
+/** textarea 滚动时同步行号栏与高亮镜像（both 都是绝对定位的镜像层） */
+function onManualScroll(event: Event) {
+  const el = event.target as HTMLTextAreaElement;
+  manualScroll.top = el.scrollTop;
+  manualScroll.left = el.scrollLeft;
+}
+
+/** 解决 / 标记完一个文件之后的统一流转：全解完回清单，否则跳到下一个冲突文件 */
+async function advanceAfterResolved(
+  path: string,
+  done: ResolvedConflict,
+  order: string[],
+  finishedTip?: string,
+) {
+  const index = order.indexOf(path);
+  const rest = done.conflicts;
+  if (rest.length === 0) {
+    leaveMerge();
+    message.success(finishedTip ?? "全部冲突已解决，可以「接受并完成」");
+    return;
+  }
+  // 先按解决前的顺序往后找，再回绕；优先还能继续用合并工具处理的文件
+  const rotate = (items: string[]) =>
+    index >= 0 ? [...items.slice(index + 1), ...items.slice(0, index)] : items;
+  const candidates = rotate(order)
+    .map((item) => rest.find((c) => c.path === item))
+    .filter((c): c is Conflict => c !== undefined);
+  // 新增的冲突条目（没在旧顺序里出现过）兜底按 rest 顺序补上
+  for (const c of rest) {
+    if (!candidates.some((item) => item.path === c.path)) candidates.push(c);
+  }
+  const next = candidates.find((c) => c.threeWay) ?? candidates[0] ?? rest[0];
+  selectedPath.value = next.path;
+  if (mode.value === "merge" && next.threeWay) {
+    await openMerge(next);
+  } else {
+    if (mode.value === "merge") leaveMerge();
+    message.info(`下一个冲突文件「${next.path}」只能整份选一边`);
+  }
+}
+
+async function applyMerge() {
+  const path = mergePath.value;
+  const id = repoId.value;
+  if (!path || applyBlocked.value || applying.value || writes.busy) return;
+  if (!(await confirmWorktreeUnchanged("应用"))) return;
+  // 等弹框期间状态可能变了（连点、切换文件、另一个写操作开始了）
+  if (mergePath.value !== path || applying.value || writes.busy || applyBlocked.value) return;
+  const order = conflicts.value.map((c) => c.path);
+  applying.value = true;
+  mergeError.value = null;
+  try {
+    const done = await writes.resolveConflict(path, { how: "text", text: outputText.value });
+    if (!done) {
+      mergeError.value = writes.error;
+      return;
+    }
+    if (id !== null) clearSavedDraft(id, path);
+    await advanceAfterResolved(path, done, order);
+  } finally {
+    applying.value = false;
+  }
+}
+
+async function saveDraft() {
+  const path = mergePath.value;
+  const id = repoId.value;
+  // Ctrl+S 不经过按钮的 disabled，这里要跟按钮同样的拦截条件——否则加载中 / 空块会把空文本写回工作区
+  if (
+    !path ||
+    id === null ||
+    writes.busy ||
+    applying.value ||
+    mergeLoading.value ||
+    !mergeBlocks.value.length
+  ) {
+    return;
+  }
+  if (!(await confirmWorktreeUnchanged("保存草稿"))) return;
+  if (mergePath.value !== path || id !== repoId.value) return;
+  if (writes.busy || applying.value || mergeLoading.value || !mergeBlocks.value.length) return;
+  const ok = await writes.saveConflictDraft(path, outputText.value);
+  if (ok) {
+    draftSaved.value = true;
+    storeSavedDraft(id, path, {
+      signature: blocksSignature(mergeBlocks.value),
+      ignoreWhitespace: ignoreWhitespace.value,
+      choices: [...choices.entries()],
+      manualMode: manualMode.value,
+      manualText: manualText.value,
+      manualBase: manualBase.value,
+    });
+    // 等基线同步完再返回：否则紧接着点「应用」会拿旧基线比对，误报"外部修改"
+    if (mergePath.value === path) await syncWorktreeBaseline();
+    message.success("草稿已写入工作区（尚未标记为已解决）");
+  } else mergeError.value = writes.error;
+}
+
+/** 用外部编辑器打开当前冲突文件的草稿 */
+async function openExternal() {
+  const path = mergePath.value;
+  if (!path) return;
+  await openInEditor(path);
+}
+
+/** 外部编辑器里手工解决完之后只做 git add，不再写回正文 */
+async function markResolved() {
+  const path = mergePath.value;
+  const id = repoId.value;
+  if (!path || writes.busy) return;
+  dialog.warning({
+    title: "标记为已解决？",
+    content:
+      "会对当前工作区文件执行 git add，不改写正文。请确认冲突标记已经处理完（外部编辑器里保存后再点）。",
+    positiveText: "标记已解决",
+    negativeText: "取消",
+    onPositiveClick: async () => {
+      applying.value = true;
+      mergeError.value = null;
+      const order = conflicts.value.map((c) => c.path);
+      try {
+        const done = await writes.markResolvedConflict(path);
+        if (!done) {
+          mergeError.value = writes.error;
+          return;
+        }
+        if (id !== null) clearSavedDraft(id, path);
+        await advanceAfterResolved(path, done, order, "已标记为已解决");
+      } finally {
+        applying.value = false;
+      }
+    },
+  });
+}
+
+/** 重读冲突清单（仅刷新仓库状态不会重拉 ls-files -u） */
+async function reload() {
+  await Promise.all([repos.refreshAll(), writes.loadConflicts()]);
+  const id = repoId.value;
+  if (id !== null) pruneSavedDrafts(id, conflicts.value.map((c) => c.path));
+}
+
+function resetResolve() {
+  const path = mergePath.value;
+  const id = repoId.value;
+  if (!path || writes.busy) return;
+  dialog.warning({
+    title: "还原冲突解决？",
+    content: "会丢掉当前面板里的取舍，并按 Git 记录的冲突状态重写工作区文件。",
+    positiveText: "还原",
+    negativeText: "取消",
+    onPositiveClick: async () => {
+      const done = await writes.resetConflict(path);
+      if (!done) {
+        mergeError.value = writes.error;
+        return;
+      }
+      if (id !== null) clearSavedDraft(id, path);
+      await loadBlocks(path, { restoreDraft: false });
+    },
+  });
+}
+
+const mergeableCount = computed(() => conflicts.value.filter((c) => c.threeWay).length);
+
+/** 在当前仓库里按顺序切到下一个 / 上一个可以用合并工具处理的冲突文件 */
+async function switchMergeFile(delta: number) {
+  const files = conflicts.value.filter((c) => c.threeWay);
+  if (files.length < 2) return;
+  const idx = files.findIndex((c) => c.path === mergePath.value);
+  const next = files[(idx + delta + files.length) % files.length];
+  if (!next || next.path === mergePath.value) return;
+  if (dirty.value && !draftSaved.value) {
+    dialog.warning({
+      title: "切换冲突文件？",
+      content: "当前文件里的取舍还没有写回，切换后会丢失。",
+      positiveText: "切换",
+      negativeText: "取消",
+      onPositiveClick: () => {
+        void openMerge(next);
+      },
+    });
+    return;
+  }
+  await openMerge(next);
+}
+
+function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
+/** 数字键对当前选中的块生效：1 用我方 / 2 用对方 / 3 两边都保留（仅冲突块） */
+function applyKeyToBlock(key: string): boolean {
+  if (manualMode.value) return false;
+  const block = mergeBlocks.value.find((b) => b.id === activeBlock.value);
+  if (!block) return false;
+  if (key === "1") {
+    if (block.kind === "conflict") setConflict(block, "ours");
+    else if (block.kind !== "unchanged") setNonConflict(block, "ours");
+    return true;
+  }
+  if (key === "2") {
+    if (block.kind === "conflict") setConflict(block, "theirs");
+    else if (block.kind !== "unchanged") setNonConflict(block, "theirs");
+    return true;
+  }
+  if (key === "3" && block.kind === "conflict") {
+    setConflict(block, "both");
+    return true;
+  }
+  return false;
+}
+
+function onMergeKey(event: KeyboardEvent) {
+  if (mode.value !== "merge") return;
+  // 带 Ctrl / Cmd 的快捷键：保存草稿、应用。焦点在输入框里也生效
+  if (event.ctrlKey || event.metaKey) {
+    const lower = event.key.toLowerCase();
+    if (lower === "s") {
+      event.preventDefault();
+      void saveDraft();
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      if (!applyDisabled.value) void applyMerge();
+    }
+    return;
+  }
+  if (event.altKey) return;
+  if (isTypingTarget(event.target)) return;
+  // 加载中旧块已经不可见，快捷键会操作到过期状态；先不响应（除了上面的保存/应用）
+  if (mergeLoading.value) return;
+  if (event.key === "Escape") {
+    // 对话框开着时让对话框自己处理 Esc，别同时触发返回列表
+    if (document.querySelector(".n-dialog")) return;
+    event.preventDefault();
+    if (!mergeLoading.value && !applying.value) backToList();
+    return;
+  }
+  if (applyKeyToBlock(event.key)) {
+    event.preventDefault();
+    return;
+  }
+  const key = event.key.toLowerCase();
+  if (key === "n" || key === "p") {
+    event.preventDefault();
+    stepConflict(key === "n" ? 1 : -1);
+    return;
+  }
+  if (event.key === "[" || event.key === "]") {
+    event.preventDefault();
+    void switchMergeFile(event.key === "]" ? 1 : -1);
+  }
+}
+
+async function acceptFinish() {
+  if (writes.hasConflicts || writes.busy) return;
+  const done = await writes.continueOperation(null);
+  if (!done) return;
+  if (done.finished) {
+    message.success("冲突已解决，操作已收尾");
+    void router.replace({ name: "history" });
+  } else {
+    message.info("下一个提交仍停在中断态，继续处理剩余冲突");
+    leaveMerge();
+  }
+}
+
+function abortOperation() {
+  if (writes.busy) return;
+  dialog.warning({
+    title: "放弃这次操作？",
+    content: "会回到操作开始前的状态，已经解决的冲突改动也会一起丢掉。",
+    positiveText: "一键退回",
+    negativeText: "取消",
+    onPositiveClick: async () => {
+      leaveMerge();
+      await writes.abort();
+    },
+  });
+}
+
+// ---------------------------------------------------------------- 状态联动
+
+// 冲突列表变了：选中的行失效就落到第一条
+watch(
+  conflicts,
+  (list) => {
+    if (list.length === 0) {
+      selectedPath.value = null;
+      listFilter.value = "";
+      return;
+    }
+    if (!selectedPath.value || !list.some((c) => c.path === selectedPath.value)) {
+      selectedPath.value = list[0].path;
+    }
+  },
+  { immediate: true },
+);
+
+// 切仓库：清掉这个仓库的合并态与选中行
+watch(
+  () => repos.currentId,
+  () => {
+    if (mode.value === "merge") leaveMerge();
+    selectedPath.value = null;
+  },
+);
+
+// 不在中断态了（已收尾或被退回）就离开这个上下文页；等仓库状态真的读到了再判断
+watch(
+  () => [repos.repoState, conflicts.value.length] as const,
+  () => {
+    const state = repos.repoState;
+    if (!state) return;
+    if (state.interrupt === "none" && conflicts.value.length === 0 && mode.value === "list") {
+      void router.replace({ name: "history" });
+    }
+  },
+  { immediate: true },
+);
+
+/** 关窗口 / 刷新前的最后一道拦截：尽力而为，Tauri 桌面端窗口关闭未必会弹 */
+function onBeforeUnload(event: BeforeUnloadEvent) {
+  if (mode.value === "merge" && dirty.value && !draftSaved.value) {
+    event.preventDefault();
+    event.returnValue = "";
+  }
+}
+
+onMounted(() => {
+  window.addEventListener("keydown", onMergeKey);
+  window.addEventListener("focus", checkWorktreeOnFocus);
+  window.addEventListener("beforeunload", onBeforeUnload);
+  document.addEventListener("visibilitychange", checkWorktreeOnFocus);
+});
+
+onBeforeUnmount(() => {
+  mergeSeq += 1;
+  window.removeEventListener("keydown", onMergeKey);
+  window.removeEventListener("focus", checkWorktreeOnFocus);
+  window.removeEventListener("beforeunload", onBeforeUnload);
+  document.removeEventListener("visibilitychange", checkWorktreeOnFocus);
+});
+</script>
+
+<template>
+  <div class="conflict-page">
+    <!-- ============ 清单态 ============ -->
+    <template v-if="mode === 'list'">
+      <header class="page-head">
+        <div class="head-left">
+          <span class="title">合并冲突</span>
+          <n-tag v-if="repos.interrupted" size="small" :bordered="false" type="warning">
+            {{ interruptLabel }}
+          </n-tag>
+          <span v-if="conflicts.length" class="muted">剩余 {{ conflicts.length }} 个文件</span>
+        </div>
+        <div class="head-actions">
+          <n-button size="small" quaternary :loading="repos.loading" @click="reload">
+            重读
+          </n-button>
+          <n-button size="small" quaternary type="error" :disabled="writes.busy" @click="abortOperation">
+            一键退回
+          </n-button>
+          <n-button
+            size="small"
+            type="primary"
+            :disabled="writes.hasConflicts || writes.busy"
+            :title="writes.hasConflicts ? `还有 ${conflicts.length} 个文件未解决` : undefined"
+            :loading="writes.busy && !writes.hasConflicts"
+            @click="acceptFinish"
+          >
+            接受并完成
+          </n-button>
+        </div>
+      </header>
+
+      <n-alert
+        v-if="writes.error"
+        class="page-error"
+        type="error"
+        :title="writes.error.message"
+        closable
+        @close="writes.error = null"
+      >
+        <pre v-if="writes.error.detail" class="err-detail">{{ writes.error.detail }}</pre>
+      </n-alert>
+
+      <div v-if="conflicts.length === 0" class="empty-box">
+        <div class="empty-title">冲突已全部解决</div>
+        <p class="muted">当前的中断操作可以继续收尾了。</p>
+        <n-button type="primary" :loading="writes.busy" @click="acceptFinish">接受并完成</n-button>
+      </div>
+
+      <div v-else class="list-card">
+        <div v-if="conflicts.length > 3" class="list-filter">
+          <input
+            v-model="listFilter"
+            class="filter-input"
+            type="text"
+            placeholder="按路径过滤冲突文件…"
+            spellcheck="false"
+            autocomplete="off"
+          />
+          <span v-if="listFilter.trim()" class="muted">
+            {{ filteredConflicts.length }} / {{ conflicts.length }}
+          </span>
+        </div>
+        <div class="row thead">
+          <span>文件</span>
+          <span>我方（HEAD）</span>
+          <span>对方（并入）</span>
+          <span class="col-act-head">操作</span>
+        </div>
+        <div class="tbody">
+          <div
+            v-for="c in filteredConflicts"
+            :key="c.path"
+            class="row"
+            :class="{ selected: selectedPath === c.path }"
+            @click="selectedPath = c.path"
+            @dblclick="onRowDblClick(c)"
+          >
+            <span class="col-file">
+              <span class="file-path" :title="c.path">{{ c.path }}</span>
+              <span v-if="c.renameFrom" class="other-path" :title="`改名前：${c.renameFrom}`">
+                原 {{ c.renameFrom }}
+              </span>
+              <span v-if="c.otherPath" class="other-path" :title="`对端路径：${c.otherPath}`">
+                → {{ c.otherPath }}
+              </span>
+              <span class="kind" :title="c.label">{{ shortKind(c) }}</span>
+            </span>
+            <span class="col-side" :class="{ missing: !c.sides.ours }">
+              {{ sideState(c, "ours") }}
+            </span>
+            <span class="col-side" :class="{ missing: !c.sides.theirs }">
+              {{ sideState(c, "theirs") }}
+            </span>
+            <span class="col-act" @click.stop>
+              <n-button
+                v-if="c.threeWay"
+                size="tiny"
+                type="primary"
+                :disabled="writes.busy"
+                @click="openMerge(c)"
+              >
+                合并…
+              </n-button>
+              <n-button
+                v-if="!c.sides.ours && !c.sides.theirs"
+                size="tiny"
+                :disabled="writes.busy"
+                title="三条索引记录只配到这一条，先接受删除清理它"
+                @click="pickSide(c, 'ours')"
+              >
+                接受删除
+              </n-button>
+              <n-button
+                v-if="c.sides.ours || c.sides.theirs"
+                size="tiny"
+                :disabled="writes.busy"
+                @click="pickSide(c, 'ours')"
+              >
+                {{ sideActionLabel(c, "ours") }}
+              </n-button>
+              <n-button
+                v-if="c.sides.ours || c.sides.theirs"
+                size="tiny"
+                :disabled="writes.busy"
+                @click="pickSide(c, 'theirs')"
+              >
+                {{ sideActionLabel(c, "theirs") }}
+              </n-button>
+            </span>
+          </div>
+          <div v-if="!filteredConflicts.length" class="list-empty muted">
+            没有匹配「{{ listFilter.trim() }}」的冲突文件
+          </div>
+        </div>
+      </div>
+    </template>
+
+    <!-- ============ 合并工具态 ============ -->
+    <template v-else>
+      <header class="merge-head">
+        <div class="mh-left">
+          <n-button size="small" quaternary title="返回冲突列表" @click="backToList">
+            ← 冲突列表
+          </n-button>
+          <span class="mh-path" :title="mergePath ?? ''">{{ mergePath }}</span>
+          <n-tag v-if="mergeConflict" size="small" :bordered="false">{{ shortKind(mergeConflict) }}</n-tag>
+          <span class="mh-nav">
+            <n-button
+              size="tiny"
+              quaternary
+              :disabled="mergeableCount < 2"
+              title="上一个冲突文件（[）"
+              @click="switchMergeFile(-1)"
+            >
+              ‹
+            </n-button>
+            <span class="muted mh-pos">{{ mergeableCount }} 个可合并</span>
+            <n-button
+              size="tiny"
+              quaternary
+              :disabled="mergeableCount < 2"
+              title="下一个冲突文件（]）"
+              @click="switchMergeFile(1)"
+            >
+              ›
+            </n-button>
+          </span>
+        </div>
+        <div class="mh-mid">
+          <n-button
+            size="tiny"
+            :disabled="mergeLoading || !mergeBlocks.length || manualMode"
+            title="只应用左侧的非冲突更改"
+            @click="applySideNonConflict('ours')"
+          >
+            » 左
+          </n-button>
+          <n-button
+            size="tiny"
+            :disabled="mergeLoading || !mergeBlocks.length || manualMode"
+            title="应用两侧的全部非冲突更改"
+            @click="applyAllNonConflict"
+          >
+            »« 全部
+          </n-button>
+          <n-button
+            size="tiny"
+            :disabled="mergeLoading || !mergeBlocks.length || manualMode"
+            title="只应用右侧的非冲突更改"
+            @click="applySideNonConflict('theirs')"
+          >
+            « 右
+          </n-button>
+          <span class="mh-count muted">
+            {{ changeCount }} 处更改<template v-if="conflictCount">
+              · {{ conflictCount }} 处冲突<template v-if="unresolved.length"
+                >（{{ unresolved.length }} 处未解决）</template
+              ></template
+            >
+          </span>
+          <span v-if="conflictCount" class="mh-cnav">
+            <n-button size="tiny" quaternary title="上一个冲突块（p）" @click="stepConflict(-1)">
+              ‹
+            </n-button>
+            <span class="muted mh-cpos">
+              冲突 {{ activeConflictPos || "–" }} / {{ conflictCount }}
+            </span>
+            <n-button size="tiny" quaternary title="下一个冲突块（n）" @click="stepConflict(1)">
+              ›
+            </n-button>
+          </span>
+          <button
+            class="tool-toggle"
+            :class="{ on: wordHighlight }"
+            title="高亮两侧有差异的词"
+            @click="wordHighlight = !wordHighlight"
+          >
+            词高亮
+          </button>
+          <button
+            class="tool-toggle"
+            :class="{ on: ignoreWhitespace }"
+            :disabled="mergeLoading || !mergeBlocks.length || manualMode"
+            title="忽略空白差异后再划分块（只改缩进 / 空格的改动不算冲突）"
+            @click="toggleIgnoreWhitespace"
+          >
+            忽略空白
+          </button>
+          <button
+            class="tool-toggle"
+            :class="{ on: collapseUnchanged }"
+            :disabled="mergeLoading || !mergeBlocks.length"
+            title="把连续未改动的大段内容折叠成一条提示，冲突块上下各留几行上下文"
+            @click="toggleCollapseUnchanged"
+          >
+            折叠未改动
+          </button>
+          <button
+            class="tool-toggle"
+            :class="{ on: syncScroll }"
+            :disabled="mergeLoading || !mergeBlocks.length || manualMode"
+            title="滚动任意一栏时，把另外两栏对齐到同一块"
+            @click="syncScroll = !syncScroll"
+          >
+            联动滚动
+          </button>
+          <n-dropdown
+            v-if="!manualMode"
+            trigger="click"
+            size="small"
+            :options="batchOptions"
+            :disabled="mergeLoading || !mergeBlocks.length"
+            @select="onBatchSelect"
+          >
+            <n-button size="tiny" quaternary :disabled="mergeLoading || !mergeBlocks.length" title="批量处理冲突块">
+              批量 ▾
+            </n-button>
+          </n-dropdown>
+        </div>
+      </header>
+
+      <n-alert
+        v-if="mergeError"
+        class="page-error"
+        type="error"
+        :title="mergeError.message"
+        closable
+        @close="mergeError = null"
+      >
+        <pre v-if="mergeError.detail" class="err-detail">{{ mergeError.detail }}</pre>
+      </n-alert>
+
+      <n-alert
+        v-if="externalChanged"
+        class="page-error"
+        type="warning"
+        title="工作区里的文件在面板打开后被外部改过"
+      >
+        <div class="ext-row">
+          <span class="muted">直接应用 / 保存草稿会覆盖外部改动。</span>
+          <n-button size="tiny" @click="loadExternalContent">读取外部内容</n-button>
+          <n-button size="tiny" quaternary @click="externalChanged = false">先不管</n-button>
+        </div>
+      </n-alert>
+
+      <div class="merge-body">
+        <!-- 我方 -->
+        <section class="pane ours-pane">
+          <div class="pane-head">
+            <span class="pane-title">左侧</span>
+            <span class="ptabs">
+              <button
+                class="ptab"
+                :class="{ on: leftView === 'ours' }"
+                title="显示我方（HEAD）版本"
+                @click="leftView = 'ours'"
+              >
+                我方
+              </button>
+              <button
+                class="ptab"
+                :class="{ on: leftView === 'base' }"
+                title="显示共同基准版本（stage 1），用来对照两边各改了什么"
+                @click="leftView = 'base'"
+              >
+                基准
+              </button>
+            </span>
+            <span class="pane-lines muted">{{ leftLineCount }} 行</span>
+          </div>
+          <div ref="oursScroll" class="pane-scroll" @scroll.passive="onPaneScroll('ours')">
+            <n-spin v-if="mergeLoading" class="pane-loading" size="small" />
+            <template v-else>
+              <div
+                v-for="b in displayBlocks"
+                :key="b.id"
+                :data-block="b.id"
+                class="blk"
+                :class="[
+                  `k-${b.kind}`,
+                  {
+                    active: activeBlock === b.id,
+                    empty: !b.fold && leftBlockStart(b) === leftBlockEnd(b),
+                    folded: !!b.fold,
+                  },
+                ]"
+                @click="onBlockClick(b)"
+              >
+                <div v-if="b.fold" class="fold-bar" title="点击展开这段未改动的内容">
+                  <span>⋯ {{ b.fold }} 行未改动 ⋯</span>
+                </div>
+                <template v-else>
+                  <div v-for="(line, i) in leftBlockLines(b)" :key="i" class="ln">
+                    <span class="no">{{ leftBlockStart(b) + i + 1 }}</span>
+                    <span class="code"><span
+                        v-for="(seg, j) in leftSegments(b, line, i)"
+                        :key="j"
+                        :class="segClass(seg)"
+                        >{{ seg.text }}</span
+                      ></span>
+                  </div>
+                </template>
+              </div>
+              <div v-if="!mergeBlocks.length" class="pane-empty muted">没有可合并的内容</div>
+            </template>
+          </div>
+        </section>
+
+        <!-- 结果 -->
+        <section class="pane result-pane">
+          <div class="pane-head">
+            <span class="pane-title">结果</span>
+            <span class="pane-sub muted">{{
+              manualMode ? "直接编辑文本后写回" : "逐块取舍后写回工作区"
+            }}</span>
+            <n-button
+              v-if="manualMode"
+              size="tiny"
+              quaternary
+              class="pane-action"
+              :disabled="mergeLoading || !mergeBlocks.length"
+              title="把手动编辑的内容换回当前逐块取舍拼出的结果"
+              @click="resetManualToResult"
+            >
+              重置
+            </n-button>
+            <n-button
+              v-if="!manualMode"
+              size="tiny"
+              quaternary
+              class="pane-action"
+              :disabled="mergeLoading || !mergeBlocks.length"
+              title="进入直接编辑模式：可以像普通编辑器一样改结果文本"
+              @click="enterManual"
+            >
+              编辑文本…
+            </n-button>
+            <n-button
+              v-else
+              size="tiny"
+              quaternary
+              class="pane-action"
+              title="回到逐块取舍（保留已经做过的块选择）"
+              @click="exitManual"
+            >
+              逐块取舍
+            </n-button>
+          </div>
+          <div
+            ref="resultScroll"
+            class="pane-scroll"
+            :class="{ editing: manualMode }"
+            @scroll.passive="onPaneScroll('result')"
+          >
+            <n-spin v-if="mergeLoading" class="pane-loading" size="small" />
+            <template v-else-if="manualMode">
+              <div class="manual-editor">
+                <div class="me-gutter" aria-hidden="true" :style="{ width: manualGutterWidth }">
+                  <pre :style="{ transform: `translateY(${-manualScroll.top}px)` }">{{
+                    manualLineNumbers
+                  }}</pre>
+                </div>
+                <div class="me-main">
+                  <div v-if="!manualTooLarge" class="me-highlight" aria-hidden="true">
+                    <pre
+                      :style="{
+                        transform: `translate(${-manualScroll.left}px, ${-manualScroll.top}px)`,
+                      }"
+                    ><span
+                        v-for="(line, i) in manualLines"
+                        :key="i"
+                        v-memo="[line, i === manualLines.length - 1]"
+                        class="hl-line"
+                      ><span
+                          v-for="(seg, j) in plainSegments(line)"
+                          :key="j"
+                          :class="segClass(seg)"
+                          >{{ seg.text }}</span
+                        >{{ i < manualLines.length - 1 ? "\n" : "" }}</span
+                      ></pre
+                    >
+                  </div>
+                  <textarea
+                    ref="manualArea"
+                    v-model="manualText"
+                    class="result-editor"
+                    :class="{ composing, plain: manualTooLarge }"
+                    spellcheck="false"
+                    autocomplete="off"
+                    autocapitalize="off"
+                    wrap="off"
+                    @input="onManualInput"
+                    @scroll="onManualScroll"
+                    @compositionstart="composing = true"
+                    @compositionend="composing = false"
+                  ></textarea>
+                </div>
+              </div>
+            </template>
+            <template v-else>
+              <div
+                v-for="b in displayBlocks"
+                :key="b.id"
+                :data-block="b.id"
+                class="blk rblk"
+                :class="[
+                  `k-${b.kind}`,
+                  {
+                    active: activeBlock === b.id,
+                    unresolved: b.kind === 'conflict' && !choices.get(b.id),
+                    folded: !!b.fold,
+                  },
+                ]"
+                @click="onBlockClick(b)"
+              >
+                <div v-if="b.fold" class="fold-bar" title="点击展开这段未改动的内容">
+                  <span>⋯ {{ b.fold }} 行未改动 ⋯</span>
+                </div>
+                <template v-else>
+                <div v-if="b.kind === 'conflict'" class="blk-bar" @click.stop>
+                  <span class="bar-label">冲突</span>
+                  <button
+                    class="gbtn"
+                    :class="{ on: choices.get(b.id) === 'ours' }"
+                    @click="setConflict(b, 'ours')"
+                  >
+                    采用我方
+                  </button>
+                  <button
+                    class="gbtn"
+                    :class="{ on: choices.get(b.id) === 'theirs' }"
+                    @click="setConflict(b, 'theirs')"
+                  >
+                    采用对方
+                  </button>
+                  <button
+                    class="gbtn"
+                    :class="{ on: choices.get(b.id) === 'both' }"
+                    @click="setConflict(b, 'both')"
+                  >
+                    两边都保留
+                  </button>
+                </div>
+                <div
+                  v-else-if="b.kind === 'ours' || b.kind === 'theirs'"
+                  class="blk-bar subtle"
+                  @click.stop
+                >
+                  <span class="bar-label">{{ b.kind === "ours" ? "我方改动" : "对方改动" }}</span>
+                  <button
+                    class="gbtn"
+                    :class="{ on: (choices.get(b.id) ?? defaultChoice(b)) === 'ours' }"
+                    @click="setNonConflict(b, 'ours')"
+                  >
+                    用我方
+                  </button>
+                  <button
+                    class="gbtn"
+                    :class="{ on: (choices.get(b.id) ?? defaultChoice(b)) === 'theirs' }"
+                    @click="setNonConflict(b, 'theirs')"
+                  >
+                    用对方
+                  </button>
+                </div>
+
+                <template v-if="b.kind === 'conflict' && !choices.get(b.id)">
+                  <div class="marker ours">&lt;&lt;&lt;&lt;&lt;&lt;&lt; 我方</div>
+                  <div v-for="(line, i) in splitLines(b.ours)" :key="`o${i}`" class="ln side-ours">
+                    <span class="code"><span
+                        v-for="(seg, j) in sideSegments(b, 'ours', line, i)"
+                        :key="j"
+                        :class="segClass(seg)"
+                        >{{ seg.text }}</span
+                      ></span>
+                  </div>
+                  <div class="marker">=======</div>
+                  <div v-for="(line, i) in splitLines(b.theirs)" :key="`t${i}`" class="ln side-theirs">
+                    <span class="code"><span
+                        v-for="(seg, j) in sideSegments(b, 'theirs', line, i)"
+                        :key="j"
+                        :class="segClass(seg)"
+                        >{{ seg.text }}</span
+                      ></span>
+                  </div>
+                  <div class="marker theirs">&gt;&gt;&gt;&gt;&gt;&gt;&gt; 对方</div>
+                </template>
+                <template v-else>
+                  <div v-for="(line, i) in splitLines(resolvedText(b) ?? '')" :key="i" class="ln">
+                    <span class="code"><span
+                        v-for="(seg, j) in resultSegments(b, line, i)"
+                        :key="j"
+                        :class="segClass(seg)"
+                        >{{ seg.text }}</span
+                      ></span>
+                  </div>
+                </template>
+                </template>
+              </div>
+            </template>
+          </div>
+        </section>
+
+        <!-- 对方 -->
+        <section class="pane theirs-pane">
+          <div class="pane-head">
+            <span class="pane-title">对方</span>
+            <span class="pane-sub muted">并入方</span>
+            <span class="pane-lines muted">{{ theirsLines.length }} 行</span>
+          </div>
+          <div ref="theirsScroll" class="pane-scroll" @scroll.passive="onPaneScroll('theirs')">
+            <n-spin v-if="mergeLoading" class="pane-loading" size="small" />
+            <template v-else>
+              <div
+                v-for="b in displayBlocks"
+                :key="b.id"
+                :data-block="b.id"
+                class="blk"
+                :class="[
+                  `k-${b.kind}`,
+                  {
+                    active: activeBlock === b.id,
+                    empty: !b.fold && b.theirsStart === b.theirsEnd,
+                    folded: !!b.fold,
+                  },
+                ]"
+                @click="onBlockClick(b)"
+              >
+                <div v-if="b.fold" class="fold-bar" title="点击展开这段未改动的内容">
+                  <span>⋯ {{ b.fold }} 行未改动 ⋯</span>
+                </div>
+                <template v-else>
+                  <div v-for="(line, i) in sideBlockLines(b, 'theirs')" :key="i" class="ln">
+                    <span class="no">{{ b.theirsStart + i + 1 }}</span>
+                    <span class="code"><span
+                        v-for="(seg, j) in sideSegments(b, 'theirs', line, i)"
+                        :key="j"
+                        :class="segClass(seg)"
+                        >{{ seg.text }}</span
+                      ></span>
+                  </div>
+                </template>
+              </div>
+              <div v-if="!mergeBlocks.length" class="pane-empty muted">没有可合并的内容</div>
+            </template>
+          </div>
+        </section>
+      </div>
+
+      <footer class="merge-foot">
+        <div class="mf-left">
+          <n-button
+            size="small"
+            quaternary
+            :disabled="writes.busy || mergeLoading || !mergePath"
+            title="重新读取索引里的三个版本并重新划分块（仍能对上的取舍会保留）"
+            @click="reloadBlocksFromDisk"
+          >
+            重新读取
+          </n-button>
+          <n-button
+            v-if="editorConfigured"
+            size="small"
+            quaternary
+            :disabled="writes.busy || mergeLoading || !mergePath || manualMode"
+            :title="
+              manualMode
+                ? '手动编辑模式下的改动还在面板里，先保存草稿或切回逐块取舍再打开外部编辑器'
+                : '用外部编辑器打开当前文件的工作区草稿'
+            "
+            @click="openExternal"
+          >
+            外部编辑
+          </n-button>
+          <n-button
+            size="small"
+            quaternary
+            :disabled="writes.busy || mergeLoading || !mergePath || manualMode"
+            title="外部编辑器保存后：只执行 git add，把文件标记为已解决"
+            @click="markResolved"
+          >
+            标记已解决
+          </n-button>
+          <n-button
+            size="small"
+            quaternary
+            type="error"
+            :disabled="writes.busy || mergeLoading || !mergeBlocks.length"
+            title="按索引里的三个版本重写工作区草稿"
+            @click="resetResolve"
+          >
+            还原冲突解决
+          </n-button>
+        </div>
+        <div class="mf-right">
+          <span class="mf-keys muted">1/2/3 取舍 · n/p 冲突 · [ ] 文件 · Ctrl+S 草稿 · Ctrl+Enter 应用</span>
+          <n-button
+            size="small"
+            quaternary
+            :disabled="writes.busy || mergeLoading || !mergeBlocks.length"
+            title="只把结果写回工作区，不标记为已解决"
+            @click="saveDraft"
+          >
+            {{ draftSaved ? "已保存草稿" : "保存草稿" }}
+          </n-button>
+          <n-tooltip :disabled="!showApplyTip">
+            <template #trigger>
+              <n-button
+                size="small"
+                type="primary"
+                :disabled="applyDisabled"
+                :loading="applying"
+                @click="applyMerge"
+              >
+                应用
+              </n-button>
+            </template>
+            {{ applyTip }}
+          </n-tooltip>
+        </div>
+      </footer>
+    </template>
+  </div>
+</template>
+
+<style scoped>
+.conflict-page {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+}
+
+/* ---- 顶部两条栏 ---- */
+.page-head,
+.merge-head {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  row-gap: 4px;
+  min-height: 34px;
+}
+
+.head-left,
+.mh-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mh-left {
+  flex: 1;
+}
+
+.title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.mh-path {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mh-mid {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  row-gap: 2px;
+  flex: none;
+}
+
+.mh-nav {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 4px;
+  flex: none;
+}
+
+.mh-pos {
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.mh-count {
+  margin-left: 4px;
+  white-space: nowrap;
+}
+
+.mh-cnav {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 4px;
+}
+
+.mh-cpos {
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.tool-toggle {
+  font: inherit;
+  font-size: 11px;
+  line-height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text-2);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tool-toggle:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text-1);
+}
+
+.tool-toggle.on {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--surface-selected);
+}
+
+.tool-toggle:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.page-error {
+  flex: none;
+}
+
+.err-detail {
+  margin: 4px 0 0;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ext-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+/* ---- 清单态 ---- */
+.list-card {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.list-filter {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border-soft);
+  font-size: 12px;
+}
+
+.filter-input {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 8px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--text-1);
+  background: var(--surface-sunken);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  outline: none;
+}
+
+.filter-input::placeholder {
+  color: var(--text-3);
+}
+
+.filter-input:focus {
+  border-color: var(--accent);
+}
+
+.list-empty {
+  padding: 18px 12px;
+  text-align: center;
+  font-size: 12px;
+}
+
+.row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 108px 108px 236px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  min-height: 36px;
+  border-bottom: 1px solid var(--border-soft);
+  font-size: 12px;
+}
+
+.thead {
+  flex: none;
+  min-height: 30px;
+  background: var(--surface-sunken);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.tbody {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.tbody .row:hover {
+  background: var(--surface-hover);
+}
+
+.tbody .row.selected {
+  background: var(--surface-selected);
+}
+
+.col-file {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.file-path {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.other-path {
+  flex: none;
+  max-width: 160px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kind {
+  flex: none;
+  font-size: 11px;
+  line-height: 16px;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: var(--text-3);
+}
+
+.col-side {
+  font-size: 12px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.col-side.missing {
+  color: var(--error-text);
+}
+
+.col-act,
+.col-act-head {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.col-act-head {
+  padding-right: 2px;
+}
+
+.empty-box {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.empty-box p {
+  margin: 0;
+}
+
+.empty-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+/* ---- 合并工具态 ---- */
+.merge-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.18fr) minmax(0, 1fr);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.pane {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.pane + .pane {
+  border-left: 1px solid var(--border);
+}
+
+.pane-head {
+  flex: none;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-sunken);
+}
+
+.pane-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.pane-sub {
+  font-size: 11px;
+}
+
+.pane-lines {
+  margin-left: auto;
+  font-size: 11px;
+}
+
+.ptabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.ptab {
+  font: inherit;
+  font-size: 11px;
+  line-height: 16px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.ptab:hover {
+  color: var(--text-1);
+  background: var(--surface-hover);
+}
+
+.ptab.on {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--surface-selected);
+}
+
+.pane-action {
+  margin-left: auto;
+  flex: none;
+}
+
+.pane-scroll {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-1);
+}
+
+.pane-loading {
+  display: flex;
+  justify-content: center;
+  padding: 24px 0;
+}
+
+/* 手动编辑结果：占满结果栏的等宽文本框，保留原生撤销 / 重做 / 输入法 */
+.pane-scroll.editing {
+  display: flex;
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.result-editor {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 6px 10px;
+  border: none;
+  outline: none;
+  resize: none;
+  background: var(--surface);
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre;
+  overflow: auto;
+  tab-size: 2;
+}
+
+/* 行号 + 高亮镜像 + 透明 textarea 三层叠出来的轻量编辑器 */
+.manual-editor {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.me-gutter {
+  flex: none;
+  box-sizing: border-box;
+  overflow: hidden;
+  border-right: 1px solid var(--border-soft);
+  background: var(--surface-sunken);
+}
+
+.me-gutter pre {
+  margin: 0;
+  padding: 6px 8px 6px 0;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-3);
+  user-select: none;
+  will-change: transform;
+}
+
+.me-main {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.me-highlight {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.me-highlight pre {
+  position: absolute;
+  top: 0;
+  left: 0;
+  margin: 0;
+  padding: 6px 10px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-1);
+  white-space: pre;
+  tab-size: 2;
+  will-change: transform;
+}
+
+/* 文字由底层高亮镜像显示；textarea 自己透明，只负责光标、选区与滚动 */
+.me-main .result-editor {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  padding: 6px 10px;
+  background: transparent;
+  color: transparent;
+  caret-color: var(--text-1);
+  white-space: pre;
+  overflow: auto;
+  tab-size: 2;
+}
+
+/* 行数太多关掉镜像时退回普通可见文本框 */
+.me-main .result-editor.plain {
+  background: var(--surface);
+  color: var(--text-1);
+}
+
+/* 输入法组合期间露出 textarea 自己的文字，候选词下划线才看得见 */
+.me-main .result-editor.composing {
+  background: var(--surface);
+  color: var(--text-1);
+}
+
+.me-main .result-editor::selection {
+  background: rgba(0, 122, 255, 0.24);
+}
+
+.pane-empty {
+  padding: 16px 12px;
+  font-family: inherit;
+}
+
+.ln {
+  display: flex;
+  min-height: 19px;
+}
+
+.ln .no {
+  flex: none;
+  width: 42px;
+  padding-right: 8px;
+  text-align: right;
+  color: var(--text-3);
+  font-size: 11px;
+  user-select: none;
+}
+
+.ln .code {
+  flex: 1;
+  min-width: 0;
+  padding-right: 10px;
+  white-space: pre;
+}
+
+/* 侧栏块：只有真改动的那一侧上底色；冲突块两侧都用警示色 */
+.blk {
+  cursor: pointer;
+  border-left: 2px solid transparent;
+}
+
+.blk.active {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.blk.empty {
+  min-height: 14px;
+  background: var(--surface-sunken);
+}
+
+/* 未改动大段折叠条 */
+.blk.folded {
+  cursor: pointer;
+  min-height: 22px;
+}
+
+.fold-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  font-size: 11px;
+  color: var(--text-3);
+  user-select: none;
+}
+
+.fold-bar span {
+  padding: 0 10px;
+  line-height: 16px;
+  background: var(--surface-sunken);
+  border: 1px dashed var(--border);
+  border-radius: 9px;
+  white-space: nowrap;
+}
+
+.blk.folded:hover .fold-bar span {
+  color: var(--text-1);
+  border-color: var(--accent);
+}
+
+.ours-pane .blk.k-ours,
+.ours-pane .blk.k-both {
+  background: var(--surface-selected);
+}
+
+.theirs-pane .blk.k-theirs,
+.theirs-pane .blk.k-both {
+  background: var(--ok-bg);
+}
+
+.ours-pane .blk.k-conflict,
+.theirs-pane .blk.k-conflict {
+  background: var(--warn-bg);
+}
+
+/* 结果栏：每块自带操作条 */
+.rblk {
+  cursor: default;
+  border-bottom: 1px solid var(--border-soft);
+  border-left: none;
+}
+
+.rblk.k-conflict {
+  background: var(--warn-bg);
+}
+
+.rblk.k-conflict:not(.unresolved) {
+  background: var(--surface);
+}
+
+.rblk.k-ours,
+.rblk.k-theirs {
+  background: var(--surface);
+}
+
+.rblk.k-unchanged .ln .code {
+  color: var(--text-1);
+}
+
+.blk-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--surface-sunken);
+  font-family: inherit;
+}
+
+.blk-bar.subtle {
+  background: transparent;
+}
+
+.bar-label {
+  margin-right: 2px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.gbtn {
+  font: inherit;
+  font-size: 11px;
+  line-height: 18px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.gbtn:hover {
+  background: var(--surface-hover);
+  color: var(--text-1);
+}
+
+.gbtn.on {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--surface-selected);
+}
+
+.result-pane .ln .no {
+  display: none;
+}
+
+.marker {
+  padding: 0 8px;
+  font-size: 11px;
+  line-height: 1.7;
+  color: var(--warn-text);
+  user-select: none;
+}
+
+.rblk.unresolved .ln.side-ours {
+  background: var(--surface-selected);
+}
+
+.rblk.unresolved .ln.side-theirs {
+  background: var(--ok-bg);
+}
+
+.merge-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mf-left,
+.mf-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mf-keys {
+  margin-right: 4px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+@media (max-width: 1340px) {
+  .mf-keys {
+    display: none;
+  }
+}
+
+/* 语法高亮 token 颜色，与 DiffView 同一套 token */
+.tk-comment {
+  color: var(--code-comment);
+}
+
+.tk-string {
+  color: var(--code-string);
+}
+
+.tk-number {
+  color: var(--code-number);
+}
+
+.tk-keyword {
+  color: var(--code-keyword);
+}
+
+.tk-function {
+  color: var(--code-function);
+}
+
+.tk-type {
+  color: var(--code-type);
+}
+
+/* 词级差异：两侧对应位置里真正不同的词再叠一层底色（与 DiffView 的 .mark 同款） */
+.wd {
+  background: rgba(255, 180, 0, 0.42);
+  border-radius: 2px;
+}
+</style>

@@ -10,8 +10,13 @@ import {
   branchRename,
   branchSwitch,
   cherryPick,
+  conflictAcceptDeletion,
   conflictContinue,
   conflictList,
+  conflictMarkResolved,
+  conflictReset,
+  conflictResolve,
+  conflictSaveDraft,
   remoteDeleteBranch,
   remoteFetch,
   remotePull,
@@ -26,6 +31,8 @@ import {
   type Conflict,
   type Deletable,
   type Outcome,
+  type ResolutionChoice,
+  type ResolvedConflict,
   type SyncProgress,
 } from "@/api/write";
 import { useReposStore } from "@/stores/repos";
@@ -241,6 +248,66 @@ export const useWriteStore = defineStore("write", () => {
     return outcome;
   }
 
+  /**
+   * 解决类写操作的公共外壳：返回结果里已经带着最新冲突列表，直接覆盖本地，不必再拉一次。
+   * 仍要刷新仓库状态——文件被 `git add` 之后工作区列表就变了。
+   */
+  async function conflictRun(task: () => Promise<ResolvedConflict>): Promise<ResolvedConflict | null> {
+    busy.value = true;
+    error.value = null;
+    try {
+      const done = await task();
+      conflicts.value = done.conflicts;
+      remember(done);
+      await repos.refreshAll();
+      return done;
+    } catch (err) {
+      error.value = wrapError(err);
+      return null;
+    } finally {
+      busy.value = false;
+    }
+  }
+
+  async function resolveConflict(path: string, choice: ResolutionChoice) {
+    const id = requireId();
+    if (id === null) return null;
+    return conflictRun(() => conflictResolve(id, path, choice));
+  }
+
+  async function acceptConflictDeletion(path: string) {
+    const id = requireId();
+    if (id === null) return null;
+    return conflictRun(() => conflictAcceptDeletion(id, path));
+  }
+
+  async function resetConflict(path: string) {
+    const id = requireId();
+    if (id === null) return null;
+    return conflictRun(() => conflictReset(id, path));
+  }
+
+  /** 外部编辑器改完后只做 `git add -A -- path`，不改写正文 */
+  async function markResolvedConflict(path: string) {
+    const id = requireId();
+    if (id === null) return null;
+    return conflictRun(() => conflictMarkResolved(id, path));
+  }
+
+  /** 保存草稿不改冲突列表也不改 git 状态，只写工作区；成功返回 true */
+  async function saveConflictDraft(path: string, text: string): Promise<boolean> {
+    const id = requireId();
+    if (id === null) return false;
+    error.value = null;
+    try {
+      await conflictSaveDraft(id, path, text);
+      return true;
+    } catch (err) {
+      error.value = wrapError(err);
+      return false;
+    }
+  }
+
   // ---------------------------------------------------------------- 远程
 
   async function fetch(remote: string | null = null) {
@@ -402,6 +469,11 @@ export const useWriteStore = defineStore("write", () => {
     reset,
     abort,
     continueOperation,
+    resolveConflict,
+    acceptConflictDeletion,
+    resetConflict,
+    markResolvedConflict,
+    saveConflictDraft,
     fetch,
     pull,
     push,

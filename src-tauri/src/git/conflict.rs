@@ -70,6 +70,9 @@ pub struct Conflict {
     /// 双改名时对端的路径。同一个卡片里有两个文件名，界面要按对端路径配对展示
     #[serde(skip_serializing_if = "Option::is_none")]
     pub other_path: Option<String>,
+    /// 双改名时的原路径（stage 1 只挂在这个路径上）。用来在选中一边时把两侧的改名一起收尾
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rename_from: Option<String>,
     /// 工作区里那份带冲突标记的草稿。存疑时用户想看的就是它
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_text: Option<String>,
@@ -143,12 +146,221 @@ pub fn list(repo: &Path) -> Result<Vec<Conflict>, GitError> {
     }
 
     let mut cards: Vec<Conflict> = Vec::new();
+    let mut singles: Vec<StageEntry> = Vec::new();
     for (path, group) in group_by_path(entries) {
+        if group.len() == 1 {
+            // 双改名时 git 把三个 stage 拆挂到三个路径上：原路径只有 stage1，两个新名字
+            // 分别只有 stage2 / stage3。单条记录不能走 build（会嫌 stage 不足），先攒着配对
+            if let Some(entry) = group.into_iter().next() {
+                singles.push(entry);
+            }
+            continue;
+        }
         cards.push(build(repo, path, group)?);
+    }
+    if !singles.is_empty() {
+        cards.extend(build_singles(repo, singles)?);
     }
     // 界面按路径排序，"第一个没解决的"才稳定。git 自己的顺序是索引序，不保证可读
     cards.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(cards)
+}
+
+/// 把散落的单 stage 记录还原成卡片。
+///
+/// 双改名的典型形态：`DD a.txt`（只有 stage1）、`AU b.txt`（只有 stage2）、
+/// `UA c.txt`（只有 stage3）。三个一组配成一张 `RenameRename` 卡片；配不齐的
+/// （例如多组改名混在一起、配对失败）逐条给孤儿卡片，每条仍能用「选一边 / 接受删除」
+/// 单独解决，不会因为一条记录坏了整页读不出来。
+fn build_singles(repo: &Path, singles: Vec<StageEntry>) -> Result<Vec<Conflict>, GitError> {
+    let mut sources: Vec<StageEntry> = Vec::new();
+    let mut ours_list: Vec<StageEntry> = Vec::new();
+    let mut theirs_list: Vec<StageEntry> = Vec::new();
+    let mut unknown: Vec<StageEntry> = Vec::new();
+    for entry in singles {
+        match entry.stage {
+            1 => sources.push(entry),
+            2 => ours_list.push(entry),
+            3 => theirs_list.push(entry),
+            _ => unknown.push(entry),
+        }
+    }
+
+    if !sources.is_empty()
+        && sources.len() == ours_list.len()
+        && sources.len() == theirs_list.len()
+        && unknown.is_empty()
+    {
+        if let (Some(ours_match), Some(theirs_match)) = (
+            best_assignment(repo, &sources, &ours_list),
+            best_assignment(repo, &sources, &theirs_list),
+        ) {
+            let mut cards = Vec::with_capacity(sources.len());
+            for (i, source) in sources.iter().enumerate() {
+                let ours = &ours_list[ours_match[i]];
+                let theirs = &theirs_list[theirs_match[i]];
+                cards.push(build_rename(repo, source, ours, theirs)?);
+            }
+            return Ok(cards);
+        }
+    }
+
+    // 配对失败：全部退回孤儿卡片，至少在界面上看得见、能一条条处理
+    let mut all = sources;
+    all.extend(ours_list);
+    all.extend(theirs_list);
+    all.extend(unknown);
+    all.sort_by(|a, b| a.path.cmp(&b.path));
+    all.iter().map(|entry| build_orphan(repo, entry)).collect()
+}
+
+/// 按内容相似度把 sources 一一配给 targets。返回 `sources[i] -> targets[?]` 的下标。
+///
+/// 单组时不需要算；多组时同 oid 直接满分，否则比共有行占比。配对只影响"三路径算不算一组"，
+/// 名字不是靠猜路径前缀，而是靠 git 里同一份内容改名而来。
+fn best_assignment(
+    repo: &Path,
+    sources: &[StageEntry],
+    targets: &[StageEntry],
+) -> Option<Vec<usize>> {
+    let n = sources.len();
+    if n == 0 || n != targets.len() {
+        return None;
+    }
+    if n == 1 {
+        return Some(vec![0]);
+    }
+    let mut scored: Vec<(f64, usize, usize)> = Vec::with_capacity(n * n);
+    for (i, source) in sources.iter().enumerate() {
+        for (j, target) in targets.iter().enumerate() {
+            let score = similarity(repo, source, target);
+            scored.push((score, i, j));
+        }
+    }
+    // f64 没有 Ord：按分数降序手写比较；分数相同时按下标稳定排序
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+    });
+    let mut assigned: Vec<Option<usize>> = vec![None; n];
+    let mut used_target = vec![false; n];
+    for (_, i, j) in scored {
+        if assigned[i].is_some() || used_target[j] {
+            continue;
+        }
+        assigned[i] = Some(j);
+        used_target[j] = true;
+    }
+    assigned.into_iter().collect()
+}
+
+/// 两份 stage 内容的相似度：同 oid 是 2，否则取"共有非空行数 / 较多一侧的行数"。
+fn similarity(repo: &Path, a: &StageEntry, b: &StageEntry) -> f64 {
+    if a.oid == b.oid {
+        return 2.0;
+    }
+    let lines = |entry: &StageEntry| -> Vec<String> {
+        let Ok(out) = process::run_bytes(Some(repo), &["cat-file", "blob", &entry.oid], &[]) else {
+            return Vec::new();
+        };
+        let Ok(bytes) = out.expect_success() else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .map(|line| line.trim_end().to_string())
+            .filter(|line| !line.is_empty())
+            .collect()
+    };
+    let (la, lb) = (lines(a), lines(b));
+    if la.is_empty() && lb.is_empty() {
+        return 0.0;
+    }
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for line in &la {
+        *counts.entry(line.as_str()).or_insert(0) += 1;
+    }
+    let mut common = 0usize;
+    for line in &lb {
+        if let Some(left) = counts.get_mut(line.as_str()) {
+            if *left > 0 {
+                *left -= 1;
+                common += 1;
+            }
+        }
+    }
+    common as f64 / la.len().max(lb.len()).max(1) as f64
+}
+
+/// 一张双改名卡片：原路径（stage1）、我方新路径（stage2）、对方新路径（stage3）。
+fn build_rename(
+    repo: &Path,
+    source: &StageEntry,
+    ours: &StageEntry,
+    theirs: &StageEntry,
+) -> Result<Conflict, GitError> {
+    let base = content_of(repo, &source.oid, &source.mode)?;
+    let ours_content = content_of(repo, &ours.oid, &ours.mode)?;
+    let theirs_content = content_of(repo, &theirs.oid, &theirs.mode)?;
+    let binary = base.binary || ours_content.binary || theirs_content.binary;
+    Ok(Conflict {
+        worktree_text: worktree_text(repo, &ours.path)?,
+        sides: Sides {
+            base: Some(base),
+            ours: Some(ours_content),
+            theirs: Some(theirs_content),
+            binary,
+        },
+        path: ours.path.clone(),
+        label: ConflictKind::RenameRename.label(),
+        three_way: false,
+        pick_side_only: true,
+        // 两个改名目标都是"新增"，界面的状态列照 AA 显示
+        status: "AA".to_string(),
+        kind: ConflictKind::RenameRename,
+        other_path: Some(theirs.path.clone()),
+        rename_from: Some(source.path.clone()),
+    })
+}
+
+/// 配不上组的单 stage 记录：仍按双改名展示，但只有手里这一版可用。
+fn build_orphan(repo: &Path, entry: &StageEntry) -> Result<Conflict, GitError> {
+    let content = content_of(repo, &entry.oid, &entry.mode)?;
+    let (status, base, ours, theirs) = match entry.stage {
+        1 => ("DD", Some(content), None, None),
+        2 => ("AU", None, Some(content), None),
+        3 => ("UA", None, None, Some(content)),
+        _ => {
+            return Err(GitError::ParseFailure {
+                snippet: process::snippet(&entry.path),
+            })
+        }
+    };
+    let binary = base
+        .as_ref()
+        .into_iter()
+        .chain(ours.as_ref())
+        .chain(theirs.as_ref())
+        .any(|side| side.binary);
+    Ok(Conflict {
+        worktree_text: worktree_text(repo, &entry.path)?,
+        sides: Sides {
+            base,
+            ours,
+            theirs,
+            binary,
+        },
+        path: entry.path.clone(),
+        label: ConflictKind::RenameRename.label(),
+        three_way: false,
+        pick_side_only: true,
+        status: status.to_string(),
+        kind: ConflictKind::RenameRename,
+        other_path: None,
+        rename_from: None,
+    })
 }
 
 /// 还没解决完时返回 `NotClean`——界面据此禁用"提交/摘取"按钮，而不是让 git 报错。
@@ -181,6 +393,13 @@ pub fn resolve(repo: &Path, path: &str, how: Resolution) -> Result<(), GitError>
     // 路径先校验再碰 git。git 自己也会拒越界路径（报错难看且版本相关），
     // 但不能把防线交给对端：前端的路径原样传过来，校验必须在我们这边先做完。
     let target = absolute(repo, path)?;
+    // 双改名是"一张卡片对应三个路径"：选一边意味着留下一个名字、删掉另一个名字，
+    // 只按 `path` 写一份正文加 `git add -- path` 清不掉另外两条 unmerged 记录
+    if let Some(card) = list(repo)?.into_iter().find(|card| {
+        card.path == path && card.kind == ConflictKind::RenameRename && card.rename_from.is_some()
+    }) {
+        return resolve_rename_rename(repo, &card, how);
+    }
     // 子模块指针不能走"写文件 + add"：它在工作区里是个目录（或根本不存在），
     // `:3:sub` 这种取法对 gitlink 也不成立。只能直接改索引里的那一条。
     if let Some(resolved) = resolve_gitlink(repo, path, &how)? {
@@ -193,6 +412,47 @@ pub fn resolve(repo: &Path, path: &str, how: Resolution) -> Result<(), GitError>
     }
     // 空正文也要 add：解成"两边都删掉"是一个正当的答案
     process::run(Some(repo), &["add", "-A", "--", path])?.expect_success()?;
+    Ok(())
+}
+
+/// 双改名的收尾：留下选中一侧的新路径（写入那一版正文），删掉另一侧的新路径与
+/// 原来的老路径，最后对三个路径一起 `git add -A`，把三条 unmerged 记录一次清干净。
+fn resolve_rename_rename(repo: &Path, card: &Conflict, how: Resolution) -> Result<(), GitError> {
+    let other = card.other_path.as_deref().ok_or_else(|| GitError::NotClean {
+        detail: "这张双改名卡片缺少对端路径，无法自动收尾".into(),
+    })?;
+    let from = card.rename_from.as_deref().ok_or_else(|| GitError::NotClean {
+        detail: "这张双改名卡片缺少原路径，无法自动收尾".into(),
+    })?;
+    let (keep, keep_stage, drop) = match how {
+        Resolution::Ours => (card.path.as_str(), 2u8, other),
+        Resolution::Theirs => (other, 3u8, card.path.as_str()),
+        Resolution::Text(_) => {
+            return Err(GitError::NotClean {
+                detail: "双改名只能整份选一边，不能直接写正文".into(),
+            })
+        }
+    };
+    // 三个路径都先校验，避免改到一半才发现越界
+    let keep_path = absolute(repo, keep)?;
+    let drop_path = absolute(repo, drop)?;
+    let from_path = absolute(repo, from)?;
+    let bytes = stage_bytes(repo, keep, keep_stage)?;
+    write_worktree(&keep_path, &bytes)?;
+    remove_if_exists(&drop_path, drop)?;
+    if from != keep && from != drop {
+        remove_if_exists(&from_path, from)?;
+    }
+    process::run(Some(repo), &["add", "-A", "--", from, drop, keep])?.expect_success()?;
+    Ok(())
+}
+
+/// 删掉工作区里的一个路径（不存在就跳过）。Windows 上文件可能被占着，报错要说清楚。
+fn remove_if_exists(target: &Path, path: &str) -> Result<(), GitError> {
+    if target.exists() {
+        std::fs::remove_file(target)
+            .map_err(|err| GitError::Internal(format!("无法删除 {path}：{err}")))?;
+    }
     Ok(())
 }
 
@@ -358,6 +618,7 @@ fn build(repo: &Path, path: String, group: Vec<StageEntry>) -> Result<Conflict, 
         status,
         kind,
         other_path,
+        rename_from: None,
     })
 }
 
@@ -473,8 +734,12 @@ fn content_of(repo: &Path, oid: &str, mode: &str) -> Result<StageContent, GitErr
 
     let bytes =
         process::run_bytes(Some(repo), &["cat-file", "blob", oid], &[])?.expect_success()?;
-    // 文本判定只看前 8 KB：扫完几 MB 只为了找一个 NUL 不值当
-    let binary = bytes[..bytes.len().min(8192)].contains(&0);
+    // 文本判定：前 8 KB 找 NUL（二进制）；再校验整份是否合法 UTF-8。
+    // 非 UTF-8 文本（GBK、Latin-1 等）同样按"不能逐块合并"处理：合并工具会把正文
+    // 经 JS 字符串回传再按 UTF-8 写回，先做 lossy 解码等于把原字节替换成 U+FFFD，
+    // 写回去会毁文件。这类冲突只能整份选边（那条路按原始字节落盘）。
+    let binary =
+        bytes[..bytes.len().min(8192)].contains(&0) || std::str::from_utf8(&bytes).is_err();
     Ok(StageContent {
         text: (!binary).then(|| String::from_utf8_lossy(&bytes).into_owned()),
         size,
@@ -518,6 +783,43 @@ fn worktree_text(repo: &Path, path: &str) -> Result<Option<String>, GitError> {
 
 /// 工作区草稿最多读这么多字节。冲突文件基本都是文本，超过这个量级的多半是生成物。
 const MAX_WORKTREE_BYTES: usize = 1024 * 1024;
+
+/// FNV-1a 64 位内容哈希。只用来判断工作区文件在面板打开后有没有被外部改过，不用于安全场景。
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// 工作区里这个文件当前内容的哈希。文件不存在（被外部删了）返回 None，同样算「变过」。
+pub fn worktree_hash(repo: &Path, path: &str) -> Result<Option<String>, GitError> {
+    let target = absolute(repo, path)?;
+    match std::fs::read(&target) {
+        Ok(bytes) => Ok(Some(format!("{:016x}", fnv1a64(&bytes)))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(GitError::Internal(format!(
+            "无法读取 {}：{err}",
+            target.display()
+        ))),
+    }
+}
+
+/// 把工作区当前的草稿读给界面（「读取外部内容」时用）。非 UTF-8 / 二进制 / 过大返回 None。
+///
+/// 与 `worktree_text` 的区别是不做 lossy 解码：读进编辑器后还会写回去，替换字符会毁文件。
+pub fn worktree_content(repo: &Path, path: &str) -> Result<Option<String>, GitError> {
+    let target = absolute(repo, path)?;
+    let Ok(bytes) = std::fs::read(&target) else {
+        return Ok(None);
+    };
+    if bytes.len() > MAX_WORKTREE_BYTES || bytes[..bytes.len().min(8192)].contains(&0) {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(bytes).ok())
+}
 const SUBMODULE_MODE: &str = "160000";
 
 /// 仓库路径 → 绝对路径，并且**拒绝越出仓库根**的路径。
@@ -612,6 +914,392 @@ fn write_worktree(target: &Path, bytes: &[u8]) -> Result<(), GitError> {
             .map_err(|err| GitError::Internal(format!("无法创建 {}：{err}", parent.display())))?;
     }
     std::fs::write(target, bytes).map_err(|err| GitError::Internal(format!("无法写入文件：{err}")))
+}
+
+// ---------------------------------------------------------------- 三方合并块（合并工具）
+
+/// 一个合并块的类型。
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum BlockKind {
+    /// 三方一致
+    Unchanged,
+    /// 只有我方改了（对方与基准一致）
+    Ours,
+    /// 只有对方改了（我方与基准一致）
+    Theirs,
+    /// 两边改成了同样的内容
+    Both,
+    /// 两边改得不一样：必须由人选
+    Conflict,
+}
+
+/// 三方合并里的一个块。合并工具（Yours / Result / Theirs）靠它画高亮、逐块取舍。
+///
+/// 正文直接给在块里：界面拼「结果」就是按块选 ours / theirs 再接起来，
+/// 不必再回头去切全文。行号是 0 基半开区间，用来把各栏滚到同一块。
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeBlock {
+    pub id: usize,
+    pub kind: BlockKind,
+    /// 我方（stage 2）在这一块里的正文
+    pub ours: String,
+    /// 对方（stage 3）在这一块里的正文
+    pub theirs: String,
+    pub ours_start: usize,
+    pub ours_end: usize,
+    pub theirs_start: usize,
+    pub theirs_end: usize,
+    pub base_start: usize,
+    pub base_end: usize,
+}
+
+/// 一个文件的逐块合并数据。只对 `three_way` 的冲突有意义（三方都在且都是文本）。
+///
+/// 算法：`git diff --no-index -U0` 分别求 base→ours、base→theirs 的改动区间，
+/// 再按「基准坐标上的区间是否重叠」把两边的改动归簇；同簇两边都有改动就是冲突块。
+/// 自己手写 LCS 容易在空文件、末尾无换行这些边界上出错，交给 git 的 diff 更稳。
+/// `ignore_whitespace` 为真时，diff 会忽略空白差异（`git diff -w`）：
+/// 只改缩进 / 空格的改动不再单独成块，也不会被算成冲突。
+pub fn blocks(repo: &Path, path: &str, ignore_whitespace: bool) -> Result<Vec<MergeBlock>, GitError> {
+    let base = stage_text(repo, path, 1)?;
+    let ours = stage_text(repo, path, 2)?;
+    let theirs = stage_text(repo, path, 3)?;
+    merge_blocks_with(&base, &ours, &theirs, ignore_whitespace)
+}
+
+/// 只把合并结果写回工作区，不 `git add`。对应「保存草稿」：文件仍然算未解决。
+pub fn save_draft(repo: &Path, path: &str, text: &str) -> Result<(), GitError> {
+    let target = absolute(repo, path)?;
+    write_worktree(&target, text.as_bytes())
+}
+
+/// 只把文件标成已解决（`git add -A -- path`），不改正文。
+///
+/// 用户在外部编辑器里改完草稿回来走这条：正文已经在磁盘上，再经一次
+/// JS 字符串回传反而有换行符被规整掉的风险。
+pub fn mark_resolved(repo: &Path, path: &str) -> Result<(), GitError> {
+    absolute(repo, path)?;
+    process::run(Some(repo), &["add", "-A", "--", path])?.expect_success()?;
+    Ok(())
+}
+
+/// 还原冲突解决：按索引里的三个 stage 重写工作区草稿与冲突态（`git checkout -m -- path`）。
+pub fn reset_conflict(repo: &Path, path: &str) -> Result<(), GitError> {
+    absolute(repo, path)?;
+    process::run(Some(repo), &["checkout", "-m", "--", path])?.expect_success()?;
+    Ok(())
+}
+
+/// 读某一方的全文。缺 stage 或二进制都拒绝：只有 `three_way` 的文本冲突才谈得上逐块合并。
+fn stage_text(repo: &Path, path: &str, stage: u8) -> Result<String, GitError> {
+    let spec = format!(":{stage}:{path}");
+    let probe = process::run(Some(repo), &["cat-file", "-e", &spec])?;
+    if !probe.success {
+        return Err(GitError::NotClean {
+            detail: format!("{path} 缺少第 {stage} 版，不能逐块合并"),
+        });
+    }
+    let bytes = process::run_bytes(Some(repo), &["cat-file", "blob", &spec], &[])?.expect_success()?;
+    if bytes[..bytes.len().min(8192)].contains(&0) {
+        return Err(GitError::NotClean {
+            detail: format!("{path} 的某一方是二进制，只能整份选一边"),
+        });
+    }
+    // 不做 lossy 解码：拼好的结果会按 UTF-8 写回，替换字符会把原文件写坏
+    String::from_utf8(bytes).map_err(|_| GitError::NotClean {
+        detail: format!("{path} 的某一方不是 UTF-8 文本，只能整份选一边"),
+    })
+}
+
+/// 一侧相对基准的改动区间。`b_*` 是基准行号，`s_*` 是这一侧的行号，均为 0 基半开。
+#[derive(Clone, Copy, Debug)]
+struct Change {
+    b_start: usize,
+    b_end: usize,
+    s_start: usize,
+    s_end: usize,
+}
+
+/// 按行切并保留行尾换行，保证 `concat()` 能逐字拼回原文。
+fn split_lines(text: &str) -> Vec<&str> {
+    text.split_inclusive('\n').collect()
+}
+
+/// 不忽略空白的默认三分合并；单测与旧调用方用这个。
+fn merge_blocks(base: &str, ours: &str, theirs: &str) -> Result<Vec<MergeBlock>, GitError> {
+    merge_blocks_with(base, ours, theirs, false)
+}
+
+fn merge_blocks_with(
+    base: &str,
+    ours: &str,
+    theirs: &str,
+    ignore_whitespace: bool,
+) -> Result<Vec<MergeBlock>, GitError> {
+    let base_lines = split_lines(base);
+    let ours_lines = split_lines(ours);
+    let theirs_lines = split_lines(theirs);
+
+    let a = diff_changes(base, ours, ignore_whitespace)?;
+    let t = diff_changes(base, theirs, ignore_whitespace)?;
+
+    let mut out: Vec<MergeBlock> = Vec::new();
+    let (mut ia, mut it) = (0usize, 0usize);
+    let (mut b_pos, mut o_pos, mut t_pos) = (0usize, 0usize, 0usize);
+
+    while ia < a.len() || it < t.len() {
+        let next_a = a.get(ia).map(|change| change.b_start);
+        let next_t = t.get(it).map(|change| change.b_start);
+        let next = match (next_a, next_t) {
+            (Some(x), Some(y)) => x.min(y),
+            (Some(x), None) => x,
+            (None, Some(y)) => y,
+            (None, None) => break,
+        };
+
+        if b_pos < next {
+            let span = next - b_pos;
+            out.push(MergeBlock {
+                id: out.len(),
+                kind: BlockKind::Unchanged,
+                ours: ours_lines[o_pos..o_pos + span].concat(),
+                theirs: theirs_lines[t_pos..t_pos + span].concat(),
+                ours_start: o_pos,
+                ours_end: o_pos + span,
+                theirs_start: t_pos,
+                theirs_end: t_pos + span,
+                base_start: b_pos,
+                base_end: next,
+            });
+            o_pos += span;
+            t_pos += span;
+        }
+
+        // 归簇：先吃掉起点正好在 next 的改动（两边可能都有），再吸收落在簇内的改动
+        let start = next;
+        let mut end = next;
+        let mut a_cluster: Vec<Change> = Vec::new();
+        let mut t_cluster: Vec<Change> = Vec::new();
+        while ia < a.len() && a[ia].b_start == start {
+            let change = a[ia];
+            ia += 1;
+            end = end.max(change.b_end);
+            a_cluster.push(change);
+        }
+        while it < t.len() && t[it].b_start == start {
+            let change = t[it];
+            it += 1;
+            end = end.max(change.b_end);
+            t_cluster.push(change);
+        }
+        loop {
+            let mut grew = false;
+            while ia < a.len() && overlaps(&a[ia], start, end) {
+                let change = a[ia];
+                ia += 1;
+                end = end.max(change.b_end);
+                a_cluster.push(change);
+                grew = true;
+            }
+            while it < t.len() && overlaps(&t[it], start, end) {
+                let change = t[it];
+                it += 1;
+                end = end.max(change.b_end);
+                t_cluster.push(change);
+                grew = true;
+            }
+            if !grew {
+                break;
+            }
+        }
+
+        let (ours_text, ours_count) =
+            apply_changes(&base_lines, &ours_lines, start, end, &a_cluster);
+        let (theirs_text, theirs_count) =
+            apply_changes(&base_lines, &theirs_lines, start, end, &t_cluster);
+
+        let kind = if a_cluster.is_empty() && !t_cluster.is_empty() {
+            BlockKind::Theirs
+        } else if !a_cluster.is_empty() && t_cluster.is_empty() {
+            BlockKind::Ours
+        } else if ours_text == theirs_text {
+            BlockKind::Both
+        } else {
+            BlockKind::Conflict
+        };
+
+        out.push(MergeBlock {
+            id: out.len(),
+            kind,
+            ours: ours_text,
+            theirs: theirs_text,
+            ours_start: o_pos,
+            ours_end: o_pos + ours_count,
+            theirs_start: t_pos,
+            theirs_end: t_pos + theirs_count,
+            base_start: start,
+            base_end: end,
+        });
+        b_pos = end;
+        o_pos += ours_count;
+        t_pos += theirs_count;
+    }
+
+    // 尾巴：任何一侧还剩下没走完的行都归到最后一个块里
+    if b_pos < base_lines.len() || o_pos < ours_lines.len() || t_pos < theirs_lines.len() {
+        let ours_rest = ours_lines[o_pos..].concat();
+        let theirs_rest = theirs_lines[t_pos..].concat();
+        // 理论上一侧没改动时两边尾巴应当一样；不一样说明 diff 切得比预期碎，按冲突处理更安全
+        let kind = if ours_rest == theirs_rest {
+            BlockKind::Unchanged
+        } else {
+            BlockKind::Conflict
+        };
+        out.push(MergeBlock {
+            id: out.len(),
+            kind,
+            ours: ours_rest,
+            theirs: theirs_rest,
+            ours_start: o_pos,
+            ours_end: ours_lines.len(),
+            theirs_start: t_pos,
+            theirs_end: theirs_lines.len(),
+            base_start: b_pos,
+            base_end: base_lines.len(),
+        });
+    }
+
+    Ok(out)
+}
+
+/// 这个改动是否落在簇 `[start, end)` 里（重叠，或纯插入点落在簇内/簇本身也是插入）。
+fn overlaps(change: &Change, start: usize, end: usize) -> bool {
+    if change.b_start == change.b_end {
+        if start == end {
+            change.b_start == start
+        } else {
+            change.b_start > start && change.b_start < end
+        }
+    } else if start == end {
+        change.b_start <= start && start < change.b_end
+    } else {
+        change.b_start < end && change.b_end > start
+    }
+}
+
+/// 把这一侧的改动套到基准的 `[start, end)` 上，返回拼出的正文与它占这一侧多少行。
+fn apply_changes(
+    base_lines: &[&str],
+    side_lines: &[&str],
+    start: usize,
+    end: usize,
+    changes: &[Change],
+) -> (String, usize) {
+    let mut text = String::new();
+    let mut cursor = start;
+    for change in changes {
+        if change.b_start > cursor {
+            text.push_str(&base_lines[cursor..change.b_start].concat());
+        }
+        text.push_str(&side_lines[change.s_start..change.s_end].concat());
+        cursor = change.b_end;
+    }
+    if cursor < end {
+        text.push_str(&base_lines[cursor..end].concat());
+    }
+    let removed: usize = changes.iter().map(|c| c.b_end - c.b_start).sum();
+    let added: usize = changes.iter().map(|c| c.s_end - c.s_start).sum();
+    (text, (end - start - removed) + added)
+}
+
+/// 跑一次 `git diff --no-index -U0` 求基准到这一侧的改动区间。
+fn diff_changes(base: &str, side: &str, ignore_whitespace: bool) -> Result<Vec<Change>, GitError> {
+    if base == side {
+        return Ok(Vec::new());
+    }
+    let dir = tempfile::tempdir()
+        .map_err(|err| GitError::Internal(format!("无法创建临时目录：{err}")))?;
+    let base_file = dir.path().join("base");
+    let side_file = dir.path().join("side");
+    std::fs::write(&base_file, base)
+        .map_err(|err| GitError::Internal(format!("无法写临时文件：{err}")))?;
+    std::fs::write(&side_file, side)
+        .map_err(|err| GitError::Internal(format!("无法写临时文件：{err}")))?;
+    let base_arg = base_file.to_string_lossy().into_owned();
+    let side_arg = side_file.to_string_lossy().into_owned();
+    let mut args: Vec<&str> = vec![
+        "diff",
+        "--no-index",
+        "--unified=0",
+        "--no-color",
+        "--no-ext-diff",
+        "--text",
+    ];
+    if ignore_whitespace {
+        // -w：忽略行内全部空白差异，只改缩进/空格时不再产生 hunk
+        args.push("--ignore-all-space");
+    }
+    args.push("--");
+    args.push(&base_arg);
+    args.push(&side_arg);
+    let out = process::run(Some(dir.path()), &args)?;
+    // 有差异时退出码是 1 且 stdout 有内容；只有 stdout 也为空才是真的失败
+    if !out.success && out.stdout.is_empty() {
+        return Err(GitError::GitFailed { stderr: out.stderr });
+    }
+    Ok(parse_hunks(&out.stdout))
+}
+
+/// 只取 `@@ -a,b +c,d @@` 头，正文行一概不看（中文路径 / 非 UTF-8 内容都不影响）。
+fn parse_hunks(raw: &str) -> Vec<Change> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let Some(rest) = line.strip_prefix("@@ ") else {
+            continue;
+        };
+        let Some(end) = rest.find(" @@") else {
+            continue;
+        };
+        let mut fields = rest[..end].split_whitespace();
+        let (Some(old), Some(new)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let Some((old_start, old_count)) = parse_range(old.strip_prefix('-')) else {
+            continue;
+        };
+        let Some((new_start, new_count)) = parse_range(new.strip_prefix('+')) else {
+            continue;
+        };
+        let (b_start, b_end) = hunk_range(old_start, old_count);
+        let (s_start, s_end) = hunk_range(new_start, new_count);
+        out.push(Change {
+            b_start,
+            b_end,
+            s_start,
+            s_end,
+        });
+    }
+    out
+}
+
+/// `a,b` / `a`（省略计数时是 1）
+fn parse_range(field: Option<&str>) -> Option<(usize, usize)> {
+    let field = field?;
+    match field.split_once(',') {
+        Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+        None => Some((field.parse().ok()?, 1)),
+    }
+}
+
+/// unified diff 头里 count 为 0 时 start 是"前一行"（从 1 数，可为 0），不是行号本身
+fn hunk_range(start: usize, count: usize) -> (usize, usize) {
+    if count == 0 {
+        (start, start)
+    } else {
+        (start - 1, start - 1 + count)
+    }
 }
 
 // ---------------------------------------------------------------- 解析
@@ -1190,5 +1878,235 @@ mod tests {
         );
         resolve(&path, "有 空格.txt", Resolution::Theirs).expect("解决");
         assert!(list(&path).expect("列表").is_empty());
+    }
+
+    #[test]
+    fn a_content_conflict_becomes_one_conflict_block() {
+        let (_dir, path) = content_conflict();
+        let blocks = blocks(&path, "a.txt", false).expect("合并块");
+        let kinds: Vec<BlockKind> = blocks.iter().map(|b| b.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                BlockKind::Unchanged,
+                BlockKind::Conflict,
+                BlockKind::Unchanged
+            ]
+        );
+        let conflict = &blocks[1];
+        assert_eq!(conflict.ours, "主线\n");
+        assert_eq!(conflict.theirs, "并入\n");
+        assert_eq!((conflict.ours_start, conflict.ours_end), (1, 2));
+        assert_eq!((conflict.theirs_start, conflict.theirs_end), (1, 2));
+        assert_eq!((conflict.base_start, conflict.base_end), (1, 2));
+        // 每份块拼回去要逐字等于对应侧的原文
+        assert_eq!(
+            blocks.iter().map(|b| b.ours.as_str()).collect::<String>(),
+            "第一行\n主线\n第三行\n"
+        );
+        assert_eq!(
+            blocks.iter().map(|b| b.theirs.as_str()).collect::<String>(),
+            "第一行\n并入\n第三行\n"
+        );
+    }
+
+    #[test]
+    fn non_overlapping_changes_from_both_sides_stay_separate() {
+        let blocks =
+            merge_blocks("a\nb\nc\nd\n", "a\nB\nc\nd\n", "a\nb\nc\nD\n").expect("合并块");
+        let kinds: Vec<BlockKind> = blocks.iter().map(|b| b.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                BlockKind::Unchanged,
+                BlockKind::Ours,
+                BlockKind::Unchanged,
+                BlockKind::Theirs
+            ]
+        );
+        assert_eq!(blocks[1].ours, "B\n");
+        assert_eq!(blocks[1].theirs, "b\n");
+        assert_eq!(blocks[3].theirs, "D\n");
+    }
+
+    #[test]
+    fn the_same_edit_on_both_sides_is_both_not_conflict() {
+        let blocks = merge_blocks("a\nb\n", "a\nB\n", "a\nB\n").expect("合并块");
+        assert!(blocks.iter().any(|b| b.kind == BlockKind::Both));
+        assert!(blocks.iter().all(|b| b.kind != BlockKind::Conflict));
+    }
+
+    #[test]
+    fn inserting_at_the_same_point_conflicts() {
+        let blocks = merge_blocks("a\nb\n", "a\nX\nb\n", "a\nY\nb\n").expect("合并块");
+        let conflict = blocks
+            .iter()
+            .find(|b| b.kind == BlockKind::Conflict)
+            .expect("同点插入要算冲突");
+        assert_eq!(conflict.ours, "X\n");
+        assert_eq!(conflict.theirs, "Y\n");
+    }
+
+    #[test]
+    fn a_side_that_did_not_touch_the_block_keeps_base_lines() {
+        let blocks = merge_blocks("a\nb\nc\n", "a\nb\nc\n", "a\nX\nc\n").expect("合并块");
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[1].kind, BlockKind::Theirs);
+        assert_eq!(blocks[1].ours, "b\n", "这侧没改，块里仍是基准那一行");
+        assert_eq!(blocks[1].theirs, "X\n");
+        assert_eq!((blocks[1].ours_start, blocks[1].ours_end), (1, 2));
+    }
+
+    #[test]
+    fn whitespace_only_edits_can_be_ignored() {
+        // 我方只改了空格，对方改了同一行的文字：不开忽略空白时是冲突，
+        // 开了之后我方的空白改动不算改动，只剩下对方一侧的 Theirs 块
+        let strict = merge_blocks("one two\n", "one  two\n", "one three\n").expect("合并块");
+        assert!(
+            strict.iter().any(|b| b.kind == BlockKind::Conflict),
+            "不开忽略空白时应当是冲突：{strict:?}"
+        );
+
+        let loose = merge_blocks_with("one two\n", "one  two\n", "one three\n", true)
+            .expect("合并块");
+        let changed: Vec<&MergeBlock> = loose
+            .iter()
+            .filter(|b| b.kind != BlockKind::Unchanged)
+            .collect();
+        assert_eq!(changed.len(), 1, "空白改动被忽略后只剩一个块：{loose:?}");
+        assert_eq!(changed[0].kind, BlockKind::Theirs);
+        assert_eq!(changed[0].theirs, "one three\n");
+        assert_eq!(
+            changed[0].ours, "one two\n",
+            "被忽略的空白差异保留基准文本"
+        );
+    }
+
+    #[test]
+    fn draft_mark_resolved_and_reset() {
+        let (_dir, path) = content_conflict();
+
+        save_draft(&path, "a.txt", "第一行\n拼好的\n第三行\n").expect("保存草稿");
+        assert_eq!(
+            std::fs::read_to_string(path.join("a.txt")).expect("读回"),
+            "第一行\n拼好的\n第三行\n"
+        );
+        assert_eq!(
+            list(&path).expect("列表").len(),
+            1,
+            "存草稿不标已解决，文件仍在冲突列表里"
+        );
+
+        reset_conflict(&path, "a.txt").expect("还原冲突");
+        let draft = std::fs::read_to_string(path.join("a.txt")).expect("读回");
+        assert!(draft.contains("<<<<<<<"), "还原后工作区应重新有冲突标记");
+        assert_eq!(list(&path).expect("列表").len(), 1);
+
+        save_draft(&path, "a.txt", "第一行\n收尾\n第三行\n").expect("写草稿");
+        mark_resolved(&path, "a.txt").expect("标记已解决");
+        assert!(list(&path).expect("列表").is_empty());
+        assert_eq!(
+            std::fs::read_to_string(path.join("a.txt")).expect("读回"),
+            "第一行\n收尾\n第三行\n",
+            "标记已解决不改写正文"
+        );
+    }
+
+    fn rename_rename_conflict() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = repo();
+        let path = dir.path().to_path_buf();
+        write(&path, "a.txt", "one\ntwo\nthree\n");
+        commit(&path, "feat: 基线");
+
+        git_in(&path, &["checkout", "-q", "-b", "side"]);
+        git_in(&path, &["mv", "a.txt", "c.txt"]);
+        commit(&path, "feat: 并入方改名");
+
+        git_in(&path, &["checkout", "-q", "main"]);
+        git_in(&path, &["mv", "a.txt", "b.txt"]);
+        commit(&path, "feat: 主线改名");
+
+        git_conflicting(&path, &["merge", "side"]);
+        (dir, path)
+    }
+
+    #[test]
+    fn rename_rename_is_one_card_with_three_paths() {
+        let (_dir, path) = rename_rename_conflict();
+
+        let cards = list(&path).expect("双改名不应让列表整体失败");
+        assert_eq!(cards.len(), 1, "三个散落的 stage 应合成一张卡片：{cards:?}");
+        let card = &cards[0];
+        assert_eq!(card.kind, ConflictKind::RenameRename);
+        assert_eq!(card.path, "b.txt");
+        assert_eq!(card.other_path.as_deref(), Some("c.txt"));
+        assert_eq!(card.rename_from.as_deref(), Some("a.txt"));
+        assert_eq!(card.status, "AA");
+        assert!(card.sides.base.is_some());
+        assert!(card.sides.ours.is_some());
+        assert!(card.sides.theirs.is_some());
+        assert!(card.pick_side_only);
+        assert!(!card.three_way);
+    }
+
+    #[test]
+    fn rename_rename_keeps_the_chosen_name_and_clears_the_others() {
+        for keep_ours in [true, false] {
+            let (_dir, path) = rename_rename_conflict();
+            let cards = list(&path).expect("列表");
+            assert_eq!(cards.len(), 1);
+            resolve(
+                &path,
+                &cards[0].path,
+                if keep_ours {
+                    Resolution::Ours
+                } else {
+                    Resolution::Theirs
+                },
+            )
+            .expect("选一边");
+
+            assert!(
+                list(&path).expect("列表").is_empty(),
+                "三条 unmerged 记录都要一次清掉"
+            );
+            assert_eq!(
+                (path.join("b.txt").exists(), path.join("c.txt").exists(), path.join("a.txt").exists()),
+                if keep_ours {
+                    (true, false, false)
+                } else {
+                    (false, true, false)
+                }
+            );
+            let kept = if keep_ours { "b.txt" } else { "c.txt" };
+            assert_eq!(
+                std::fs::read_to_string(path.join(kept)).expect("读回"),
+                "one\ntwo\nthree\n",
+                "留下的那个名字应当是选中一侧的原文"
+            );
+        }
+    }
+
+    #[test]
+    fn worktree_snapshot_tracks_external_edits() {
+        let (_dir, path) = content_conflict();
+        let before = worktree_hash(&path, "a.txt").expect("哈希").expect("文件在");
+        assert_eq!(
+            worktree_content(&path, "a.txt").expect("读内容").as_deref(),
+            Some("第一行\n<<<<<<< HEAD\n主线\n=======\n并入\n>>>>>>> side\n第三行\n"),
+            "草稿内容应当能原样读回来"
+        );
+
+        // 同内容再算一次：哈希稳定
+        assert_eq!(worktree_hash(&path, "a.txt").expect("哈希"), Some(before.clone()));
+
+        // 外部改了文件：哈希变了
+        write(&path, "a.txt", "外部改过\n");
+        let after = worktree_hash(&path, "a.txt").expect("哈希");
+        assert!(after.is_some() && after != Some(before.clone()), "外部修改要能被发现");
+
+        // 外部把文件删了：None，同样算变化
+        std::fs::remove_file(path.join("a.txt")).expect("删掉");
+        assert_eq!(worktree_hash(&path, "a.txt").expect("哈希"), None);
     }
 }
