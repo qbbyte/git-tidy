@@ -42,6 +42,7 @@ import {
   type ShortcutContext,
 } from "@/shortcuts";
 import { runShell } from "@/shell";
+import { GitTidyError } from "@/api/client";
 import { checkForUpdate, updateCheckOnStartup, type CheckResult } from "@/api/update";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -363,8 +364,25 @@ function dismissUpdate() { updateNotice.value = null; }
 
 async function openUpdatePage() {
   const url = updateNotice.value?.latest?.url;
-  if (url) await openUrl(url);
+  if (!url) return;
+  try {
+    await openUrl(url);
+    dismissUpdate();
+  } catch (err) {
+    // openUrl 被权限或系统拒绝时 Promise 会 reject；不接住的话按钮看着就是"点了没反应"
+    repos.error = new GitTidyError(
+      "open_url_failed",
+      `打不开更新页面：${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+/** 忽略这个版本：记下版本号并收起横幅。命中判定在 Rust 侧，只吞这一个版本号 */
+async function ignoreUpdate() {
+  const version = updateNotice.value?.latest?.version;
+  if (!version) return;
   dismissUpdate();
+  await usePrefs().patch(() => ({ ignoredUpdateVersion: version }));
 }
 
 function closeError() { repos.error = null; }
@@ -617,6 +635,7 @@ onErrorCaptured((err: unknown, _instance: ComponentPublicInstance | null, info: 
                   <n-space size="small">
                     <span class="muted">{{ updateNotice.latest?.name }}</span>
                     <n-button size="small" type="primary" @click="openUpdatePage">去看看</n-button>
+                    <n-button size="small" quaternary @click="ignoreUpdate">忽略此版本</n-button>
                   </n-space>
                 </n-alert>
               </div>

@@ -24,6 +24,9 @@ pub struct Preferences {
     pub flow_prefixes: FlowPrefixes,
     /// 启动时检查一次更新（需求 7.24）。关掉就完全不联网问版本
     pub auto_update: bool,
+    /// 已忽略的新版本号（不带 `v` 前缀）。启动检查命中同一个版本就不再提示；
+    /// 换了新版本号时旧值自然失效，设置页「恢复提示」清成 None 即可恢复
+    pub ignored_update_version: Option<String>,
     /// 后台自动抓取：打开仓库、窗口回到前台、定时静默执行 git fetch。
     /// 只更新远程跟踪引用（refs/remotes/*），不碰本地分支与工作区；
     /// 历史页靠它看到远程新提交（与 IDEA 的后台 fetch 同思路）
@@ -240,6 +243,7 @@ impl Default for Preferences {
             theme: ThemeMode::default(),
             flow_prefixes: FlowPrefixes::default(),
             auto_update: true,
+            ignored_update_version: None,
             auto_fetch: true,
             fetch_interval_min: DEFAULT_FETCH_INTERVAL_MIN,
             columns: Columns::default(),
@@ -269,6 +273,13 @@ impl Preferences {
         fixed.ssh.host = fixed.ssh.host.trim().to_string();
         fixed.tools.editor = fixed.tools.editor.trim().to_string();
         fixed.tools.merge_tool = fixed.tools.merge_tool.trim().to_string();
+        // 忽略的版本号归一成不带 `v` 前缀：判定侧按同一规则比较，
+        // 不归一的话带前缀写进来的值永远匹配不上 Release 的版本号
+        fixed.ignored_update_version = fixed
+            .ignored_update_version
+            .as_deref()
+            .map(crate::update::normalize_version)
+            .filter(|version| !version.is_empty());
         fixed
     }
 }
@@ -485,6 +496,10 @@ mod tests {
             got.ai.diff_budget, DEFAULT_DIFF_BUDGET,
             "老文件没有 diffBudget，按默认预算补"
         );
+        assert_eq!(
+            got.ignored_update_version, None,
+            "老文件没忽略过版本，按没忽略补"
+        );
     }
 
     #[test]
@@ -606,5 +621,39 @@ mod tests {
         next.fetch_interval_min = u32::MAX;
         first.replace(next).expect("write");
         assert_eq!(first.get().fetch_interval_min, MAX_FETCH_INTERVAL_MIN);
+    }
+
+    /// 忽略的版本号：去掉空白与 `v` 前缀后落盘，过重启还在；空串等于没忽略
+    #[test]
+    fn the_ignored_update_version_survives_a_restart_and_is_normalized() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = Prefs::load(dir.path());
+        assert_eq!(
+            first.get().ignored_update_version,
+            None,
+            "默认没忽略任何版本"
+        );
+
+        let mut next = first.get();
+        next.ignored_update_version = Some(" v0.3.0 ".into());
+        let saved = first.replace(next).expect("write");
+        assert_eq!(saved.ignored_update_version.as_deref(), Some("0.3.0"));
+
+        let second = Prefs::load(dir.path());
+        assert_eq!(
+            second.get().ignored_update_version.as_deref(),
+            Some("0.3.0")
+        );
+
+        let mut cleared = second.get();
+        cleared.ignored_update_version = Some("  ".into());
+        assert_eq!(
+            second
+                .replace(cleared)
+                .expect("write")
+                .ignored_update_version,
+            None,
+            "空串等同于没忽略"
+        );
     }
 }

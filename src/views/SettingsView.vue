@@ -452,6 +452,12 @@ async function openReleases(url?: string) {
   await openUrl(url && url !== "" ? url : releasesPage.value);
 }
 
+/** 恢复被忽略版本在启动时的提示。当前检查结果正被忽略时重查一次，让「去看看」回来 */
+async function restoreIgnoredUpdate() {
+  await prefsStore.patch(() => ({ ignoredUpdateVersion: null }));
+  if (updateResult.value?.ignored) await runUpdateCheck();
+}
+
 async function ensureReleasesPage() {
   if (releasesPage.value !== "") return;
   const endpoint = await updateEndpoint();
@@ -1690,6 +1696,17 @@ onBeforeUnmount(() => {
                   />
                 </div>
               </div>
+              <div v-if="prefs?.ignoredUpdateVersion" class="row">
+                <div class="row-text">
+                  <div class="row-label">已忽略的版本</div>
+                  <div class="row-desc">
+                    v{{ prefs.ignoredUpdateVersion }} 不再在启动时提示；发布更新的版本时照常提示。手动检查不受影响。
+                  </div>
+                </div>
+                <div class="row-control">
+                  <n-button size="small" quaternary @click="restoreIgnoredUpdate">恢复提示</n-button>
+                </div>
+              </div>
               <div class="row">
                 <div class="row-text">
                   <div class="row-label">手动检查</div>
@@ -1710,20 +1727,29 @@ onBeforeUnmount(() => {
               <div v-if="updateError || updateResult" class="result">
                 <n-alert v-if="updateError" type="warning" :bordered="false">{{ updateError }}</n-alert>
                 <n-alert
-                  v-else-if="updateResult?.available"
+                  v-else-if="updateResult && (updateResult.available || updateResult.ignored)"
                   type="info"
                   :bordered="false"
-                  :title="`发现新版本 v${updateResult.latest?.version}（当前 v${updateResult.current}）`"
+                  :title="`发现新版本 v${updateResult.latest?.version}（当前 v${updateResult.current}${updateResult.ignored ? '，已忽略启动提示' : ''}）`"
                 >
                   <div>{{ updateResult.latest?.name }}</div>
-                  <n-button
-                    size="small"
-                    type="primary"
-                    style="margin-top: 8px"
-                    @click="openReleases(updateResult.latest?.url)"
-                  >
-                    去看看
-                  </n-button>
+                  <div style="margin-top: 8px; display: flex; gap: 8px">
+                    <n-button
+                      size="small"
+                      type="primary"
+                      @click="openReleases(updateResult.latest?.url)"
+                    >
+                      去看看
+                    </n-button>
+                    <n-button
+                      v-if="updateResult.ignored"
+                      size="small"
+                      quaternary
+                      @click="restoreIgnoredUpdate"
+                    >
+                      恢复提示
+                    </n-button>
+                  </div>
                 </n-alert>
                 <div v-else-if="updateResult" class="muted">
                   已是最新（v{{ updateResult.current }}）。

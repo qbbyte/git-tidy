@@ -49,8 +49,17 @@ pub struct CheckResult {
     pub current: String,
     pub repo: String,
     pub latest: Option<ReleaseInfo>,
-    /// true 表示有更新，且 `latest` 一定不是 None
+    /// true 表示有更新，且 `latest` 一定不是 None；被忽略的版本这里是 false
     pub available: bool,
+    /// true 表示这个版本正是用户点过「忽略此版本」的那个：`available` 被压成 false，
+    /// 但 `latest` 仍带着——设置页手动检查要能把它显示出来并提供「恢复提示」
+    pub ignored: bool,
+}
+
+/// 版本号归一的唯一入口：去掉空白与 `v`/`V` 前缀。
+/// 解析 Release、比较版本、存「已忽略的版本」都用它，保证三处写法一致
+pub fn normalize_version(raw: &str) -> String {
+    raw.trim().trim_start_matches(['v', 'V']).to_string()
 }
 
 /// 拿 GitHub Releases 的最新一条原始 JSON 来判定。
@@ -64,7 +73,24 @@ pub fn compare(payload: &str) -> Result<CheckResult, GitError> {
         repo: repo_slug().to_string(),
         available: is_newer(&release.version, current_version()),
         latest: Some(release),
+        ignored: false,
     })
+}
+
+/// 把「已忽略的版本」套到判定结果上：版本号精确相等就不再提示更新。
+///
+/// 只认相等而不是「<=」：新版本号一出现旧的忽略值自动失效，不需要清理逻辑，
+/// 也不需要谁在发版时记着去清。空串等同于没忽略（防手改配置文件写入 `""`）。
+pub fn apply_ignored(mut result: CheckResult, ignored: Option<&str>) -> CheckResult {
+    let hit = match (ignored.map(normalize_version), result.latest.as_ref()) {
+        (Some(version), Some(latest)) => !version.is_empty() && version == latest.version,
+        _ => false,
+    };
+    result.ignored = hit;
+    if hit {
+        result.available = false;
+    }
+    result
 }
 
 /// 只取三个字段，别的（正文、附件列表）一律不看：
@@ -77,7 +103,7 @@ fn parse_release(body: &str) -> Result<ReleaseInfo, GitError> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| GitError::Internal("版本信息里没有 tag_name".into()))?;
     Ok(ReleaseInfo {
-        version: tag.trim().trim_start_matches(['v', 'V']).to_string(),
+        version: normalize_version(tag),
         url: value
             .get("html_url")
             .and_then(|v| v.as_str())
@@ -214,5 +240,57 @@ mod tests {
         );
         let result = compare(&payload).expect("compare");
         assert!(!result.available, "tag 与当前版本相同时不该提示更新");
+    }
+
+    fn payload_for(tag: &str) -> String {
+        format!(r#"{{"tag_name":"{tag}","html_url":"https://example.invalid","name":"新版"}}"#)
+    }
+
+    /// 忽略过的版本：启动提示不再报更新，但 latest 仍要带着、并标出 ignored，
+    /// 设置页手动检查才能把它展示出来并给「恢复提示」
+    #[test]
+    fn an_ignored_version_stops_prompting_but_stays_visible() {
+        let result = apply_ignored(
+            compare(&payload_for("v99.0.0")).expect("compare"),
+            Some("99.0.0"),
+        );
+        assert!(!result.available, "忽略过的版本不再提示更新");
+        assert!(result.ignored);
+        assert_eq!(
+            result.latest.expect("latest 不能丢").version,
+            "99.0.0",
+            "设置页手动检查还要看得到这个版本"
+        );
+    }
+
+    /// 忽略值带不带 `v` 前缀是同一回事（手改配置文件也可能带）
+    #[test]
+    fn an_ignored_version_is_compared_without_the_v_prefix() {
+        let result = apply_ignored(
+            compare(&payload_for("v99.0.0")).expect("compare"),
+            Some("  V99.0.0 "),
+        );
+        assert!(result.ignored && !result.available);
+    }
+
+    /// 忽略的只是那一个版本号：出现更新的版本照常提示
+    #[test]
+    fn ignoring_one_version_does_not_hide_a_newer_one() {
+        let result = apply_ignored(
+            compare(&payload_for("v99.0.1")).expect("compare"),
+            Some("99.0.0"),
+        );
+        assert!(!result.ignored);
+        assert!(result.available, "下一个版本号要照常提示");
+    }
+
+    /// 空串等同于没忽略（手改配置文件写入 `""` 不该把任何版本都吞掉）
+    #[test]
+    fn an_empty_ignored_value_hides_nothing() {
+        let result = apply_ignored(
+            compare(&payload_for("v99.0.0")).expect("compare"),
+            Some("   "),
+        );
+        assert!(!result.ignored && result.available);
     }
 }

@@ -13,8 +13,7 @@
     "core:window:allow-close",
     "core:window:allow-start-dragging",
     "core:window:allow-is-maximized",
-    "opener:allow-open-url",
-    "opener:allow-reveal-item-in-dir",
+    "opener:default",
     "dialog:allow-open"
   ]
 }

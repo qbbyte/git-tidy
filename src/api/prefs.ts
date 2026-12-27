@@ -60,6 +60,8 @@ export interface Preferences {
   theme: ThemeMode;
   flowPrefixes: FlowPrefixes;
   autoUpdate: boolean;
+  /** 已忽略的新版本号（不带 v）。启动提示命中同一版本就不再弹；null = 没忽略 */
+  ignoredUpdateVersion: string | null;
   /** 后台自动抓取：打开仓库 / 窗口回到前台 / 定时静默 fetch，只更新远程跟踪引用 */
   autoFetch: boolean;
   /** 后台抓取间隔（分钟），Rust 侧夹在 1..=120 */

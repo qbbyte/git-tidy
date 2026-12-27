@@ -28,6 +28,8 @@ export interface CheckResult {
   repo: string;
   latest: ReleaseInfo | null;
   available: boolean;
+  /** true = 这个版本被用户点过「忽略此版本」：available 为 false，但 latest 仍带着供设置页展示 */
+  ignored: boolean;
 }
 
 export function updateEndpoint() {

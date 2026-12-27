@@ -12,8 +12,17 @@ use crate::update::{self, CheckResult};
 /// 这样版本号比较（最容易写错又最难看出错的地方）能被单元测试守住，
 /// 而 Rust 侧不必为一次 GET 引入 HTTP 依赖。
 #[tauri::command]
-pub async fn update_compare(payload: String) -> Result<CheckResult, GitError> {
-    update::compare(&payload)
+pub async fn update_compare(
+    payload: String,
+    state: State<'_, Arc<Prefs>>,
+) -> Result<CheckResult, GitError> {
+    let result = update::compare(&payload)?;
+    // 是否被忽略由偏好决定：启动检查据此不弹横幅，
+    // 设置页手动检查拿到 available=false + ignored=true，仍能把该版本显示出来
+    Ok(update::apply_ignored(
+        result,
+        state.inner().get().ignored_update_version.as_deref(),
+    ))
 }
 
 /// 启动时那次检查该不该做：偏好里关掉了就不发这个请求。
