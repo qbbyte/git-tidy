@@ -44,6 +44,26 @@ impl Range {
     }
 }
 
+/// 输出格式选项。默认与既有快照一致（带短 sha、标题不带日期），
+/// 想要别的样式由用户在界面上勾。
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Options {
+    /// 条目后是否附 7 位短 sha
+    pub include_sha: bool,
+    /// 区间标题后是否附区间终点那条提交的日期（`YYYY-MM-DD`）
+    pub include_date: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            include_sha: true,
+            include_date: false,
+        }
+    }
+}
+
 /// 一条会进日志的提交。
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -101,6 +121,8 @@ pub struct SkippedSample {
 pub struct Changelog {
     pub from: Option<String>,
     pub to: String,
+    /// 区间终点那条提交的提交日期（`YYYY-MM-DD`）；取不到为 None
+    pub date: Option<String>,
     /// 区间里一共扫了多少条
     pub scanned: usize,
     /// 实际进日志的条数
@@ -125,7 +147,12 @@ pub fn previous_tag(repo: &std::path::Path, to: &str) -> Option<String> {
         .filter(|tag| !tag.is_empty())
 }
 
-pub fn build(repo: &std::path::Path, spec: &Spec, range: &Range) -> Result<Changelog, GitError> {
+pub fn build(
+    repo: &std::path::Path,
+    spec: &Spec,
+    range: &Range,
+    options: &Options,
+) -> Result<Changelog, GitError> {
     let filter = Filter {
         rev: Some(range.rev()),
         ..Filter::default()
@@ -239,6 +266,7 @@ pub fn build(repo: &std::path::Path, spec: &Spec, range: &Range) -> Result<Chang
     let changelog = Changelog {
         from: range.from.clone(),
         to: range.to().to_string(),
+        date: commit_date(repo, range.to()),
         scanned: commits.len(),
         included,
         breaking,
@@ -253,9 +281,36 @@ pub fn build(repo: &std::path::Path, spec: &Spec, range: &Range) -> Result<Chang
         target_digest: String::new(),
     };
     let mut changelog = changelog;
-    changelog.markdown = render(&changelog);
+    changelog.markdown = render(&changelog, options);
     changelog.target_digest = target_digest(repo);
     Ok(changelog)
+}
+
+/// 区间终点那条提交的提交日期（`YYYY-MM-DD`）。取不到就不写日期，不让整次生成失败。
+fn commit_date(repo: &std::path::Path, to: &str) -> Option<String> {
+    let out = process::run(Some(repo), &["show", "-s", "--format=%cs", to]).ok()?;
+    let date = out.stdout.trim();
+    (out.success && !date.is_empty()).then(|| date.to_string())
+}
+
+/// 最近若干 tag（按创建时间倒序），给起点的候选下拉用。
+/// 没有 tag 是正常状态，返回空列表而不是报错。
+pub fn recent_tags(repo: &std::path::Path, limit: usize) -> Result<Vec<String>, GitError> {
+    let out = process::run(
+        Some(repo),
+        &["tag", "--sort=-creatordate", "--format=%(refname:short)"],
+    )?;
+    if !out.success {
+        return Ok(Vec::new());
+    }
+    Ok(out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(limit)
+        .map(str::to_string)
+        .collect())
 }
 
 const OTHER_SECTION: &str = "other";
@@ -264,13 +319,16 @@ const OTHER_SECTION: &str = "other";
 ///
 /// 快照式测试直接逐行比对这个函数的输出，所以格式改动必须是有意的，
 /// 而不是"顺手调一下排版"。
-pub fn render(changelog: &Changelog) -> String {
+pub fn render(changelog: &Changelog, options: &Options) -> String {
     let title = match &changelog.from {
         Some(from) => format!("{from}..{}", changelog.to),
         None => changelog.to.clone(),
     };
     let mut out = String::from("# Changelog\n\n");
-    out.push_str(&format!("## {title}\n\n"));
+    match (&changelog.date, options.include_date) {
+        (Some(date), true) => out.push_str(&format!("## {title} ({date})\n\n")),
+        _ => out.push_str(&format!("## {title}\n\n")),
+    }
 
     if changelog.included == 0 {
         out.push_str("_这个区间里没有可收录的规范提交。_\n");
@@ -280,7 +338,7 @@ pub fn render(changelog: &Changelog) -> String {
     if !changelog.breaking.is_empty() {
         out.push_str("### ⚠ Breaking Changes\n\n");
         for entry in &changelog.breaking {
-            out.push_str(&bullet(entry));
+            out.push_str(&bullet(entry, options.include_sha));
         }
         out.push('\n');
     }
@@ -290,11 +348,11 @@ pub fn render(changelog: &Changelog) -> String {
         for group in &section.scoped {
             out.push_str(&format!("#### {}\n\n", group.scope));
             for entry in &group.entries {
-                out.push_str(&plain_bullet(entry));
+                out.push_str(&plain_bullet(entry, options.include_sha));
             }
         }
         for entry in &section.entries {
-            out.push_str(&bullet(entry));
+            out.push_str(&bullet(entry, options.include_sha));
         }
         // 章节之间空一行就够：每组之后再空一行会让 Markdown 里出现连续两个空行
         out.push('\n');
@@ -322,20 +380,32 @@ pub fn render(changelog: &Changelog) -> String {
     out
 }
 
-fn bullet(entry: &Entry) -> String {
+fn bullet(entry: &Entry, include_sha: bool) -> String {
     match &entry.scope {
         Some(scope) => format!(
-            "- **{scope}**: {} (`{}`)\n",
+            "- **{scope}**: {}{}\n",
             entry.description,
-            short(&entry.sha)
+            sha_suffix(entry, include_sha)
         ),
-        None => plain_bullet(entry),
+        None => plain_bullet(entry, include_sha),
     }
 }
 
 /// 已经有 `#### scope` 小节时，条目里再写一遍 scope 就是重复。
-fn plain_bullet(entry: &Entry) -> String {
-    format!("- {} (`{}`)\n", entry.description, short(&entry.sha))
+fn plain_bullet(entry: &Entry, include_sha: bool) -> String {
+    format!(
+        "- {}{}\n",
+        entry.description,
+        sha_suffix(entry, include_sha)
+    )
+}
+
+fn sha_suffix(entry: &Entry, include_sha: bool) -> String {
+    if include_sha {
+        format!(" (`{}`)", short(&entry.sha))
+    } else {
+        String::new()
+    }
 }
 
 /// 去掉 `type(scope)!: ` 前缀，只留描述。发布说明给用户看的是"改了什么"，
@@ -425,6 +495,7 @@ mod tests {
                 from: Some("v0.1.0".into()),
                 to: None,
             },
+            &Options::default(),
         )
         .expect("build");
 
@@ -497,7 +568,7 @@ mod tests {
             ..Spec::default()
         };
         let dir = repo_with(&["feat: 一", "chore: 整理依赖"]);
-        let changelog = build(dir.path(), &spec, &Range::default()).expect("build");
+        let changelog = build(dir.path(), &spec, &Range::default(), &Options::default()).expect("build");
         let headings: Vec<&str> = changelog
             .sections
             .iter()
@@ -545,7 +616,9 @@ mod tests {
             ],
         );
 
-        let changelog = build(dir.path(), &Spec::default(), &Range::default()).expect("build");
+        let changelog =
+            build(dir.path(), &Spec::default(), &Range::default(), &Options::default())
+                .expect("build");
         assert_eq!(changelog.skipped.merges, 1);
         assert!(
             !changelog.markdown.contains("Merge branch"),
@@ -560,7 +633,9 @@ mod tests {
     #[test]
     fn an_empty_range_renders_a_statement_rather_than_an_empty_file() {
         let dir = repo_with(&["随手写的标题"]);
-        let changelog = build(dir.path(), &Spec::default(), &Range::default()).expect("build");
+        let changelog =
+            build(dir.path(), &Spec::default(), &Range::default(), &Options::default())
+                .expect("build");
         assert_eq!(changelog.included, 0);
         assert!(changelog.markdown.contains("没有可收录的规范提交"));
     }
@@ -578,5 +653,67 @@ mod tests {
         assert!(!first.is_empty());
         std::fs::write(dir.path().join("CHANGELOG.md"), "# Changelog\n\nmore\n").expect("write");
         assert_ne!(first, target_digest(dir.path()));
+    }
+
+    #[test]
+    fn format_options_can_drop_shas_and_add_the_release_date() {
+        let dir = repo_with(&["feat: 初始", "feat: 支持按地址只读浏览"]);
+        git_in(dir.path(), &["tag", "v0.1.0", "HEAD~1"]);
+        let options = Options {
+            include_sha: false,
+            include_date: true,
+        };
+        let changelog = build(
+            dir.path(),
+            &Spec::default(),
+            &Range {
+                from: Some("v0.1.0".into()),
+                to: None,
+            },
+            &options,
+        )
+        .expect("build");
+
+        assert!(
+            !changelog.markdown.contains("(`"),
+            "省略 sha 时条目里不应再有短 sha：{}",
+            changelog.markdown
+        );
+        assert!(
+            changelog.markdown.contains("- 支持按地址只读浏览\n"),
+            "{}",
+            changelog.markdown
+        );
+        let heading = changelog
+            .markdown
+            .lines()
+            .find(|line| line.starts_with("## "))
+            .expect("区间标题");
+        assert!(
+            heading.starts_with("## v0.1.0..HEAD (") && heading.ends_with(')'),
+            "标题要带日期：{heading}"
+        );
+        let date = &heading[heading.len() - 11..heading.len() - 1];
+        let digits = date.chars().filter(|ch| ch.is_ascii_digit()).count();
+        assert_eq!(digits, 8, "日期应为 YYYY-MM-DD：{date}");
+        assert!(changelog.date.is_some(), "结构里也应带上日期");
+    }
+
+    #[test]
+    fn recent_tags_lists_tags_and_respects_the_limit() {
+        let dir = repo_with(&["feat: 一"]);
+        assert!(recent_tags(dir.path(), 10).expect("tags").is_empty());
+        git_in(dir.path(), &["tag", "v0.1.0"]);
+        git_in(dir.path(), &["tag", "v0.2.0"]);
+
+        let tags = recent_tags(dir.path(), 10).expect("tags");
+        assert_eq!(tags.len(), 2);
+        assert!(tags.contains(&"v0.1.0".to_string()));
+        assert!(tags.contains(&"v0.2.0".to_string()));
+        assert_eq!(
+            recent_tags(dir.path(), 1).expect("tags").len(),
+            1,
+            "limit 要生效"
+        );
     }
 }

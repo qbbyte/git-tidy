@@ -5,7 +5,7 @@ use tauri::State;
 
 use crate::config::spec;
 use crate::error::GitError;
-use crate::git::changelog::{self, Changelog, Range};
+use crate::git::changelog::{self, Changelog, Options, Range};
 use crate::git::process;
 use crate::store::db::{lock, query, Db};
 use crate::store::repos::{self, RepoKind};
@@ -22,15 +22,21 @@ pub async fn changelog_build(
     id: i64,
     from: Option<String>,
     to: Option<String>,
+    include_sha: Option<bool>,
+    include_date: Option<bool>,
 ) -> Result<Changelog, GitError> {
     let (path, kind) = query(state.inner().clone(), move |conn| repos::locate(conn, id)).await?;
     let range = Range { from, to };
+    let options = Options {
+        include_sha: include_sha.unwrap_or(true),
+        include_date: include_date.unwrap_or(false),
+    };
     tauri::async_runtime::spawn_blocking(move || {
         let loaded = match kind {
             RepoKind::Worktree => spec::load(&path),
             RepoKind::Browse => spec::load_at_head(&path),
         };
-        changelog::build(&path, &loaded, &range)
+        changelog::build(&path, &loaded, &range, &options)
     })
     .await
     .map_err(GitError::internal)?
@@ -48,6 +54,20 @@ pub async fn changelog_previous_tag(
     tauri::async_runtime::spawn_blocking(move || changelog::previous_tag(&path, &to))
         .await
         .map_err(GitError::internal)
+}
+
+/// 起点候选：最近若干 tag（按创建时间倒序），供界面下拉/自动补全。
+#[tauri::command]
+pub async fn changelog_recent_tags(
+    state: State<'_, Arc<Db>>,
+    id: i64,
+    limit: Option<usize>,
+) -> Result<Vec<String>, GitError> {
+    let (path, _kind) = query(state.inner().clone(), move |conn| repos::locate(conn, id)).await?;
+    let limit = limit.unwrap_or(20).clamp(1, 100);
+    tauri::async_runtime::spawn_blocking(move || changelog::recent_tags(&path, limit))
+        .await
+        .map_err(GitError::internal)?
 }
 
 /// 写操作的结果：除了"写到哪了"，还要给得出"怎么回去"。
@@ -203,15 +223,22 @@ fn write_changelog(
     };
 
     // 追加而不是覆盖：已有内容保持在上面，新的一段接在后面。
+    // 已有内容时去掉新一段的 `# Changelog` 一级标题——render() 每次都带标题，
+    // 纯追加会让文件里出现第二个 H1。空文件 / 新建文件保留标题。
+    let appended = if existing.is_empty() {
+        markdown
+    } else {
+        without_title(markdown)
+    };
     // 末尾先补一个空行，否则新章节会粘在上一行文字上
     let mut buffer = String::from_utf8_lossy(&existing).into_owned();
-    if !buffer.is_empty() && !buffer.ends_with("\n\n") {
+    if !buffer.is_empty() && !appended.is_empty() && !buffer.ends_with("\n\n") {
         if !buffer.ends_with('\n') {
             buffer.push('\n');
         }
         buffer.push('\n');
     }
-    buffer.push_str(markdown);
+    buffer.push_str(appended);
 
     let outcome = atomic_write(target, buffer.as_bytes()).and_then(|_| {
         let conn = lock(&db.conn);
@@ -246,6 +273,19 @@ fn write_changelog(
             relative_or_absolute(repo, target)
         ),
     })
+}
+
+/// 去掉追加正文开头的 `# Changelog` 一级标题（只认第一行正好是这个标题）。
+///
+/// `changelog::render` 每次都输出完整文档（H1 + 区间 H2），复制/预览需要它；
+/// 但追加进已有文件时再写一遍 H1 就会在文件里堆出多个一级标题。
+fn without_title(markdown: &str) -> &str {
+    let trimmed = markdown.trim_start_matches(['\r', '\n']);
+    let first_line_end = trimmed.find('\n').unwrap_or(trimmed.len());
+    if trimmed[..first_line_end].trim_end() == "# Changelog" {
+        return trimmed[first_line_end..].trim_start_matches(['\r', '\n']);
+    }
+    trimmed
 }
 
 /// 目标文件在工作区里是否有未提交改动（含未跟踪的新文件）。
@@ -421,6 +461,39 @@ mod tests {
             result.undo_hint.contains("git checkout"),
             "{}",
             result.undo_hint
+        );
+    }
+
+    /// 追加第二次时不能把 `# Changelog` 再写一遍：文件里只能有一个一级标题
+    #[test]
+    fn appending_keeps_a_single_h1_title() {
+        let dir = repo();
+        // 目标放到仓库外：仓库里的文件写完就是未跟踪改动，第二次会被"正被手改"拦下，
+        // 这里要验的是标题去重，不是脏文件校验
+        let out = tempfile::tempdir().expect("out dir");
+        let target = out.path().join("CHANGELOG.md");
+        let db_dir = tempfile::tempdir().expect("db dir");
+        let state = Arc::new(Db::open(db_dir.path()).expect("db"));
+
+        let first = "# Changelog\n\n## v0.1.0\n\n- 第一次\n";
+        write_changelog(&state, 1, dir.path(), &target, first, &empty_digest()).expect("first");
+        let digest = changelog::digest(&std::fs::read(&target).expect("read"));
+        let second = "# Changelog\n\n## v0.2.0\n\n- 第二次\n";
+        write_changelog(&state, 1, dir.path(), &target, second, &digest).expect("second");
+
+        let content = std::fs::read_to_string(&target).expect("read");
+        assert_eq!(
+            content.matches("# Changelog").count(),
+            1,
+            "文件里只能有一个一级标题：{content}"
+        );
+        assert!(
+            content.contains("## v0.1.0") && content.contains("## v0.2.0"),
+            "{content}"
+        );
+        assert!(
+            content.contains("- 第一次\n\n## v0.2.0"),
+            "旧内容和新章节之间仍要空一行：{content}"
         );
     }
 

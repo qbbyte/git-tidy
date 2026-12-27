@@ -1,21 +1,43 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
-import { NAlert, NButton, NCard, NEmpty, NInput, NSpace, useDialog, useMessage } from "naive-ui";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { useRouter } from "vue-router";
+import {
+  NAutoComplete,
+  NAlert,
+  NButton,
+  NCard,
+  NCheckbox,
+  NEmpty,
+  NInput,
+  NSpace,
+  useDialog,
+  useMessage,
+} from "naive-ui";
 import { save } from "@tauri-apps/plugin-dialog";
 import { GitTidyError } from "@/api/client";
 import {
   changelogBuild,
   changelogPreviousTag,
   changelogReadTarget,
+  changelogRecentTags,
   changelogWrite,
   type AppendResult,
   type Changelog,
+  type ChangelogEntry,
+  type ChangelogSection,
   type TargetPreview,
 } from "@/api/changelog";
 import { useReposStore } from "@/stores/repos";
 import { usePrefsStore } from "@/stores/prefs";
 import { useWriteStore } from "@/stores/write";
-import { requestReleaseNotes } from "@/api/ai";
+import {
+  AiCancelled,
+  refineReleaseNotes,
+  requestReleaseNotes,
+  type RefineKind,
+  type ReleaseNotesConversation,
+  type ReleaseNotesInput,
+} from "@/api/ai";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
 /**
@@ -31,6 +53,7 @@ const prefsStore = usePrefsStore();
 const writes = useWriteStore();
 const message = useMessage();
 const dialog = useDialog();
+const router = useRouter();
 
 const repoId = computed(() => repos.currentId);
 /** 写文件要落进工作区，只读浏览仓库没有工作区，写了也无处可循 */
@@ -40,12 +63,40 @@ const changelog = ref<Changelog | null>(null);
 const from = ref<string | null>(null);
 const previousTag = ref<string | null>(null);
 const manualFrom = ref("");
+/** 起点候选：最近若干 tag（按创建时间倒序） */
+const tags = ref<string[]>([]);
+/** 输出格式选项。默认与既有输出一致：带短 sha、标题不带日期 */
+const includeSha = ref(true);
+const includeDate = ref(false);
 const loading = ref(false);
 const error = ref<GitTidyError | null>(null);
 const copied = ref(false);
 /** 写入前的目标文件预览；null 表示还没选路径 */
 const preview = ref<TargetPreview | null>(null);
 const written = ref<AppendResult | null>(null);
+
+/**
+ * 一个章节里的全部条目：无 scope 的在 `entries`，带 scope 的在 `scoped` 分组里
+ * （Rust 侧分组时把两者分开放）。只看 `entries` 会漏掉所有带 scope 的提交。
+ */
+function sectionEntries(section: ChangelogSection): ChangelogEntry[] {
+  return [...section.entries, ...section.scoped.flatMap((group) => group.entries)];
+}
+
+/**
+ * 追加到已有文件时实际写入的正文：`# Changelog` 一级标题只保留文件里原有的那一个
+ * （后端 `without_title` 同规则）。预览要与落盘一致，所以这里也去掉标题。
+ */
+const appendText = computed(() => {
+  const md = changelog.value?.markdown ?? "";
+  if (!preview.value || !preview.value.exists || preview.value.bytes === 0) return md;
+  return md.replace(/^(?:\r?\n)*# Changelog[ \t]*\r?\n(?:\r?\n)*/, "");
+});
+
+/** 起点输入框的候选：最近 tag。仍然可以手输任意 rev，不把选择限制在下拉里 */
+const tagOptions = computed(() =>
+  tags.value.map((tag) => ({ label: tag, value: tag })),
+);
 
 const stats = computed(() => {
   const current = changelog.value;
@@ -62,14 +113,26 @@ const stats = computed(() => {
 
 async function load() {
   if (repoId.value === null) return;
+  // 换仓库 / 重来时中断还在写的发布说明，旧仓库的草稿不能落进新仓库
+  cancelNotes();
+  resetPublishState();
+  // 旧仓库的清单也不能留在界面上（构建失败时不该拿它当新仓库的结果）
+  changelog.value = null;
   loading.value = true;
   error.value = null;
   copied.value = false;
   preview.value = null;
   written.value = null;
+  // 换仓库 / 点「按上一个 tag 重来」都清掉手填起点，否则旧仓库的起点会套到新仓库上
+  manualFrom.value = "";
   try {
-    const tag = await changelogPreviousTag(repoId.value);
+    const [tag, recent] = await Promise.all([
+      changelogPreviousTag(repoId.value),
+      // 候选拿不到不挡生成：起点本来就可以手输
+      changelogRecentTags(repoId.value).catch(() => [] as string[]),
+    ]);
     previousTag.value = tag;
+    tags.value = recent;
     // 有上一个 tag 就默认用它；没有就把手填框打开，让人自己挑起点
     from.value = tag;
     await build();
@@ -82,16 +145,31 @@ async function load() {
 
 async function build() {
   if (repoId.value === null) return;
+  // 区间 / 格式选项变了：上一份清单还在生成的说明已作废，不能落进新清单
+  cancelNotes();
   loading.value = true;
   error.value = null;
   try {
     const start = manualFrom.value.trim() || from.value || undefined;
-    changelog.value = await changelogBuild(repoId.value, start ?? undefined);
+    changelog.value = await changelogBuild(repoId.value, start ?? undefined, undefined, {
+      includeSha: includeSha.value,
+      includeDate: includeDate.value,
+    });
   } catch (err) {
     error.value = asError(err);
   } finally {
     loading.value = false;
   }
+}
+
+// 格式选项变了立刻重算，不用再点一次「生成」
+watch([includeSha, includeDate], () => {
+  if (repoId.value !== null) void build();
+});
+
+/** 未收录样本卡片里的入口：跳「报告」页看它们为什么不合规 */
+async function goReport() {
+  await router.push({ name: "report" });
 }
 
 async function copy() {
@@ -175,16 +253,21 @@ const remoteName = computed(
  * 输入框可改——版本号是用户的决定，工具不该替他拍板。
  */
 const suggestedVersion = computed(() => {
-  const prev = /^([vV]?)(\d+)\.(\d+)\.(\d+)/.exec(previousTag.value ?? "");
+  // 前缀任意（v / release- 等），核心是 x.y.z；带预发布后缀的（v1.2.3-beta.1）单独处理
+  const prev =
+    /^(.*?)(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(
+      previousTag.value ?? "",
+    );
   if (!prev) return "v0.1.0";
   const prefix = prev[1];
   let major = Number(prev[2]);
   let minor = Number(prev[3]);
   let patch = Number(prev[4]);
+  const prerelease = prev[5] ?? null;
   const breaking = (changelog.value?.breaking.length ?? 0) > 0;
   const feature =
     changelog.value?.sections.some((section) =>
-      section.entries.some((entry) => entry.commitType === "feat"),
+      sectionEntries(section).some((entry) => entry.commitType === "feat"),
     ) ?? false;
   if (breaking) {
     major += 1;
@@ -193,7 +276,8 @@ const suggestedVersion = computed(() => {
   } else if (feature) {
     minor += 1;
     patch = 0;
-  } else {
+  } else if (!prerelease) {
+    // 预发布标签（v1.2.3-beta.1）没有新功能 / 破坏性变更时，直接转为同号的正式版
     patch += 1;
   }
   return `${prefix}${major}.${minor}.${patch}`;
@@ -204,6 +288,31 @@ const tagMessage = ref("");
 /** 用户动过这两个输入框就不再自动改写——自动填的值被手改过之后还要被覆盖是很烦的 */
 let versionTouched = false;
 let messageTouched = false;
+/** 当前 tagMessage 对应的变更区间：换区间后旧的（默认或 AI 草稿）说明不再适用 */
+let notesScope = "";
+
+/** 标签说明的默认值：取自变更日志；超长时按整行截断，不留半截 Markdown */
+function defaultTagMessage(markdown: string): string {
+  const LIMIT = 4000;
+  if (markdown.length <= LIMIT) return markdown;
+  const cut = markdown.lastIndexOf("\n", LIMIT);
+  return (cut > 0 ? markdown.slice(0, cut) : markdown.slice(0, LIMIT)).trimEnd();
+}
+
+function scopeKeyOf(current: Changelog): string {
+  return `${current.from ?? ""}|${current.to}`;
+}
+
+/** 换仓库 / 重来：版本号与说明回到自动值，AI 错误与对话现场一并清掉 */
+function resetPublishState() {
+  versionTouched = false;
+  messageTouched = false;
+  notesScope = "";
+  version.value = "";
+  tagMessage.value = "";
+  aiError.value = null;
+  aiConversation.value = null;
+}
 
 watch(suggestedVersion, (next) => {
   if (!versionTouched) version.value = next;
@@ -212,7 +321,21 @@ watch(changelog, (current) => {
   if (!current) return;
   // 默认值只在用户没动过的时候补：手改过的版本号与说明不该被下一次生成覆盖
   if (!versionTouched) version.value = suggestedVersion.value;
-  if (!messageTouched) tagMessage.value = current.markdown.slice(0, 4000);
+  const scope = scopeKeyOf(current);
+  if (messageTouched) {
+    // 用户手改过的说明不覆盖；记下新区间，免得换区间后还被当成同一份
+    notesScope = scope;
+    return;
+  }
+  if (notesScope !== scope) {
+    // 区间变了：上一段的说明（含 AI 草稿）已经对不上新清单，回落默认文本
+    aiConversation.value = null;
+    tagMessage.value = defaultTagMessage(current.markdown);
+    notesScope = scope;
+  } else if (!tagMessage.value.trim()) {
+    // 同一区间只是切了格式选项：保留现有说明（含 AI 草稿），空着才补默认
+    tagMessage.value = defaultTagMessage(current.markdown);
+  }
 });
 
 function onVersionInput(value: string) {
@@ -236,38 +359,117 @@ const aiEnabled = computed(() => {
 
 const aiBusy = ref(false);
 const aiError = ref<string | null>(null);
+/** 流式生成的累计正文：生成期间在标签说明框上方预览，可随时取消 */
+const aiStream = ref("");
+/** 生成 / 微调留下的对话现场：没有它就不提供「更短 / 更具体」 */
+const aiConversation = ref<ReleaseNotesConversation | null>(null);
+let aiAbort: AbortController | null = null;
+/** 每次生成自增：换仓库 / 重来 / 换区间时旧请求的结果不许再写进新的标签说明 */
+let aiRun = 0;
 
-/** 把已经分组好的变更清单交给模型，写成一段发布说明 */
-async function generateNotes() {
-  const config = aiConfig.value;
-  const current = changelog.value;
-  if (!config || !current || aiBusy.value) return;
-  aiBusy.value = true;
+function cancelNotes() {
+  if (aiBusy.value) {
+    aiRun += 1;
+    // 真的中断请求，而不只是丢弃结果：否则连接还挂着继续吐 token
+    aiAbort?.abort();
+    aiAbort = null;
+    aiStream.value = "";
+    aiBusy.value = false;
+  }
+  // 取消 / 重来 / 换清单之后，上一条失败提示已经不对应当前内容
   aiError.value = null;
-  try {
-    const text = await requestReleaseNotes(config, {
-      version: version.value.trim(),
-      from: current.from,
-      breaking: current.breaking.map((entry) => ({
+}
+
+/** 把已经分组好的变更清单整理成发布说明的输入 */
+function buildNotesInput(current: Changelog): ReleaseNotesInput {
+  return {
+    version: version.value.trim(),
+    from: current.from,
+    breaking: current.breaking.map((entry) => ({
+      description: entry.description,
+      scope: entry.scope,
+    })),
+    sections: current.sections.map((section) => ({
+      heading: section.heading,
+      // 带 scope 的条目在 section.scoped 里，不并进来模型就看不到它们
+      entries: sectionEntries(section).map((entry) => ({
         description: entry.description,
         scope: entry.scope,
       })),
-      sections: current.sections.map((section) => ({
-        heading: section.heading,
-        entries: section.entries.map((entry) => ({
-          description: entry.description,
-          scope: entry.scope,
-        })),
-      })),
-    });
-    // 生成的是草稿：直接填进去，并且标记成"用户已动过"，免得下一次生成覆盖掉它
-    tagMessage.value = text;
-    messageTouched = true;
+    })),
+  };
+}
+
+/** 首次生成或微调（更短 / 更具体）。微调复用上一轮对话，清单不必重发 */
+async function runNotes(kind: "generate" | RefineKind) {
+  const config = aiConfig.value;
+  const current = changelog.value;
+  if (!config || !current || aiBusy.value) return;
+  if (kind !== "generate" && !aiConversation.value) return;
+  const run = ++aiRun;
+  const targetRepo = repoId.value;
+  aiBusy.value = true;
+  aiError.value = null;
+  aiStream.value = "";
+  const controller = new AbortController();
+  aiAbort = controller;
+  const hooks = {
+    signal: controller.signal,
+    onDelta: (chunk: string) => {
+      if (run === aiRun) aiStream.value = chunk;
+    },
+  };
+  try {
+    const got =
+      kind === "generate"
+        ? await requestReleaseNotes(config, buildNotesInput(current), hooks)
+        : await refineReleaseNotes(
+            config,
+            aiConversation.value as ReleaseNotesConversation,
+            kind,
+            hooks,
+          );
+    // 迟到的回答不能写进别的仓库 / 另一份清单：区间或选项一变，build 已作废这一轮
+    if (run !== aiRun || targetRepo !== repoId.value || changelog.value !== current) return;
+    // 生成的是草稿：直接填进去，但不标成"用户已动过"——换区间后应跟着新清单回落默认值
+    tagMessage.value = got.text;
+    messageTouched = false;
+    notesScope = scopeKeyOf(current);
+    aiConversation.value = got.conversation;
   } catch (err) {
+    if (err instanceof AiCancelled || run !== aiRun) return;
     aiError.value = err instanceof Error ? err.message : String(err);
   } finally {
-    aiBusy.value = false;
+    if (run === aiRun) {
+      aiBusy.value = false;
+      aiStream.value = "";
+      if (aiAbort === controller) aiAbort = null;
+    }
   }
+}
+
+/** 已有手改或 AI 草稿时，重新生成前先确认——直接覆盖用户写的东西不合适 */
+function generateNotes() {
+  const current = changelog.value;
+  if (!current || aiBusy.value) return;
+  const existing = tagMessage.value.trim();
+  if (existing && existing !== defaultTagMessage(current.markdown).trim()) {
+    dialog.warning({
+      title: "覆盖当前标签说明？",
+      content: "AI 重新生成会替换「标签说明」里已有的内容（包括你手改过的文字）。",
+      positiveText: "覆盖生成",
+      negativeText: "取消",
+      onPositiveClick: () => {
+        void runNotes("generate");
+      },
+    });
+    return;
+  }
+  void runNotes("generate");
+}
+
+function refineNotes(kind: RefineKind) {
+  void runNotes(kind);
 }
 
 const publishing = ref(false);
@@ -376,6 +578,7 @@ async function retryPush() {
 }
 
 onMounted(load);
+onUnmounted(cancelNotes);
 watch(repoId, load);
 </script>
 
@@ -386,17 +589,28 @@ watch(repoId, load);
 
   <div v-else class="page">
     <header class="head">
-      <n-input
+      <n-auto-complete
         v-model:value="manualFrom"
         size="small"
-        style="width: 240px"
-        placeholder="起点（tag / rev），留空用上一个 tag"
+        class="from-input"
+        :options="tagOptions"
+        :placeholder="previousTag ? `起点（tag / rev），留空用 ${previousTag}` : '起点（tag / rev），留空从根算起'"
         clearable
       />
       <span v-if="previousTag" class="muted">上一个 tag：{{ previousTag }}</span>
       <span v-else class="muted">这个仓库还没有 tag，起点要自己填</span>
       <n-button size="small" type="primary" :loading="loading" @click="build">生成</n-button>
       <n-button size="small" :loading="loading" @click="load">按上一个 tag 重来</n-button>
+      <div class="format-options">
+        <label class="opt">
+          <n-checkbox v-model:checked="includeSha" size="small" />
+          附短 sha
+        </label>
+        <label class="opt">
+          <n-checkbox v-model:checked="includeDate" size="small" />
+          标题带日期
+        </label>
+      </div>
     </header>
 
     <n-alert v-if="error" type="error" :title="error.message">
@@ -453,7 +667,7 @@ watch(repoId, load);
             </div>
             <div class="pane added">
               <div class="pane-label">本次追加</div>
-              <pre class="code">{{ changelog.markdown }}</pre>
+              <pre class="code">{{ appendText }}</pre>
             </div>
           </div>
           <n-space>
@@ -505,7 +719,33 @@ watch(repoId, load);
               >
                 {{ aiBusy ? "生成中…" : "AI 生成" }}
               </n-button>
+              <n-button
+                v-if="aiConversation && !aiBusy"
+                size="tiny"
+                quaternary
+                class="notes-ai"
+                :disabled="!aiEnabled"
+                title="让模型在上一版基础上把说明改得更简短"
+                @click="refineNotes('shorter')"
+              >
+                更短
+              </n-button>
+              <n-button
+                v-if="aiConversation && !aiBusy"
+                size="tiny"
+                quaternary
+                class="notes-ai"
+                :disabled="!aiEnabled"
+                title="让模型在上一版基础上写得更具体"
+                @click="refineNotes('detailed')"
+              >
+                更具体
+              </n-button>
+              <n-button v-if="aiBusy" size="tiny" quaternary class="notes-ai" @click="cancelNotes">
+                取消
+              </n-button>
             </div>
+            <pre v-if="aiBusy && aiStream" class="ai-stream">{{ aiStream }}</pre>
             <n-input
               :value="tagMessage"
               type="textarea"
@@ -563,6 +803,9 @@ watch(repoId, load);
       </n-card>
 
       <n-card v-if="changelog.skipped.samples.length" title="未收录的提交（前若干条）" size="small">
+        <template #header-extra>
+          <n-button size="tiny" quaternary @click="goReport">去「报告」看原因</n-button>
+        </template>
         <table class="table">
           <tbody>
             <tr v-for="item in changelog.skipped.samples" :key="item.sha">
@@ -588,6 +831,28 @@ watch(repoId, load);
   display: flex;
   align-items: center;
   gap: 10px;
+}
+
+.from-input {
+  width: 240px;
+}
+
+/* 格式选项靠右，与左侧的区间操作分开，避免混成一组按钮 */
+.format-options {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-left: auto;
+}
+
+.opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-2);
+  cursor: pointer;
+  white-space: nowrap;
 }
 
 /* 窄容器：头部允许换行，避免按钮被挤出屏幕 */
@@ -747,6 +1012,21 @@ watch(repoId, load);
 
 .notes-ai {
   flex: none;
+}
+
+/* 生成中的流式预览：模型正在写的发布说明草稿，确认前不会填进输入框 */
+.ai-stream {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-2);
 }
 
 /* 说明文字与按钮区之间留出呼吸，别再像之前那样紧贴按钮 */

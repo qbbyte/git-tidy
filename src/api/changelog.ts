@@ -40,6 +40,8 @@ export interface Skipped {
 export interface Changelog {
   from: string | null;
   to: string;
+  /** 区间终点那条提交的提交日期（YYYY-MM-DD），取不到为 null */
+  date: string | null;
   scanned: number;
   included: number;
   breaking: ChangelogEntry[];
@@ -69,16 +71,29 @@ export interface TargetPreview {
   tail: string;
 }
 
-export function changelogBuild(id: number, from?: string, to?: string) {
+/** 输出格式选项：默认带短 sha、标题不带日期（与既有输出一致） */
+export interface BuildOptions {
+  includeSha?: boolean;
+  includeDate?: boolean;
+}
+
+export function changelogBuild(id: number, from?: string, to?: string, options?: BuildOptions) {
   return call<Changelog>("changelog_build", {
     id,
     from: from ?? null,
     to: to ?? null,
+    includeSha: options?.includeSha ?? true,
+    includeDate: options?.includeDate ?? false,
   });
 }
 
 export function changelogPreviousTag(id: number, to?: string) {
   return call<string | null>("changelog_previous_tag", { id, to: to ?? null });
+}
+
+/** 起点候选：最近若干 tag（按创建时间倒序） */
+export function changelogRecentTags(id: number, limit = 20) {
+  return call<string[]>("changelog_recent_tags", { id, limit });
 }
 
 export function changelogWrite(
