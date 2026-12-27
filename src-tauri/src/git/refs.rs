@@ -196,6 +196,66 @@ fn parse_track(raw: &str) -> (Option<(usize, usize)>, bool) {
     (known.then_some((ahead, behind)), gone)
 }
 
+/// 分支管理页用的一行：分支的引用信息 + 指向提交的作者时间与作者名。
+///
+/// 原先前端按分支逐个调 `commit_show`，分支一多就是几十上百次 IPC；
+/// 这里一次 `for-each-ref refs/heads` 读齐，时间取 `%(authordate:unix)`，
+/// 与 `log::Commit.time`（`%at`）同源，不会出现两处时间不一致。
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchDetail {
+    pub name: String,
+    pub target: String,
+    pub upstream: Option<String>,
+    pub upstream_gone: bool,
+    /// 作者时间，Unix 秒
+    pub time: i64,
+    pub author_name: String,
+}
+
+const BRANCH_ATOMS: &[&str] = &[
+    "%(refname)",
+    "%(objectname)",
+    "%(upstream)",
+    "%(upstream:track)",
+    "%(authordate:unix)",
+    "%(authorname)",
+];
+
+/// 一次读回全部本地分支及其提交的作者与时间。
+pub fn branch_details(repo: &Path) -> Result<Vec<BranchDetail>, GitError> {
+    let format = format!("--format={}", BRANCH_ATOMS.join(ATOM_SEP));
+    let stdout = process::run(Some(repo), &["for-each-ref", &format, "refs/heads"])?
+        .expect_success()?;
+
+    stdout
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(parse_branch_detail)
+        .collect()
+}
+
+fn parse_branch_detail(line: &str) -> Result<BranchDetail, GitError> {
+    let failure = || GitError::ParseFailure {
+        snippet: process::snippet(line),
+    };
+    let parts: Vec<&str> = line.splitn(BRANCH_ATOMS.len(), FIELD_SEP).collect();
+    if parts.len() != BRANCH_ATOMS.len() {
+        return Err(failure());
+    }
+    let (_, name) = classify(parts[0]).ok_or_else(failure)?;
+    let (_, gone) = parse_track(parts[3]);
+    let time: i64 = parts[4].trim().parse().map_err(|_| failure())?;
+    Ok(BranchDetail {
+        name: name.to_string(),
+        target: parts[1].to_string(),
+        upstream: (!parts[2].is_empty()).then(|| short_name(parts[2])),
+        upstream_gone: gone,
+        time,
+        author_name: parts[5].to_string(),
+    })
+}
+
 /// 仓库停在哪个中断态上。它决定界面上哪些写入口可用（§7.3）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -704,6 +764,28 @@ mod tests {
             interrupt(dir.path()).expect("读中断态").kind,
             Interrupt::None
         );
+    }
+
+    #[test]
+    fn branch_details_lists_every_local_branch_with_author_and_time() {
+        let dir = repo();
+        commit(dir.path(), "a.txt", "feat: 基线");
+        git_in(dir.path(), &["branch", "feat/x"]);
+
+        let rows = branch_details(dir.path()).expect("分支详情");
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert!(names.contains(&"main"));
+        assert!(names.contains(&"feat/x"));
+
+        let main = rows.iter().find(|row| row.name == "main").expect("main");
+        assert_eq!(main.author_name, "测试者");
+        assert!(main.time > 0, "作者时间应能解析成 Unix 秒");
+        assert_eq!(main.upstream, None);
+        assert!(!main.upstream_gone);
+        // 两个分支指向同一提交，时间与作者必须一致
+        let x = rows.iter().find(|row| row.name == "feat/x").expect("feat/x");
+        assert_eq!(x.target, main.target);
+        assert_eq!(x.time, main.time);
     }
 
     /// 两条分支在同一行上各写各的，后面的 merge / rebase / cherry-pick 必然冲突

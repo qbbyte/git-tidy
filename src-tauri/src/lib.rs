@@ -87,6 +87,7 @@ pub fn run() {
             commands::sign::sign_configure,
             commands::graph::commit_graph,
             commands::refs::refs_scan,
+            commands::refs::refs_branches,
             commands::grep::grep_search,
             commands::pickaxe::pickaxe_search,
             commands::reflog::reflog_list,
@@ -111,6 +112,7 @@ pub fn run() {
             // M4 §7.22：CHANGELOG 生成与导出
             commands::changelog::changelog_build,
             commands::changelog::changelog_previous_tag,
+            commands::changelog::changelog_recent_tags,
             commands::changelog::changelog_read_target,
             commands::changelog::changelog_write,
             // M5 §7.23：个人偏好与外壳动作

@@ -48,6 +48,17 @@ export interface RefScan {
   state: RepoState;
 }
 
+/** 分支管理页的一行，对应 Rust 侧 git/refs.rs 的 BranchDetail。 */
+export interface BranchDetail {
+  name: string;
+  target: string;
+  upstream: string | null;
+  upstreamGone: boolean;
+  /** 作者时间，Unix 秒 */
+  time: number;
+  authorName: string;
+}
+
 /**
  * 中断态的中文说法，与 Rust 侧 `Interrupt::label()` 逐字对齐：
  * 提交被拒时的错误文案由 Rust 出，界面上的提示条由这里出，两边叫法必须一致。
@@ -63,4 +74,9 @@ export const INTERRUPT_LABEL: Record<Interrupt, string> = {
 /** 引用扫描。ahead/behind 由 Rust 侧从这次扫描里直接取，不会为它单起进程（§7.3）。 */
 export function scanRefs(repoId: number) {
   return call<RefScan>("refs_scan", { id: repoId });
+}
+
+/** 分支管理页的批量数据：一次拿全部分支的作者与时间，不再按分支逐个 commit_show */
+export function refsBranches(repoId: number) {
+  return call<BranchDetail[]>("refs_branches", { id: repoId });
 }

@@ -5,7 +5,7 @@
  * 独立路由页面，不遮挡其他内容，
  * 表格有更多空间展示分支详情。
  */
-import { computed, ref, watch, onMounted } from "vue";
+import { computed, ref, watch } from "vue";
 import dayjs from "dayjs";
 import {
   NButton,
@@ -23,7 +23,8 @@ import TrashIcon from "@vicons/tabler/es/Trash";
 import GitBranchIcon from "@vicons/tabler/es/GitBranch";
 import NewBranchModal from "@/components/NewBranchModal.vue";
 import { useReposStore } from "@/stores/repos";
-import { showCommit } from "@/api/commit";
+import { refsBranches, type BranchDetail } from "@/api/refs";
+import { wrapError } from "@/api/client";
 import { useWriteStore } from "@/stores/write";
 
 const repos = useReposStore();
@@ -31,18 +32,11 @@ const writes = useWriteStore();
 const dialog = useDialog();
 const message = useMessage();
 
-interface BranchDetail {
-  name: string;
-  upstream: string | null;
-  target: string;
-  time: number;
-  authorName: string;
-  upstreamGone: boolean;
-}
-
 const branchDetails = ref<BranchDetail[]>([]);
 const newBranchVisible = ref(false);
 const loading = ref(false);
+/** 每次取数的序号：快速切仓库时旧仓库的慢响应不许盖掉新仓库的列表 */
+let detailSeq = 0;
 
 const ACTIVE_DAYS = 30;
 function isActive(time: number): boolean {
@@ -51,37 +45,43 @@ function isActive(time: number): boolean {
 
 async function fetchBranchDetails() {
   const repoId = repos.currentId;
-  if (repoId === null) return;
+  if (repoId === null) {
+    branchDetails.value = [];
+    return;
+  }
+  const mine = ++detailSeq;
   loading.value = true;
   try {
-    const branches = repos.refs.filter((r) => r.kind === "branch");
-    const results = await Promise.all(
-      branches.map(async (b) => {
-        let time = 0;
-        let authorName = "";
-        try {
-          const commit = await showCommit(repoId, b.target);
-          time = commit.time;
-          authorName = commit.authorName;
-        } catch { /* 读取失败用占位 */ }
-        return {
-          name: b.name,
-          upstream: b.upstream,
-          target: b.target,
-          time,
-          authorName,
-          upstreamGone: b.upstreamGone,
-        } satisfies BranchDetail;
-      }),
-    );
-    branchDetails.value = results;
+    // 后端一次 for-each-ref 读齐全部分支的作者与时间，不再按分支逐个 commit_show
+    const rows = await refsBranches(repoId);
+    if (mine === detailSeq) branchDetails.value = rows;
+  } catch (err) {
+    if (mine === detailSeq) {
+      branchDetails.value = [];
+      message.error(`读取分支信息失败：${wrapError(err).message}`);
+    }
   } finally {
-    loading.value = false;
+    if (mine === detailSeq) loading.value = false;
   }
 }
 
-onMounted(() => void fetchBranchDetails());
-watch(() => repos.currentId, () => void fetchBranchDetails());
+/** 只比本地分支的名字与指向：ahead/behind 变化不影响本页，不该白拉一次 */
+const branchSignature = computed(() =>
+  repos.refs
+    .filter((r) => r.kind === "branch")
+    .map((r) => `${r.name}:${r.target}`)
+    .join("|"),
+);
+
+// 切仓库、后台抓取 / 新建删除分支后 refs 变了都要重拉
+watch(
+  [() => repos.currentId, branchSignature],
+  () => {
+    if (repos.currentId !== null) branchDetails.value = [];
+    void fetchBranchDetails();
+  },
+  { immediate: true },
+);
 
 // 切换分支后 currentId 不变，但分支列表的 HEAD/活跃状态会变
 watch(() => repos.repoState?.branch, () => void fetchBranchDetails());

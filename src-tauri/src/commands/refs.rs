@@ -36,3 +36,17 @@ pub async fn refs_scan(state: State<'_, Arc<Db>>, id: i64) -> Result<Scan, GitEr
     .await
     .map_err(GitError::internal)?
 }
+
+/// 分支管理页的批量数据：一次读回全部分支及其指向提交的作者与时间。
+/// 替代前端按分支逐个 `commit_show` 的 N 次 IPC。
+#[tauri::command]
+pub async fn refs_branches(
+    state: State<'_, Arc<Db>>,
+    id: i64,
+) -> Result<Vec<refs::BranchDetail>, GitError> {
+    let (path, _kind) = query(state.inner().clone(), move |conn| repos::locate(conn, id)).await?;
+
+    tauri::async_runtime::spawn_blocking(move || refs::branch_details(&path))
+        .await
+        .map_err(GitError::internal)?
+}
