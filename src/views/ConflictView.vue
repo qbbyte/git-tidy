@@ -1,7 +1,18 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { onBeforeRouteLeave, useRouter } from "vue-router";
-import { NAlert, NButton, NDropdown, NSpin, NTag, NTooltip, useDialog, useMessage } from "naive-ui";
+import {
+  NAlert,
+  NButton,
+  NDropdown,
+  NInputNumber,
+  NPopover,
+  NSpin,
+  NTag,
+  NTooltip,
+  useDialog,
+  useMessage,
+} from "naive-ui";
 import type { DropdownOption } from "naive-ui";
 import { wrapError, type GitTidyError } from "@/api/client";
 import {
@@ -91,7 +102,12 @@ async function pickSide(c: Conflict, side: "ours" | "theirs") {
     ? await writes.resolveConflict(c.path, { how: side })
     : await writes.acceptConflictDeletion(c.path);
   if (!done) return;
-  if (id !== null) clearSavedDraft(id, c.path);
+  if (id !== null) {
+    clearSavedDraft(id, c.path);
+    // 整份选边也有内容落盘：读回来存一条历史（接受删除时文件不存在，就不记了）
+    const written = await conflictWorktreeContent(id, c.path).catch(() => null);
+    if (written !== null) recordResolved(side, c.path, written, null);
+  }
   const rest = done.conflicts;
   if (rest.length === 0) {
     selectedPath.value = null;
@@ -217,6 +233,231 @@ function pruneSavedDrafts(id: number, keep: string[]) {
   if (changed) writeDraftStore(store);
 }
 
+/* ---- 视图开关偏好：记住词高亮 / 忽略空白 / 折叠 / 联动滚动 / 折叠参数 ---- */
+
+interface ConflictPrefs {
+  wordHighlight: boolean;
+  ignoreWhitespace: boolean;
+  collapseUnchanged: boolean;
+  syncScroll: boolean;
+  foldMin: number;
+  foldContext: number;
+}
+
+const PREFS_KEY = "git-tidy:conflict-prefs";
+const DEFAULT_FOLD_MIN = 12;
+const DEFAULT_FOLD_CONTEXT = 3;
+
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  if (value === null || value === undefined || value === "") return fallback;
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function readPrefs(): ConflictPrefs {
+  const fallback: ConflictPrefs = {
+    wordHighlight: true,
+    ignoreWhitespace: false,
+    collapseUnchanged: true,
+    syncScroll: false,
+    foldMin: DEFAULT_FOLD_MIN,
+    foldContext: DEFAULT_FOLD_CONTEXT,
+  };
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<Record<keyof ConflictPrefs, unknown>>;
+    if (!parsed || typeof parsed !== "object") return fallback;
+    const bool = (value: unknown, fallbackValue: boolean) =>
+      typeof value === "boolean" ? value : fallbackValue;
+    return {
+      wordHighlight: bool(parsed.wordHighlight, fallback.wordHighlight),
+      ignoreWhitespace: bool(parsed.ignoreWhitespace, fallback.ignoreWhitespace),
+      collapseUnchanged: bool(parsed.collapseUnchanged, fallback.collapseUnchanged),
+      syncScroll: bool(parsed.syncScroll, fallback.syncScroll),
+      foldMin: clampInt(parsed.foldMin, fallback.foldMin, 4, 500),
+      foldContext: clampInt(parsed.foldContext, fallback.foldContext, 0, 10),
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+const prefs = readPrefs();
+
+function savePrefs() {
+  try {
+    const data: ConflictPrefs = {
+      wordHighlight: wordHighlight.value,
+      ignoreWhitespace: ignoreWhitespace.value,
+      collapseUnchanged: collapseUnchanged.value,
+      syncScroll: syncScroll.value,
+      foldMin: foldMin.value,
+      foldContext: foldContext.value,
+    };
+    localStorage.setItem(PREFS_KEY, JSON.stringify(data));
+  } catch {
+    /* 存不进 localStorage 只影响下次的默认开关，不影响合并 */
+  }
+}
+
+/* ---- 本机解决历史：每次标成已解决前留一份结果和草稿，列表页可查、可复制、可写回 ---- */
+
+interface ResolvedRecord {
+  time: number;
+  path: string;
+  /** 怎么解决的：merge / manual / mark / ours / theirs */
+  how: string;
+  /** 当时写回 / 暂存的正文（内容过大时为空） */
+  result: string;
+  /** 解决前工作区里的草稿（带冲突标记）；拿不到或过大时为 null */
+  draft: string | null;
+  /** 正文过大没存进 localStorage */
+  oversize?: boolean;
+}
+
+const HISTORY_KEY = "git-tidy:conflict-history";
+const HISTORY_LIMIT = 20;
+const HISTORY_TEXT_LIMIT = 200_000;
+
+function readHistoryStore(): Record<string, ResolvedRecord[]> {
+  try {
+    const raw = localStorage.getItem(HISTORY_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, ResolvedRecord[]> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!Array.isArray(value)) continue;
+      const list: ResolvedRecord[] = [];
+      for (const item of value) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Partial<ResolvedRecord>;
+        if (typeof rec.path !== "string" || typeof rec.time !== "number") continue;
+        list.push({
+          time: rec.time,
+          path: rec.path,
+          how: typeof rec.how === "string" ? rec.how : "merge",
+          result: typeof rec.result === "string" ? rec.result : "",
+          draft: typeof rec.draft === "string" ? rec.draft : null,
+          oversize: rec.oversize === true ? true : undefined,
+        });
+      }
+      if (list.length) out[key] = list.slice(0, HISTORY_LIMIT);
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+const historyStore = ref<Record<string, ResolvedRecord[]>>(readHistoryStore());
+
+const repoHistory = computed<ResolvedRecord[]>(() => {
+  const id = repoId.value;
+  return id === null ? [] : (historyStore.value[String(id)] ?? []);
+});
+
+function persistHistory() {
+  let data = historyStore.value;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(data));
+      return;
+    } catch {
+      // 配额不够：每个仓库只留最新的一半，再试一次
+      const trimmed: Record<string, ResolvedRecord[]> = {};
+      let changed = false;
+      for (const [key, list] of Object.entries(data)) {
+        const keep = list.slice(0, Math.floor(list.length / 2));
+        if (keep.length !== list.length) changed = true;
+        if (keep.length) trimmed[key] = keep;
+      }
+      if (!changed) return;
+      data = trimmed;
+      historyStore.value = data;
+    }
+  }
+}
+
+function recordResolved(how: string, path: string, result: string, draft: string | null) {
+  const id = repoId.value;
+  if (id === null) return;
+  const oversize = result.length > HISTORY_TEXT_LIMIT;
+  const entry: ResolvedRecord = {
+    time: Date.now(),
+    path,
+    how,
+    result: oversize ? "" : result,
+    draft: draft !== null && draft.length <= HISTORY_TEXT_LIMIT ? draft : null,
+    oversize: oversize ? true : undefined,
+  };
+  const key = String(id);
+  const list = historyStore.value[key] ?? [];
+  historyStore.value = {
+    ...historyStore.value,
+    [key]: [entry, ...list].slice(0, HISTORY_LIMIT),
+  };
+  persistHistory();
+}
+
+function formatHistoryTime(ts: number): string {
+  const date = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function historyHowLabel(how: string): string {
+  if (how === "manual") return "直接编辑结果";
+  if (how === "mark") return "标记已解决（外部编辑器）";
+  if (how === "ours") return "采用我方";
+  if (how === "theirs") return "采用对方";
+  return "逐块合并";
+}
+
+async function copyHistory(record: ResolvedRecord, which: "result" | "draft") {
+  const text = which === "draft" ? (record.draft ?? "") : record.result;
+  try {
+    await navigator.clipboard.writeText(text);
+    message.success(which === "draft" ? "已复制解决前草稿" : "已复制解决结果");
+  } catch {
+    message.error("复制失败，剪贴板不可用");
+  }
+}
+
+function writeBackHistory(record: ResolvedRecord) {
+  if (writes.busy) return;
+  dialog.warning({
+    title: "把这份结果写回工作区？",
+    content: `会用历史记录里的结果覆盖工作区文件「${record.path}」，不会自动 git add。`,
+    positiveText: "写回",
+    negativeText: "取消",
+    onPositiveClick: async () => {
+      const ok = await writes.saveConflictDraft(record.path, record.result);
+      if (ok) message.success("已写回工作区（未暂存）");
+      else message.error(writes.error?.message ?? "写回失败");
+    },
+  });
+}
+
+function clearHistory() {
+  const id = repoId.value;
+  if (id === null || !repoHistory.value.length) return;
+  dialog.warning({
+    title: "清空当前仓库的解决历史？",
+    content: "只清本机保存的记录，不影响工作区和提交。",
+    positiveText: "清空",
+    negativeText: "取消",
+    onPositiveClick: () => {
+      const next = { ...historyStore.value };
+      delete next[String(id)];
+      historyStore.value = next;
+      persistHistory();
+    },
+  });
+}
+
 const oursScroll = ref<HTMLElement | null>(null);
 const theirsScroll = ref<HTMLElement | null>(null);
 const resultScroll = ref<HTMLElement | null>(null);
@@ -225,11 +466,11 @@ const resultScroll = ref<HTMLElement | null>(null);
 const leftView = ref<"ours" | "base">("ours");
 
 /** 忽略空白差异后再划分块（`git diff -w`） */
-const ignoreWhitespace = ref(false);
+const ignoreWhitespace = ref(prefs.ignoreWhitespace);
 /** 两侧块内的词级差异高亮 */
-const wordHighlight = ref(true);
+const wordHighlight = ref(prefs.wordHighlight);
 /** 三栏滚动联动（默认关，避免抢用户的滚动） */
-const syncScroll = ref(false);
+const syncScroll = ref(prefs.syncScroll);
 
 /** 结果栏直接编辑文本的模式（类似 IDEA 的可编辑 Result，但不引入新依赖） */
 const manualMode = ref(false);
@@ -494,13 +735,29 @@ const leftLineCount = computed(() =>
 
 /* ---- 未改动大段折叠：三栏默认把连续的 unchanged 段中间折成一条「N 行未改动」 ---- */
 
-const collapseUnchanged = ref(true);
+const collapseUnchanged = ref(prefs.collapseUnchanged);
+/** 连续未改动达到这个行数才折，太短折了反而更乱（可在「折叠设置」里改） */
+const foldMin = ref(prefs.foldMin);
 /** 冲突块上下各保留几行未改动内容当上下文 */
-const FOLD_CONTEXT = 3;
-/** 连续未改动达到这个行数才折，太短折了反而更乱 */
-const FOLD_MIN = 12;
+const foldContext = ref(prefs.foldContext);
 /** 用户点开过的折叠条（key 是这段第一个 unchanged 块的原始 id） */
 const expandedFolds = ref<Set<number>>(new Set());
+
+watch([ignoreWhitespace, wordHighlight, collapseUnchanged, syncScroll, foldMin, foldContext], savePrefs);
+
+/** 改了折叠参数（阈值 / 上下文）后清掉“手动展开过”的记忆，按新参数重新折 */
+watch([foldMin, foldContext], () => {
+  expandedFolds.value = new Set();
+  if ((activeBlock.value ?? 0) < 0) activeBlock.value = null;
+});
+
+function setFoldMin(value: number | null) {
+  foldMin.value = clampInt(value, foldMin.value, 4, 500);
+}
+
+function setFoldContext(value: number | null) {
+  foldContext.value = clampInt(value, foldContext.value, 0, 10);
+}
 
 interface DisplayBlock extends MergeBlock {
   /** 折叠条：被藏起来的行数 */
@@ -568,14 +825,15 @@ const displayBlocks = computed<DisplayBlock[]>(() => {
     }
     const run = blocks.slice(i, j);
     const foldId = first.id;
-    if (total < FOLD_MIN || expandedFolds.value.has(foldId)) {
+    const ctx = foldContext.value;
+    if (total < foldMin.value || total <= ctx * 2 + 1 || expandedFolds.value.has(foldId)) {
       out.push(...run);
       i = j;
       continue;
     }
-    out.push(...takeRun(run, 0, FOLD_CONTEXT));
-    const folded = total - FOLD_CONTEXT * 2;
-    const offset = FOLD_CONTEXT;
+    out.push(...takeRun(run, 0, ctx));
+    const folded = total - ctx * 2;
+    const offset = ctx;
     out.push({
       ...first,
       id: nextSynthetic--,
@@ -590,11 +848,37 @@ const displayBlocks = computed<DisplayBlock[]>(() => {
       fold: folded,
       foldId,
     });
-    out.push(...takeRun(run, total - FOLD_CONTEXT, FOLD_CONTEXT));
+    out.push(...takeRun(run, total - ctx, ctx));
     i = j;
   }
   return out;
 });
+
+/* ---- 三栏块等高：同一个块在左 / 中 / 右三栏占同样的高度，纵向对齐 ---- */
+
+/** 行高与结果栏操作条高度（与 CSS 里的固定值保持一致） */
+const ROW_H = 20;
+const BAR_H = 27;
+
+/** 这个块在三栏里最多的行数（结果栏未解决的冲突块还要算上三行冲突标记） */
+function blockRowCount(block: DisplayBlock): number {
+  const left = leftBlockLines(block).length;
+  const right = sideBlockLines(block, "theirs").length;
+  let result: number;
+  if (block.kind === "conflict" && !choices.get(block.id)) {
+    result = splitLines(block.ours).length + splitLines(block.theirs).length + 3;
+  } else {
+    result = splitLines(resolvedText(block) ?? "").length;
+  }
+  return Math.max(1, left, right, result);
+}
+
+/** 三栏共用同一个 min-height：最高的那栏 + 结果栏操作条（有的话） */
+function blockStyle(block: DisplayBlock): Record<string, string> | undefined {
+  if (block.fold) return undefined;
+  const bar = block.kind === "unchanged" ? 0 : BAR_H;
+  return { minHeight: `${bar + blockRowCount(block) * ROW_H}px` };
+}
 
 function expandFold(block: DisplayBlock) {
   if (block.foldId === undefined) return;
@@ -1292,12 +1576,17 @@ async function applyMerge() {
   const order = conflicts.value.map((c) => c.path);
   applying.value = true;
   mergeError.value = null;
+  const appliedText = outputText.value;
+  const how = manualMode.value ? "manual" : "merge";
+  // 解决前的工作区草稿（带冲突标记）也留一份，事后想对照或找回时用
+  const before = id !== null ? await conflictWorktreeContent(id, path).catch(() => null) : null;
   try {
-    const done = await writes.resolveConflict(path, { how: "text", text: outputText.value });
+    const done = await writes.resolveConflict(path, { how: "text", text: appliedText });
     if (!done) {
       mergeError.value = writes.error;
       return;
     }
+    recordResolved(how, path, appliedText, before);
     if (id !== null) clearSavedDraft(id, path);
     await advanceAfterResolved(path, done, order);
   } finally {
@@ -1361,12 +1650,15 @@ async function markResolved() {
       applying.value = true;
       mergeError.value = null;
       const order = conflicts.value.map((c) => c.path);
+      // 外部编辑器改完的正文就是这次的解决结果，git add 前先读出来留一份历史
+      const written = id !== null ? await conflictWorktreeContent(id, path).catch(() => null) : null;
       try {
         const done = await writes.markResolvedConflict(path);
         if (!done) {
           mergeError.value = writes.error;
           return;
         }
+        if (written !== null) recordResolved("mark", path, written, null);
         if (id !== null) clearSavedDraft(id, path);
         await advanceAfterResolved(path, done, order, "已标记为已解决");
       } finally {
@@ -1601,6 +1893,58 @@ onBeforeUnmount(() => {
           <span v-if="conflicts.length" class="muted">剩余 {{ conflicts.length }} 个文件</span>
         </div>
         <div class="head-actions">
+          <n-popover trigger="click" placement="bottom-end" :show-arrow="false" raw>
+            <template #trigger>
+              <n-button
+                size="small"
+                quaternary
+                :disabled="!repoHistory.length"
+                :title="
+                  repoHistory.length
+                    ? '本机保存的最近解决记录，可复制或写回'
+                    : '还没有解决记录'
+                "
+              >
+                历史{{ repoHistory.length ? ` (${repoHistory.length})` : "" }}
+              </n-button>
+            </template>
+            <div class="hist-panel">
+              <div class="hist-head">
+                <span class="hist-title">最近解决</span>
+                <span class="muted">仅本机</span>
+                <button class="hist-clear" @click="clearHistory">清空</button>
+              </div>
+              <div v-if="!repoHistory.length" class="hist-empty muted">还没有记录</div>
+              <div v-for="(r, i) in repoHistory" :key="`${r.time}-${i}`" class="hist-item">
+                <div class="hist-row">
+                  <span class="hist-path" :title="r.path">{{ r.path }}</span>
+                  <span class="hist-when muted">{{ formatHistoryTime(r.time) }}</span>
+                </div>
+                <div class="hist-meta muted">
+                  {{ historyHowLabel(r.how)
+                  }}{{ r.oversize ? " · 内容过大，未保留正文" : "" }}
+                </div>
+                <div v-if="!r.oversize" class="hist-acts">
+                  <button class="hist-act" @click="copyHistory(r, 'result')">复制结果</button>
+                  <button
+                    v-if="r.draft !== null"
+                    class="hist-act"
+                    @click="copyHistory(r, 'draft')"
+                  >
+                    复制草稿
+                  </button>
+                  <button
+                    class="hist-act"
+                    :disabled="writes.busy"
+                    title="用这份结果覆盖工作区文件（不自动 git add）"
+                    @click="writeBackHistory(r)"
+                  >
+                    写回工作区
+                  </button>
+                </div>
+              </div>
+            </div>
+          </n-popover>
           <n-button size="small" quaternary :loading="repos.loading" @click="reload">
             重读
           </n-button>
@@ -1826,6 +2170,48 @@ onBeforeUnmount(() => {
           >
             折叠未改动
           </button>
+          <n-popover trigger="click" placement="bottom-start" :show-arrow="false" raw>
+            <template #trigger>
+              <button
+                class="tool-toggle fold-cfg-btn"
+                :disabled="mergeLoading || !mergeBlocks.length"
+                title="调整折叠阈值与保留的上下文行数"
+              >
+                折叠设置
+              </button>
+            </template>
+            <div class="fold-set">
+              <label class="fs-row">
+                <span>折叠阈值</span>
+                <n-input-number
+                  size="tiny"
+                  :value="foldMin"
+                  :min="4"
+                  :max="500"
+                  :step="1"
+                  :show-button="false"
+                  class="fs-input"
+                  @update:value="setFoldMin"
+                />
+                <span class="fs-unit muted">行</span>
+              </label>
+              <label class="fs-row">
+                <span>上下文行数</span>
+                <n-input-number
+                  size="tiny"
+                  :value="foldContext"
+                  :min="0"
+                  :max="10"
+                  :step="1"
+                  :show-button="false"
+                  class="fs-input"
+                  @update:value="setFoldContext"
+                />
+                <span class="fs-unit muted">行</span>
+              </label>
+              <p class="fs-tip muted">连续未改动达到阈值才折叠，折叠段上下各保留这么多行。</p>
+            </div>
+          </n-popover>
           <button
             class="tool-toggle"
             :class="{ on: syncScroll }"
@@ -1907,6 +2293,7 @@ onBeforeUnmount(() => {
                 :key="b.id"
                 :data-block="b.id"
                 class="blk"
+                :style="blockStyle(b)"
                 :class="[
                   `k-${b.kind}`,
                   {
@@ -2034,6 +2421,7 @@ onBeforeUnmount(() => {
                 :key="b.id"
                 :data-block="b.id"
                 class="blk rblk"
+                :style="blockStyle(b)"
                 :class="[
                   `k-${b.kind}`,
                   {
@@ -2146,6 +2534,7 @@ onBeforeUnmount(() => {
                 :key="b.id"
                 :data-block="b.id"
                 class="blk"
+                :style="blockStyle(b)"
                 :class="[
                   `k-${b.kind}`,
                   {
@@ -2367,6 +2756,162 @@ onBeforeUnmount(() => {
 }
 
 .tool-toggle:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.fold-cfg-btn {
+  color: var(--text-3);
+}
+
+/* 「折叠设置」弹层：自己画容器（n-popover 用 raw 模式） */
+.fold-set {
+  width: 212px;
+  padding: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.1);
+  font-size: 12px;
+  color: var(--text-1);
+}
+
+.fs-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.fs-row > span:first-child {
+  flex: none;
+  width: 64px;
+  color: var(--text-2);
+}
+
+.fs-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.fs-unit {
+  flex: none;
+  font-size: 11px;
+}
+
+.fs-tip {
+  margin: 2px 0 0;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+/* 清单态「历史」弹层：最近解决记录 */
+.hist-panel {
+  width: 320px;
+  max-height: 380px;
+  overflow: auto;
+  padding: 8px 0 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.1);
+  font-size: 12px;
+  color: var(--text-1);
+}
+
+.hist-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px 6px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.hist-title {
+  margin-right: auto;
+  font-weight: 600;
+}
+
+.hist-clear {
+  font: inherit;
+  font-size: 11px;
+  padding: 0 4px;
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.hist-clear:hover {
+  color: var(--warn-text);
+}
+
+.hist-empty {
+  padding: 12px 10px;
+  font-size: 11px;
+}
+
+.hist-item {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.hist-item:last-child {
+  border-bottom: none;
+}
+
+.hist-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.hist-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.hist-when {
+  flex: none;
+  font-size: 11px;
+}
+
+.hist-meta {
+  margin-top: 2px;
+  font-size: 11px;
+}
+
+.hist-acts {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 5px;
+}
+
+.hist-act {
+  font: inherit;
+  font-size: 11px;
+  line-height: 18px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text-2);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.hist-act:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text-1);
+}
+
+.hist-act:disabled {
   opacity: 0.45;
   cursor: default;
 }
@@ -2788,9 +3333,11 @@ onBeforeUnmount(() => {
   font-family: inherit;
 }
 
+/* 行高固定成像素值：脚本里按块算等高（ROW_H / BAR_H）要跟这里对得上 */
 .ln {
   display: flex;
-  min-height: 19px;
+  height: 20px;
+  line-height: 20px;
 }
 
 .ln .no {
@@ -2874,7 +3421,8 @@ onBeforeUnmount(() => {
 /* 结果栏：每块自带操作条 */
 .rblk {
   cursor: default;
-  border-bottom: 1px solid var(--border-soft);
+  /* 用内阴影画分隔线，不占高度——否则结果栏每个块比两侧多 1px，三栏块对齐会一路漂移 */
+  box-shadow: inset 0 -1px 0 var(--border-soft);
   border-left: none;
 }
 
@@ -2895,15 +3443,19 @@ onBeforeUnmount(() => {
   color: var(--text-1);
 }
 
+/* 固定 27px 高（BAR_H）：三栏等高按这个常量算，按钮不换行 */
 .blk-bar {
+  box-sizing: border-box;
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 4px;
-  padding: 4px 8px;
+  height: 27px;
+  padding: 0 8px;
   border-bottom: 1px solid var(--border-soft);
   background: var(--surface-sunken);
   font-family: inherit;
+  overflow: hidden;
 }
 
 .blk-bar.subtle {
@@ -2914,9 +3466,12 @@ onBeforeUnmount(() => {
   margin-right: 2px;
   font-size: 11px;
   color: var(--text-2);
+  flex: none;
+  white-space: nowrap;
 }
 
 .gbtn {
+  flex: none;
   font: inherit;
   font-size: 11px;
   line-height: 18px;
@@ -2926,6 +3481,7 @@ onBeforeUnmount(() => {
   background: var(--surface);
   color: var(--text-2);
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .gbtn:hover {
@@ -2944,9 +3500,11 @@ onBeforeUnmount(() => {
 }
 
 .marker {
+  box-sizing: border-box;
+  height: 20px;
   padding: 0 8px;
   font-size: 11px;
-  line-height: 1.7;
+  line-height: 20px;
   color: var(--warn-text);
   user-select: none;
 }

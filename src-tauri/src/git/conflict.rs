@@ -1130,18 +1130,35 @@ fn merge_blocks_with(
             BlockKind::Conflict
         };
 
-        out.push(MergeBlock {
-            id: out.len(),
-            kind,
-            ours: ours_text,
-            theirs: theirs_text,
-            ours_start: o_pos,
-            ours_end: o_pos + ours_count,
-            theirs_start: t_pos,
-            theirs_end: t_pos + theirs_count,
-            base_start: start,
-            base_end: end,
-        });
+        if kind == BlockKind::Conflict {
+            // 冲突块再按行细分：两边相同的行拆成 Unchanged 块，只留真正不同的行当冲突块
+            push_refined_conflict(
+                &mut out,
+                &ours_lines,
+                &theirs_lines,
+                start,
+                end,
+                o_pos,
+                t_pos,
+                ours_count,
+                theirs_count,
+                &a_cluster,
+                ignore_whitespace,
+            )?;
+        } else {
+            out.push(MergeBlock {
+                id: out.len(),
+                kind,
+                ours: ours_text,
+                theirs: theirs_text,
+                ours_start: o_pos,
+                ours_end: o_pos + ours_count,
+                theirs_start: t_pos,
+                theirs_end: t_pos + theirs_count,
+                base_start: start,
+                base_end: end,
+            });
+        }
         b_pos = end;
         o_pos += ours_count;
         t_pos += theirs_count;
@@ -1172,6 +1189,236 @@ fn merge_blocks_with(
     }
 
     Ok(out)
+}
+
+/// 冲突块再按行细化：在冲突区间里对比 ours / theirs，把两边相同的行拆成 Unchanged 小块，
+/// 只把真正不同的行留成 Conflict 小块，取舍粒度因此从「整段」变成「连续不同行」。
+///
+/// 基准区间：两边共享的行如果对应基准里的原行，就落到那一行；两边同样插入的新行基准里没有，
+/// 给零宽区间；冲突小块拿前后共同小块之间剩余的基准行，保证整个簇的基准行不重不漏。
+#[allow(clippy::too_many_arguments)]
+fn push_refined_conflict(
+    out: &mut Vec<MergeBlock>,
+    ours_lines: &[&str],
+    theirs_lines: &[&str],
+    base_start: usize,
+    base_end: usize,
+    o_pos: usize,
+    t_pos: usize,
+    ours_count: usize,
+    theirs_count: usize,
+    a_cluster: &[Change],
+    ignore_whitespace: bool,
+) -> Result<(), GitError> {
+    let o_slice = &ours_lines[o_pos..o_pos + ours_count];
+    let t_slice = &theirs_lines[t_pos..t_pos + theirs_count];
+    let ours_text = o_slice.concat();
+    let theirs_text = t_slice.concat();
+    let hunks = diff_changes(&ours_text, &theirs_text, ignore_whitespace)?;
+
+    if hunks.is_empty() {
+        // 忽略空白后两边其实一样：不再算冲突，整块按「两边同样内容」处理
+        out.push(MergeBlock {
+            id: out.len(),
+            kind: BlockKind::Both,
+            ours: ours_text,
+            theirs: theirs_text,
+            ours_start: o_pos,
+            ours_end: o_pos + ours_count,
+            theirs_start: t_pos,
+            theirs_end: t_pos + theirs_count,
+            base_start,
+            base_end,
+        });
+        return Ok(());
+    }
+
+    struct Piece {
+        kind: BlockKind,
+        ours_from: usize,
+        ours_to: usize,
+        theirs_from: usize,
+        theirs_to: usize,
+        /// 按基准映射算出来的原始锚点（只对共同小块有意义）
+        raw_base: (usize, usize),
+        base: (usize, usize),
+    }
+
+    let mut pieces: Vec<Piece> = Vec::new();
+    let (mut co, mut ct) = (0usize, 0usize);
+    for hunk in &hunks {
+        let common = hunk
+            .b_start
+            .saturating_sub(co)
+            .min(hunk.s_start.saturating_sub(ct));
+        if common > 0 {
+            pieces.push(Piece {
+                kind: BlockKind::Unchanged,
+                ours_from: co,
+                ours_to: co + common,
+                theirs_from: ct,
+                theirs_to: ct + common,
+                raw_base: (0, 0),
+                base: (0, 0),
+            });
+        }
+        pieces.push(Piece {
+            kind: BlockKind::Conflict,
+            ours_from: hunk.b_start,
+            ours_to: hunk.b_end,
+            theirs_from: hunk.s_start,
+            theirs_to: hunk.s_end,
+            raw_base: (0, 0),
+            base: (0, 0),
+        });
+        co = co.max(hunk.b_end);
+        ct = ct.max(hunk.s_end);
+    }
+    // 尾巴：diff 保证两边剩余行数一致；真不一致时整段按冲突处理，免得正文丢失
+    let o_rest = ours_count.saturating_sub(co);
+    let t_rest = theirs_count.saturating_sub(ct);
+    if o_rest > 0 || t_rest > 0 {
+        if o_rest == t_rest {
+            pieces.push(Piece {
+                kind: BlockKind::Unchanged,
+                ours_from: co,
+                ours_to: ours_count,
+                theirs_from: ct,
+                theirs_to: theirs_count,
+                raw_base: (0, 0),
+                base: (0, 0),
+            });
+        } else {
+            pieces.push(Piece {
+                kind: BlockKind::Conflict,
+                ours_from: co,
+                ours_to: ours_count,
+                theirs_from: ct,
+                theirs_to: theirs_count,
+                raw_base: (0, 0),
+                base: (0, 0),
+            });
+        }
+    }
+
+    // 这一侧每一行在基准里的位置
+    let ours_map = side_base_map(a_cluster, o_pos, o_pos + ours_count, base_start);
+    for piece in &mut pieces {
+        if piece.kind == BlockKind::Unchanged {
+            piece.raw_base = common_base_range(&ours_map, piece.ours_from, piece.ours_to, base_start);
+        }
+    }
+
+    // 把基准区间从左到右分下去：共同小块用映射锚点，冲突小块吃掉到下一个共同小块之前的剩余
+    let mut cursor = base_start;
+    for i in 0..pieces.len() {
+        if pieces[i].kind == BlockKind::Unchanged {
+            let (raw_s, raw_e) = pieces[i].raw_base;
+            let s = raw_s.clamp(cursor, base_end);
+            let e = raw_e.clamp(s, base_end);
+            pieces[i].base = (s, e);
+            cursor = e;
+        } else {
+            let next_raw = (i + 1..pieces.len())
+                .find(|&j| pieces[j].kind == BlockKind::Unchanged)
+                .map(|j| pieces[j].raw_base.0)
+                .unwrap_or(base_end);
+            let s = cursor;
+            let e = next_raw.clamp(s, base_end);
+            pieces[i].base = (s, e);
+            cursor = e;
+        }
+    }
+
+    for piece in pieces {
+        out.push(MergeBlock {
+            id: out.len(),
+            kind: piece.kind,
+            ours: o_slice[piece.ours_from..piece.ours_to].concat(),
+            theirs: t_slice[piece.theirs_from..piece.theirs_to].concat(),
+            ours_start: o_pos + piece.ours_from,
+            ours_end: o_pos + piece.ours_to,
+            theirs_start: t_pos + piece.theirs_from,
+            theirs_end: t_pos + piece.theirs_to,
+            base_start: piece.base.0,
+            base_end: piece.base.1,
+        });
+    }
+    Ok(())
+}
+
+/// 某一侧在簇里每一行对应基准的位置
+#[derive(Clone, Copy, Debug)]
+enum BaseAnchor {
+    /// 对应基准里真实的一行
+    Line(usize),
+    /// 这一侧插入的新行：落在基准第 b 行之前，基准里没有对应行
+    Gap(usize),
+}
+
+impl BaseAnchor {
+    fn pos(self) -> usize {
+        match self {
+            BaseAnchor::Line(line) | BaseAnchor::Gap(line) => line,
+        }
+    }
+}
+
+/// 把这一侧在 `[side_start, side_end)` 的每一行映射到基准位置。
+///
+/// 改动区间之间没动过的行与基准一一对应；改动区间里新增的行记为 `Gap(改动起点)`。
+fn side_base_map(
+    changes: &[Change],
+    side_start: usize,
+    side_end: usize,
+    base_start: usize,
+) -> Vec<BaseAnchor> {
+    let mut map = Vec::with_capacity(side_end.saturating_sub(side_start));
+    let mut b_cur = base_start;
+    let mut s_cur = side_start;
+    for change in changes {
+        while s_cur < change.s_start && s_cur < side_end {
+            map.push(BaseAnchor::Line(b_cur));
+            s_cur += 1;
+            b_cur += 1;
+        }
+        let inserted_end = change.s_end.min(side_end).max(s_cur);
+        while s_cur < inserted_end {
+            map.push(BaseAnchor::Gap(change.b_start));
+            s_cur += 1;
+        }
+        b_cur = b_cur.max(change.b_end);
+        s_cur = s_cur.max(change.s_end.min(side_end));
+    }
+    while s_cur < side_end {
+        map.push(BaseAnchor::Line(b_cur));
+        s_cur += 1;
+        b_cur += 1;
+    }
+    map
+}
+
+/// 共同小块（本地行区间 `[from, to)`）对应的基准区间
+fn common_base_range(
+    map: &[BaseAnchor],
+    from: usize,
+    to: usize,
+    fallback: usize,
+) -> (usize, usize) {
+    let end_idx = to.min(map.len());
+    if from >= end_idx {
+        let pos = map
+            .get(from.min(map.len().saturating_sub(1)))
+            .map(|anchor| anchor.pos())
+            .unwrap_or(fallback);
+        return (pos, pos);
+    }
+    let start = map[from].pos();
+    let end = match map[end_idx - 1] {
+        BaseAnchor::Line(line) => line + 1,
+        BaseAnchor::Gap(line) => line,
+    };
+    (start, end.max(start))
 }
 
 /// 这个改动是否落在簇 `[start, end)` 里（重叠，或纯插入点落在簇内/簇本身也是插入）。
@@ -1979,6 +2226,88 @@ mod tests {
         assert_eq!(
             changed[0].ours, "one two\n",
             "被忽略的空白差异保留基准文本"
+        );
+    }
+
+    #[test]
+    fn overlapping_rewrites_split_on_shared_lines() {
+        // 两边把同一行改写成多行，中间夹着同样的一行：冲突块拆成 冲突 / 共同 / 冲突
+        let base = "a\nb\nc\n";
+        let ours = "a\nX\nS\nY\nc\n";
+        let theirs = "a\nP\nS\nQ\nc\n";
+        let blocks = merge_blocks(base, ours, theirs).expect("合并块");
+        let kinds: Vec<BlockKind> = blocks.iter().map(|b| b.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                BlockKind::Unchanged,
+                BlockKind::Conflict,
+                BlockKind::Unchanged,
+                BlockKind::Conflict,
+                BlockKind::Unchanged,
+            ],
+            "两边相同的 S 不该留在冲突块里：{blocks:?}"
+        );
+        assert_eq!(blocks[1].ours, "X\n");
+        assert_eq!(blocks[1].theirs, "P\n");
+        assert_eq!(blocks[2].ours, "S\n");
+        assert_eq!(blocks[2].theirs, "S\n");
+        assert_eq!(blocks[3].ours, "Y\n");
+        assert_eq!(blocks[3].theirs, "Q\n");
+        // 逐块拼回去要逐字等于原文
+        assert_eq!(
+            blocks.iter().map(|b| b.ours.as_str()).collect::<String>(),
+            ours
+        );
+        assert_eq!(
+            blocks.iter().map(|b| b.theirs.as_str()).collect::<String>(),
+            theirs
+        );
+        // 行号连续
+        let (mut o, mut t) = (0usize, 0usize);
+        for b in &blocks {
+            assert_eq!((b.ours_start, b.ours_end), (o, b.ours_end), "我方行号要连续：{b:?}");
+            assert_eq!(
+                (b.theirs_start, b.theirs_end),
+                (t, b.theirs_end),
+                "对方行号要连续：{b:?}"
+            );
+            o = b.ours_end;
+            t = b.theirs_end;
+        }
+        assert_eq!((o, t), (5, 5));
+        // 基准区间单调不重叠，合起来正好是原基准
+        let mut cursor = 0usize;
+        for b in &blocks {
+            assert!(
+                b.base_start >= cursor && b.base_end >= b.base_start,
+                "基准区间要单调：{b:?}"
+            );
+            cursor = b.base_end;
+        }
+        assert_eq!(cursor, 3);
+    }
+
+    #[test]
+    fn whitespace_only_conflict_collapses_when_ignored() {
+        let base = "a\nb\n";
+        let ours = "S1\nnew\n";
+        let theirs = "S1\nnew \n";
+        let strict = merge_blocks(base, ours, theirs).expect("合并块");
+        assert!(strict.iter().any(|b| b.kind == BlockKind::Conflict));
+
+        let loose = merge_blocks_with(base, ours, theirs, true).expect("合并块");
+        assert!(
+            loose.iter().all(|b| b.kind != BlockKind::Conflict),
+            "忽略空白后不该留着冲突：{loose:?}"
+        );
+        assert_eq!(
+            loose.iter().map(|b| b.ours.as_str()).collect::<String>(),
+            ours
+        );
+        assert_eq!(
+            loose.iter().map(|b| b.theirs.as_str()).collect::<String>(),
+            theirs
         );
     }
 
