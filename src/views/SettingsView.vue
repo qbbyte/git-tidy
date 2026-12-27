@@ -73,7 +73,7 @@ const sections: Section[] = [
     label: "通用",
     icon: Settings,
     desc: "拉取、外观与提交列表的显示方式。这些偏好跟着这台机器走，不进仓库。",
-    keywords: ["主题", "深色", "浅色", "暗色", "羊皮纸", "护眼", "纸质", "黄色", "外观", "拉取", "拉取策略", "快进", "rebase", "前缀", "git flow", "列", "引用标签", "作者", "时间", "提交号"],
+    keywords: ["主题", "深色", "浅色", "暗色", "羊皮纸", "护眼", "纸质", "黄色", "外观", "拉取", "拉取策略", "快进", "rebase", "抓取", "自动抓取", "fetch", "后台", "间隔", "前缀", "git flow", "列", "引用标签", "作者", "时间", "提交号"],
   },
   {
     key: "update",
@@ -214,6 +214,23 @@ function setTheme(value: ThemeMode) {
 
 function setPull(value: PullStrategy) {
   prefsStore.patch(() => ({ pullStrategy: value }));
+}
+
+const fetchIntervalOptions = [
+  { label: "1 分钟", value: 1 },
+  { label: "3 分钟", value: 3 },
+  { label: "5 分钟", value: 5 },
+  { label: "10 分钟", value: 10 },
+  { label: "15 分钟", value: 15 },
+  { label: "30 分钟", value: 30 },
+];
+
+function setAutoFetch(value: boolean) {
+  prefsStore.patch(() => ({ autoFetch: value }));
+}
+
+function setFetchInterval(value: number) {
+  prefsStore.patch(() => ({ fetchIntervalMin: value }));
 }
 
 const columnOptions = [
@@ -731,32 +748,35 @@ function priceStatus(raw: string): "error" | undefined {
 interface PriceNumbers {
   input: number | null;
   output: number | null;
+  /** 有填了文本但不是合法数字的格子：整条单价不可用，不能把非法值当 0 算 */
+  invalid: boolean;
 }
 
-function pairNumbers(pair: PricePair | undefined): PriceNumbers {
-  return {
-    input: pair ? priceNumber(pair.input) : null,
-    output: pair ? priceNumber(pair.output) : null,
-  };
-}
-
-const defaultPrice = computed<PriceNumbers>(() => pairNumbers(priceStore.value.default));
-
-function pricePriced(price: PriceNumbers): boolean {
-  return price.input !== null || price.output !== null;
-}
-
-/** 模型自己的单价优先，按字段回退：只填了输出时输入仍沿用默认单价，不会按 0 算 */
+/**
+ * 模型自己的单价优先，按字段回退：只填了输出时输入仍沿用默认单价，不会按 0 算。
+ * 任一格填了非法值（如 abc）时该字段不回退默认，整条单价标记为 invalid（不计费）。
+ */
 function priceForModel(model: string): PriceNumbers {
-  const own = pairNumbers(priceStore.value.models[model]);
+  const pair = priceStore.value.models[model];
+  const def = priceStore.value.default;
+  const pick = (ownRaw: string, defRaw: string): { value: number | null; invalid: boolean } => {
+    const raw = ownRaw.trim() !== "" ? ownRaw : defRaw;
+    if (raw.trim() === "") return { value: null, invalid: false };
+    const value = priceNumber(raw);
+    return { value, invalid: value === null };
+  };
+  const input = pick(pair?.input ?? "", def.input);
+  const output = pick(pair?.output ?? "", def.output);
   return {
-    input: own.input ?? defaultPrice.value.input,
-    output: own.output ?? defaultPrice.value.output,
+    input: input.value,
+    output: output.value,
+    invalid: input.invalid || output.invalid,
   };
 }
 
 function costOf(promptTokens: number, completionTokens: number, price: PriceNumbers): number | null {
-  if (!pricePriced(price)) return null;
+  if (price.invalid) return null;
+  if (price.input === null && price.output === null) return null;
   return (
     (promptTokens / 1_000_000) * (price.input ?? 0) +
     (completionTokens / 1_000_000) * (price.output ?? 0)
@@ -776,6 +796,17 @@ function hasModelPrice(model: string): boolean {
 
 function removeModelPrice(model: string) {
   delete priceStore.value.models[model];
+}
+
+const hasAnyPrice = computed(() => {
+  if (priceStore.value.default.input.trim() || priceStore.value.default.output.trim()) return true;
+  return Object.values(priceStore.value.models).some(
+    (pair) => pair.input.trim() !== "" || pair.output.trim() !== "",
+  );
+});
+
+function clearAllPrices() {
+  priceStore.value = { default: { input: "", output: "" }, models: {} };
 }
 
 /** 出现过请求的模型 + 已经填过单价的模型，供分模型单价行使用 */
@@ -924,6 +955,42 @@ const usagePeriods = computed(() => {
       ...(totals ? summaryFromTotals(totals) : summarizeUsage(records)),
     },
   ];
+});
+
+/** 近 7 天柱条最高像素：容器高 38，留一点余量给空桶的 2px 短条 */
+const TREND_BAR_MAX_PX = 36;
+
+const usageDailyTrend = computed(() => {
+  const today = new Date(usageNow.value);
+  today.setHours(0, 0, 0, 0);
+  const todayKey = usageDayKey(today);
+  const { keys } = usageWindow(7, today);
+  const byDay = usageTotals.value?.byDay ?? {};
+  const rows = keys.map((key) => {
+    let summary = byDay[key] ? summaryFromTotals(byDay[key]) : emptySummary();
+    // 按天汇总上线前的旧明细没有 day 字段，按时间补进来（与周期统计同一口径）
+    const legacy = usageRecords.value.filter(
+      (record) => !record.day && usageDayKey(new Date(record.ts)) === key,
+    );
+    if (legacy.length) summary = mergeSummary(summary, summarizeUsage(legacy));
+    const tokens = summary.promptTokens + summary.completionTokens;
+    return {
+      key,
+      label: key === todayKey ? "今天" : key.slice(5),
+      isToday: key === todayKey,
+      requests: summary.requests,
+      tokens,
+      title: `${key}：${summary.requests} 次，输入 ${summary.promptTokens.toLocaleString("zh-CN")} · 输出 ${summary.completionTokens.toLocaleString("zh-CN")} token${summary.cost !== null ? `，≈ ${formatCost(summary.cost)}` : ""}`,
+    };
+  });
+  const maxTokens = Math.max(0, ...rows.map((row) => row.tokens));
+  return rows.map((row) => ({
+    ...row,
+    height:
+      row.tokens > 0 && maxTokens > 0
+        ? `${Math.max(2, Math.round((row.tokens / maxTokens) * TREND_BAR_MAX_PX))}px`
+        : "2px",
+  }));
 });
 
 const usageByPurpose = computed(() => {
@@ -1344,6 +1411,39 @@ onBeforeUnmount(() => {
                     style="width: 220px"
                     :disabled="!prefs"
                     @update:value="setPull"
+                  />
+                </div>
+              </div>
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">后台自动抓取</div>
+                  <div class="row-desc">
+                    打开仓库、窗口回到前台以及每隔一段时间静默执行 <code>git fetch</code>，
+                    只更新远程跟踪引用，不改本地分支和工作区。历史页靠它看到远程新提交（和 IDEA 的后台抓取一样）。
+                  </div>
+                </div>
+                <div class="row-control">
+                  <n-switch
+                    :value="prefs?.autoFetch ?? true"
+                    size="small"
+                    :disabled="!prefs"
+                    @update:value="setAutoFetch"
+                  />
+                </div>
+              </div>
+              <div class="row">
+                <div class="row-text">
+                  <div class="row-label">抓取间隔</div>
+                  <div class="row-desc">后台抓取的定时周期。手动「仅抓取」和窗口获焦时的抓取不受它限制。</div>
+                </div>
+                <div class="row-control">
+                  <n-select
+                    :value="prefs?.fetchIntervalMin ?? 5"
+                    :options="fetchIntervalOptions"
+                    size="small"
+                    style="width: 160px"
+                    :disabled="!prefs || !(prefs?.autoFetch ?? true)"
+                    @update:value="setFetchInterval"
                   />
                 </div>
               </div>
@@ -1946,12 +2046,34 @@ onBeforeUnmount(() => {
                       v-if="period.cost !== null"
                       :title="
                         period.unpriced
-                          ? `有 ${period.unpriced} 条消耗 token 的请求，其模型未填单价，未计入费用`
+                          ? `有 ${period.unpriced} 条消耗 token 的请求，其模型未填单价或单价非法，未计入费用`
                           : '按单价估算'
                       "
                     >
                       ≈ {{ formatCost(period.cost) }}
                     </span>
+                  </div>
+                </div>
+              </div>
+
+              <div v-if="usageTotals" class="usage-trend">
+                <div class="up-label">近 7 天（按天）</div>
+                <div class="trend-bars">
+                  <div
+                    v-for="day in usageDailyTrend"
+                    :key="day.key"
+                    class="trend-col"
+                    :title="day.title"
+                  >
+                    <div class="trend-bar-area">
+                      <div
+                        class="trend-bar"
+                        :class="{ empty: day.tokens === 0 }"
+                        :style="{ height: day.height }"
+                      />
+                    </div>
+                    <div class="trend-date" :class="{ today: day.isToday }">{{ day.label }}</div>
+                    <div class="trend-count">{{ day.requests || "" }}</div>
                   </div>
                 </div>
               </div>
@@ -1977,6 +2099,16 @@ onBeforeUnmount(() => {
                     :status="priceStatus(priceStore.default.output)"
                     :title="priceInvalid(priceStore.default.output) ? '请输入非负数字，留空则不计这一项' : undefined"
                   />
+                  <n-button
+                    v-if="hasAnyPrice"
+                    size="tiny"
+                    quaternary
+                    class="price-reset"
+                    title="清空默认与全部分模型单价（不会动用量记录）"
+                    @click="clearAllPrices"
+                  >
+                    清空单价
+                  </n-button>
                 </div>
               </div>
 
@@ -2566,6 +2698,65 @@ onBeforeUnmount(() => {
   margin-top: 2px;
   font-size: 11px;
   color: var(--text-3);
+}
+
+.usage-trend {
+  padding: 12px 0 6px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.trend-bars {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.trend-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.trend-bar-area {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  width: 100%;
+  height: 38px;
+}
+
+.trend-bar {
+  width: 100%;
+  max-width: 26px;
+  border-radius: 3px 3px 0 0;
+  background: var(--accent);
+  opacity: 0.7;
+}
+
+.trend-bar.empty {
+  background: var(--border);
+  opacity: 1;
+}
+
+.trend-date {
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.trend-date.today {
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.trend-count {
+  min-height: 14px;
+  font-size: 11px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
 }
 
 .usage-price {

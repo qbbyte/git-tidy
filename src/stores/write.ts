@@ -17,6 +17,7 @@ import {
   conflictReset,
   conflictResolve,
   conflictSaveDraft,
+  conflictUndoResolve,
   remoteDeleteBranch,
   remoteFetch,
   remotePull,
@@ -287,6 +288,13 @@ export const useWriteStore = defineStore("write", () => {
     return conflictRun(() => conflictReset(id, path));
   }
 
+  /** 把已解决（git add 过）的文件退回未解决；快照只在当次中断里有效 */
+  async function undoResolvedConflict(path: string) {
+    const id = requireId();
+    if (id === null) return null;
+    return conflictRun(() => conflictUndoResolve(id, path));
+  }
+
   /** 外部编辑器改完后只做 `git add -A -- path`，不改写正文 */
   async function markResolvedConflict(path: string) {
     const id = requireId();
@@ -472,6 +480,7 @@ export const useWriteStore = defineStore("write", () => {
     resolveConflict,
     acceptConflictDeletion,
     resetConflict,
+    undoResolvedConflict,
     markResolvedConflict,
     saveConflictDraft,
     fetch,
