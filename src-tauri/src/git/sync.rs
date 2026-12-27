@@ -43,6 +43,126 @@ where
     run_streaming(repo, &args, "fetch", &mut on_line)
 }
 
+/// 后台静默抓取的结果。`changed` 只在远程引用或标签真的动了时才为真——
+/// 前端据此决定要不要重读提交列表与仓库状态，避免每次轮询都白刷一遍。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchOutcome {
+    pub changed: bool,
+    pub summary: Vec<String>,
+}
+
+/// 后台抓取自己的超时：首次抓大仓库可能超过普通命令的 30 秒，但也不能无限挂着。
+pub const BG_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// 后台静默抓取（IDEA 式后台 fetch）：只更新 `refs/remotes/*` 与标签，不碰本地分支和工作区。
+///
+/// 与手动 `fetch` 的区别：
+/// - 自己带超时，失败由调用方静默丢弃（调用日志里仍有记录）
+/// - ssh 强制 `BatchMode=yes`：后台抓取不能停在口令 / 主机确认的提示上等一个永远不会来的输入
+/// - 前后各取一次远程引用快照，只有真的变了才报 `changed`
+pub fn fetch_quiet(repo: &Path, remote: Option<&str>) -> Result<FetchOutcome, GitError> {
+    let before = remote_refs_snapshot(repo);
+    let mut args = vec![
+        "fetch".to_string(),
+        "--prune".to_string(),
+        "--tags".to_string(),
+    ];
+    if let Some(remote) = remote {
+        args.push(remote.to_string());
+    }
+    // 用户配置了指定私钥时，`process::build` 会用带 BatchMode 的钥匙命令覆盖这里，
+    // 两边都不会在后台等输入
+    let out = process::run_with_timeout(
+        Some(repo),
+        &process::strs(&args),
+        BG_FETCH_TIMEOUT,
+        &[(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+        )],
+    )?;
+    if !out.success {
+        return Err(map_failure("fetch", &out.stderr, &out.stdout));
+    }
+    let after = remote_refs_snapshot(repo);
+    let summary: Vec<String> = out
+        .stdout
+        .lines()
+        .chain(out.stderr.lines())
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    Ok(FetchOutcome {
+        changed: before != after,
+        summary,
+    })
+}
+
+/// 远程跟踪引用 + 标签的快照。完整 refname + 对象号：新增、删除、移动都会变。
+/// 读失败按空串处理：真出问题时 fetch 自己也会失败，不靠快照报错。
+fn remote_refs_snapshot(repo: &Path) -> String {
+    match process::run(
+        Some(repo),
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)",
+            "refs/remotes",
+            "refs/tags",
+        ],
+    ) {
+        Ok(out) if out.success => out.stdout,
+        _ => String::new(),
+    }
+}
+
+/// 仓库配置的远程名列表。没有远程（或读失败）返回空。
+pub fn remotes(repo: &Path) -> Vec<String> {
+    match process::run(Some(repo), &["remote"]) {
+        Ok(out) if out.success => out
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// 后台抓取用哪个远程：调用方指定的（且仓库里确实有）优先，
+/// 其次当前分支配置的上游远程，再次 `origin`，最后第一个远程；没有远程返回 None。
+pub fn resolve_remote(repo: &Path, requested: Option<&str>) -> Option<String> {
+    let list = remotes(repo);
+    if list.is_empty() {
+        return None;
+    }
+    if let Some(name) = requested.map(str::trim).filter(|name| !name.is_empty()) {
+        if list.iter().any(|remote| remote == name) {
+            return Some(name.to_string());
+        }
+    }
+    if let Ok(head) = process::run(Some(repo), &["symbolic-ref", "--short", "-q", "HEAD"]) {
+        if head.success {
+            let branch = head.stdout.trim();
+            if !branch.is_empty() {
+                let key = format!("branch.{branch}.remote");
+                if let Ok(cfg) = process::run(Some(repo), &["config", "--get", &key]) {
+                    let name = cfg.stdout.trim();
+                    if cfg.success && !name.is_empty() && list.iter().any(|remote| remote == name) {
+                        return Some(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if list.iter().any(|remote| remote == "origin") {
+        return Some("origin".to_string());
+    }
+    list.into_iter().next()
+}
+
 /// 拉取并合入当前分支。`--ff-only` 是默认：合不进去就停，不自动制造合并提交。
 pub fn pull<F>(
     repo: &Path,
@@ -510,5 +630,56 @@ mod tests {
             "",
         );
         assert!(matches!(err, GitError::AuthRequired { .. }), "{err:?}");
+    }
+
+    /// 后台静默抓取：只有远程引用真的动了才报 changed，前端据此决定是否重读列表
+    #[test]
+    fn quiet_fetch_reports_changed_only_when_refs_move() {
+        let (_tmp, bare, work) = pair();
+        // 首次 fetch 可能补上 refs/remotes/origin/HEAD（git 自己维护的远程默认分支符号引用），
+        // 先让它落定，之后的 changed 才只反映提交引用的移动
+        let _ = fetch_quiet(&work, Some("origin")).expect("fetch");
+        assert!(
+            !fetch_quiet(&work, Some("origin")).expect("fetch").changed,
+            "没有新提交时不该报 changed"
+        );
+
+        let other = bare.parent().unwrap().join("other-bg");
+        std::fs::create_dir_all(&other).expect("mkdir");
+        must(&other, &["init", "-q", "-b", "main", "."]);
+        must(&other, &["config", "user.name", "别人"]);
+        must(&other, &["config", "user.email", "other@example.com"]);
+        must(
+            &other,
+            &["remote", "add", "origin", bare.to_string_lossy().as_ref()],
+        );
+        must(&other, &["fetch", "-q", "origin"]);
+        must(&other, &["checkout", "-q", "-B", "main", "origin/main"]);
+        commit(&other, "别人改的\n", "fix: 后台抓取要能看到这条");
+        must(&other, &["push", "-q", "origin", "main"]);
+
+        let moved = fetch_quiet(&work, Some("origin")).expect("fetch");
+        assert!(moved.changed, "远程有新提交要报 changed");
+        assert_ne!(
+            must(&work, &["rev-parse", "origin/main"]),
+            must(&work, &["rev-parse", "HEAD"]),
+            "抓取只移动远程跟踪引用，本地分支与工作区不动"
+        );
+        assert!(
+            !fetch_quiet(&work, Some("origin")).expect("fetch").changed,
+            "同一份远程状态再抓一次不该重复报 changed"
+        );
+    }
+
+    #[test]
+    fn resolve_remote_falls_back_to_origin_then_first() {
+        let (_tmp, _bare, work) = pair();
+        assert_eq!(resolve_remote(&work, None).as_deref(), Some("origin"));
+        assert_eq!(
+            resolve_remote(&work, Some("not-a-remote")).as_deref(),
+            Some("origin"),
+            "不存在的远程名要回退，而不是拿它去跑 git fetch"
+        );
+        assert_eq!(resolve_remote(&work, Some("origin")).as_deref(), Some("origin"));
     }
 }

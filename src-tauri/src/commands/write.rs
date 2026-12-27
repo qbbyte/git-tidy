@@ -418,6 +418,7 @@ pub async fn op_abort(state: State<'_, Arc<Db>>, id: i64) -> Result<reset::Abort
         move |path| reset::abort(path).map(|_| ()),
     )
     .await?;
+    crate::git::conflict::clear_snapshots(&path);
     Ok(reset::AbortOutcome {
         aborted: before.kind.label().to_string(),
         branch: before.branch,
@@ -444,6 +445,41 @@ pub async fn remote_fetch(
     .map_err(GitError::internal)??;
     meta.inner().invalidate(id);
     Ok(report)
+}
+
+/// 后台静默抓取（IDEA 式后台 fetch）。与 `remote_fetch` 分开是有意的：
+/// - 不发 `sync-progress` 事件、不占前端的 `writes.busy`：界面上的按钮不转圈、不阻塞操作
+/// - 失败直接把错误交给调用方，前端静默丢弃（调用日志里仍有记录）
+/// - 只抓工作区仓库；没有配置远程时直接返回"没变化"，不当错误
+/// - 只更新 `refs/remotes/*` 与标签，不动本地分支与工作区
+#[tauri::command]
+pub async fn remote_fetch_bg(
+    state: State<'_, Arc<Db>>,
+    meta: State<'_, Arc<MetaCache>>,
+    id: i64,
+    remote: Option<String>,
+) -> Result<sync::FetchOutcome, GitError> {
+    let path = worktree(state.inner(), id).await?;
+    if let Some(name) = &remote {
+        branch::check_token_shape(name).map_err(|err| GitError::GitFailed {
+            stderr: format!("不是合法的 remote 名：{name}（{}）", err_suffix(&err)),
+        })?;
+    }
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        let Some(chosen) = sync::resolve_remote(&path, remote.as_deref()) else {
+            return Ok(sync::FetchOutcome {
+                changed: false,
+                summary: Vec::new(),
+            });
+        };
+        sync::fetch_quiet(&path, Some(&chosen))
+    })
+    .await
+    .map_err(GitError::internal)??;
+    if outcome.changed {
+        meta.inner().invalidate(id);
+    }
+    Ok(outcome)
 }
 
 #[tauri::command]
@@ -913,6 +949,40 @@ pub async fn conflict_reset(
     .map_err(GitError::internal)?
 }
 
+/// 撤销对一个文件的解决：把索引里的 stage 条目与工作区冲突草稿恢复成未解决。
+///
+/// 只在中断态还在时有效；快照是解决时留在 git 目录里的那一份。
+#[tauri::command]
+pub async fn conflict_undo_resolve(
+    state: State<'_, Arc<Db>>,
+    id: i64,
+    path: String,
+) -> Result<ResolvedConflict, GitError> {
+    let db = state.inner().clone();
+    let repo_path = worktree(&db, id).await?;
+    let file = path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let outcome = guard::run(
+            &db,
+            Request::new(id, repo_path.clone(), "conflict_undo_resolve")
+                .affecting(Some(file), None)
+                .in_conflict_scope(),
+            &mut || {
+                conflict::undo_resolved(&repo_path, &path)?;
+                Ok(())
+            },
+        )?;
+        let remaining = conflict::list(&repo_path)?;
+        Ok(ResolvedConflict {
+            outcome,
+            remaining: remaining.len(),
+            conflicts: remaining,
+        })
+    })
+    .await
+    .map_err(GitError::internal)?
+}
+
 /// 全部标记完之后续跑（`--continue`）。
 ///
 /// 仍然在 Conflict 场里：续跑要么收尾（仓库回到正常态），要么在下一个提交上再停一次。
@@ -937,6 +1007,8 @@ pub async fn conflict_continue(
                 Ok(())
             },
         )?;
+        // 这一轮冲突已经收尾（或续到下一个提交）：旧的撤销快照不再对应当前中断
+        conflict::clear_snapshots(&repo_path);
         let state = crate::git::refs::interrupt(&repo_path)?;
         Ok(Continued {
             outcome,

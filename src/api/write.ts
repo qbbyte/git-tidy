@@ -185,6 +185,20 @@ export function remoteFetch(repoId: number, remote: string | null) {
   return call<SyncReport>("remote_fetch", { id: repoId, remote });
 }
 
+/** 后台静默抓取的结果：`changed` 只在远程引用或标签真的动了时为真 */
+export interface FetchOutcome {
+  changed: boolean;
+  summary: string[];
+}
+
+/**
+ * 后台静默抓取（不弹进度、不占写操作忙态）。失败由调用方静默处理。
+ * 只更新远程跟踪引用与标签，不碰本地分支和工作区。
+ */
+export function remoteFetchBg(repoId: number, remote: string | null) {
+  return call<FetchOutcome>("remote_fetch_bg", { id: repoId, remote });
+}
+
 export function remotePull(
   repoId: number,
   remote: string | null,
@@ -371,6 +385,11 @@ export function conflictMarkResolved(repoId: number, path: string) {
 /** 还原冲突解决：按索引里的三个 stage 重写工作区草稿 */
 export function conflictReset(repoId: number, path: string) {
   return call<ResolvedConflict>("conflict_reset", { id: repoId, path });
+}
+
+/** 把已经解决（git add 过）的文件退回未解决：恢复索引三方版本与冲突草稿 */
+export function conflictUndoResolve(repoId: number, path: string) {
+  return call<ResolvedConflict>("conflict_undo_resolve", { id: repoId, path });
 }
 
 /**
